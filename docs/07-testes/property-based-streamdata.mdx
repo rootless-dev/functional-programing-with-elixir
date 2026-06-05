@@ -1,0 +1,461 @@
+---
+sidebar_position: 7
+title: "Property-based testing com StreamData"
+description: "Em vez de exemplos fixos, descreva propriedades e deixe a máquina gerar centenas de casos."
+---
+
+# Property-based testing com StreamData
+
+Até agora, cada teste que escrevemos seguia o mesmo molde: escolhemos **uma** entrada,
+chamamos a função e comparamos com **uma** saída que decidimos na mão. Funciona, mas tem um
+limite: você só testa os casos que **lembrou** de testar. Os bugs costumam morar exatamente
+nos casos que você **não** imaginou.
+
+O _property-based testing_ vira essa lógica do avesso. Em vez de dizer "para esta entrada,
+espero esta saída", você descreve uma **propriedade** — uma afirmação que deve valer para
+**qualquer** entrada válida — e deixa a biblioteca gerar centenas de casos aleatórios
+tentando quebrá-la.
+
+## 🎯 O que você vai aprender
+
+- A diferença entre testar **exemplos** e testar **propriedades**.
+- Como usar **geradores** (`StreamData.integer/0`, `list_of/1`, `string/1`, `member_of/1`).
+- Como escrever uma propriedade com a macro `property` e o `check all`.
+- Como **combinar** geradores para gerar dados mais ricos.
+- O que é **_shrinking_** e por que ele torna as falhas fáceis de entender.
+- Exemplos de **boas propriedades** e os erros mais comuns ao escrevê-las.
+
+## 📖 Exemplo vs. propriedade
+
+Imagine uma função que reverte uma lista. Um teste baseado em exemplo escolhe um caso
+concreto:
+
+```elixir
+test "reverte uma lista de três elementos" do
+  assert Enum.reverse([1, 2, 3]) == [3, 2, 1]
+end
+```
+
+Esse teste prova **uma** coisa sobre **uma** entrada. Agora pense numa **propriedade** —
+algo verdadeiro para **toda** lista, não importa qual: reverter uma lista **duas vezes**
+devolve a lista original. Em vez de inventar listas na mão, descrevemos a regra e deixamos a
+máquina caçar contraexemplos:
+
+```elixir
+property "reverter duas vezes devolve a lista original" do
+  check all lista <- list_of(integer()) do
+    assert lista |> Enum.reverse() |> Enum.reverse() == lista
+  end
+end
+```
+
+Leia o `check all lista <- list_of(integer())` como: "para **todas** as listas de inteiros
+que você conseguir gerar, faça `lista` valer cada uma e verifique o `assert`". O StreamData
+gera por padrão **100** listas diferentes — vazias, com um elemento, com números negativos,
+grandes — e roda o `assert` para cada uma. Se **alguma** falhar, o teste falha.
+
+:::tip[Vindo de POO]
+Se você já viu **QuickCheck** (Haskell/Erlang) ou **jqwik** (Java), é exatamente a mesma
+ideia. No mundo OO, a maioria dos testes que você escreveu provavelmente eram _example-based_
+com JUnit/NUnit: um método de teste, uma entrada montada na mão, um `assertEquals`.
+
+O property-based testing não **substitui** os testes de exemplo — ele os **complementa**.
+Exemplos documentam casos específicos e importantes ("o desconto VIP é 20%"); propriedades
+cobrem o **espaço inteiro** de entradas atrás de bugs que nenhum humano listaria à mão. O
+`StreamData` é o equivalente do QuickCheck/jqwik no ecossistema Elixir.
+:::
+
+## 📖 Setup: adicionando o StreamData ao projeto
+
+O `StreamData` **não** vem embutido no Elixir (diferente do `ExUnit`). É uma dependência
+externa que você adiciona ao `mix.exs`. Como ele só é usado em testes (e às vezes no IEx
+para experimentar geradores), declaramos com `only: [:test, :dev]`:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:stream_data, "~> 1.1", only: [:test, :dev]}
+  ]
+end
+```
+
+Depois, baixe a dependência:
+
+```bash
+mix deps.get
+```
+
+Pronto. Para que `property`, `check all` e os geradores fiquem disponíveis no seu arquivo de
+teste, use `use ExUnitProperties` logo abaixo do `use ExUnit.Case`:
+
+```elixir
+defmodule MinhaLib.ListasTest do
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  property "reverter duas vezes devolve a lista original" do
+    check all lista <- list_of(integer()) do
+      assert lista |> Enum.reverse() |> Enum.reverse() == lista
+    end
+  end
+end
+```
+
+O `use ExUnitProperties` traz a macro `property` (que é como um `test`, mas para
+propriedades), o `check all` e importa os geradores do módulo `StreamData` — por isso
+podemos escrever `integer()` em vez de `StreamData.integer()`.
+
+## 📖 Geradores: as fábricas de dados aleatórios
+
+Um **gerador** descreve **como** produzir valores aleatórios de um certo tipo. Você não chama
+um gerador para "pegar um valor": você o **passa** para o `check all`, que cuida de extrair
+muitos valores dele. Os mais usados:
+
+```elixir
+integer()            # qualquer inteiro: 0, -7, 42, ...
+integer(1..100)      # inteiro dentro de um intervalo
+float()              # números de ponto flutuante
+boolean()            # true ou false
+binary()             # binários/strings arbitrários
+string(:alphanumeric) # strings de letras e dígitos
+string(:printable)   # strings de caracteres imprimíveis
+```
+
+E geradores que **constroem coleções** a partir de outros geradores:
+
+```elixir
+list_of(integer())            # listas de inteiros de tamanho variado
+list_of(string(:alphanumeric)) # listas de strings
+member_of([:vermelho, :verde, :azul]) # sorteia um elemento de uma lista fixa
+constant(:ok)                 # gera sempre o mesmo valor
+```
+
+Repare no padrão: `list_of/1` **recebe outro gerador** e devolve um gerador de listas. Essa
+composição é a alma do StreamData — geradores pequenos se encaixam para formar geradores
+complexos.
+
+### `member_of`: escolhendo de um conjunto fixo
+
+Quando o dado válido é "um de poucos valores possíveis" (um status, uma cor, um tipo),
+`member_of/1` é o gerador certo:
+
+```elixir
+property "todo status conhecido tem uma mensagem" do
+  check all status <- member_of([:ok, :erro, :pendente]) do
+    assert is_binary(mensagem_para(status))
+  end
+end
+```
+
+## 📖 Combinando geradores
+
+Geradores ficam realmente úteis quando você os **combina** para produzir dados estruturados.
+A forma mais comum é encadear vários `<-` dentro do mesmo `check all`:
+
+```elixir
+property "um pedido sempre tem total não-negativo" do
+  check all quantidade <- integer(1..100),
+            preco_unitario <- integer(0..10_000) do
+    pedido = %{quantidade: quantidade, preco_unitario: preco_unitario}
+    assert total(pedido) >= 0
+  end
+end
+```
+
+Cada linha `nome <- gerador` introduz uma nova variável gerada, e elas podem ser usadas nas
+linhas seguintes. Você também pode **transformar** o que um gerador produz com `map/2` ou
+restringir valores com `filter/2`:
+
+```elixir
+# Gera apenas números pares, transformando inteiros em pares
+pares = StreamData.map(integer(), fn n -> n * 2 end)
+
+# Gera apenas inteiros positivos, filtrando os que não servem
+positivos = StreamData.filter(integer(), fn n -> n > 0 end)
+```
+
+:::note
+Prefira `map/2` a `filter/2` sempre que puder. O `filter/2` **descarta** valores que não
+passam na condição, e se a condição rejeitar demais, o StreamData desiste e reclama. Já o
+`map/2` **transforma** todo valor gerado num valor válido, sem desperdício. No exemplo acima,
+gerar pares com `map` (multiplicando por 2) é melhor do que filtrar os ímpares.
+:::
+
+## 📖 Shrinking: encontrando o menor caso que quebra
+
+Aqui está o recurso que torna o property-based testing tão agradável. Quando uma propriedade
+falha, o caso que a quebrou costuma ser um valor aleatório feio — uma lista com 47 números
+gigantes, por exemplo. Isso não ajuda a depurar.
+
+Então o StreamData faz **_shrinking_** (encolhimento): ele pega o caso que falhou e tenta
+**simplificá-lo** progressivamente — listas menores, números menores, mais perto de zero —
+sempre verificando se a versão simplificada **ainda** falha. Ele te entrega o **menor**
+contraexemplo que ainda quebra a propriedade.
+
+Imagine uma função `media/1` com um bug: ela estoura ao receber uma lista vazia (divisão por
+zero). A propriedade falha, e a saída já vem encolhida até o caso mínimo:
+
+```text
+1) property a média está entre o menor e o maior elemento (MinhaLib.MatematicaTest)
+
+   Failed with generated values (after 12 successful runs):
+
+       * Clause:    lista <- list_of(integer())
+         Generated: []
+
+   ** (ArithmeticError) bad argument in arithmetic expression
+```
+
+O StreamData não te mostra a lista bagunçada que falhou primeiro — ele a encolheu até `[]`,
+o **menor** caso que reproduz o problema. Fica óbvio: "esqueci de tratar a lista vazia".
+
+## 📖 Boas propriedades para conhecer
+
+Encontrar a propriedade certa é a parte difícil (e divertida). Alguns padrões clássicos que
+funcionam para muitas funções:
+
+```elixir
+# 1. Inversão (round-trip): aplicar e desfazer volta ao original
+property "decodificar o que foi codificado devolve o original" do
+  check all texto <- string(:printable) do
+    assert texto |> codifica() |> decodifica() == texto
+  end
+end
+
+# 2. Idempotência: aplicar duas vezes é igual a aplicar uma vez
+property "ordenar é idempotente" do
+  check all lista <- list_of(integer()) do
+    uma_vez = Enum.sort(lista)
+    assert Enum.sort(uma_vez) == uma_vez
+  end
+end
+
+# 3. Invariante: algo que sempre vale na saída
+property "ordenar não muda a quantidade de elementos" do
+  check all lista <- list_of(integer()) do
+    assert length(Enum.sort(lista)) == length(lista)
+  end
+end
+```
+
+Round-trip (codificar/decodificar, serializar/desserializar, _encode_/_decode_) e
+idempotência são especialmente valiosas porque você não precisa calcular a saída esperada —
+só comparar com a própria entrada ou com uma segunda aplicação.
+
+## 🧪 Experimente no IEx
+
+Você pode brincar com geradores direto no IEx (por isso incluímos `:dev` no `only`). Um
+gerador é "ligado" com `StreamData.list_of/1` e companhia, e você extrai valores com
+`Enum.take/2`:
+
+```elixir
+# Pegue 5 inteiros de exemplo
+iex> StreamData.integer() |> Enum.take(5)
+[0, -1, 2, -2, 1]
+
+# Pegue 5 listas de inteiros
+iex> StreamData.list_of(StreamData.integer()) |> Enum.take(5)
+[[], [0], [-1, 1], [], [2, -3, 1]]
+
+# Sorteie de um conjunto fixo
+iex> StreamData.member_of([:a, :b, :c]) |> Enum.take(5)
+[:b, :a, :a, :c, :b]
+
+# Combine com map: apenas pares
+iex> StreamData.integer() |> StreamData.map(fn n -> n * 2 end) |> Enum.take(5)
+[0, -2, 4, -4, 2]
+```
+
+:::note
+Os valores acima são **ilustrativos**: como a geração é aleatória, os números que aparecem
+na sua máquina serão diferentes. O importante é a **forma** dos dados, não os valores exatos.
+Repare que os primeiros valores costumam ser **simples** (perto de zero, listas curtas) — é
+de propósito, para que o shrinking tenha para onde encolher.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Propriedade fraca: testar algo que é sempre verdade.** O erro mais perigoso é escrever uma
+propriedade que nunca falharia, nem com a função quebrada. Exemplo:
+
+```elixir
+property "ordenar devolve uma lista" do
+  check all lista <- list_of(integer()) do
+    assert is_list(Enum.sort(lista))
+  end
+end
+```
+
+Isso passa, mas não prova **nada** útil: até uma `sort` que devolve a lista embaralhada
+passaria. Uma boa propriedade precisa **realmente** distinguir a implementação correta da
+errada. Para `sort`, afirme que o resultado está **ordenado** e tem os **mesmos** elementos.
+:::
+
+Outros tropeços frequentes:
+
+- **Gerador errado: gerar dados que sua função não aceita.** Se a função espera inteiros
+  **positivos**, gerar `integer()` (que inclui zero e negativos) vai disparar erros que
+  **não** são bugs da função, e sim do teste. Restrinja o gerador: `integer(1..1000)` ou
+  `map/2`.
+- **Reimplementar a função dentro do `assert`.** Se, para checar `Enum.sort`, você reescreve
+  a ordenação no teste, está testando duas implementações do mesmo bug. Prefira propriedades
+  **estruturais** (está ordenado? tem os mesmos elementos?) a recalcular a saída.
+- **Abusar do `filter/2`.** Filtrar muito faz o StreamData rejeitar a maioria dos valores
+  gerados e, no limite, ele aborta com `too many consecutive failures`. Quando possível,
+  troque por `map/2`.
+- **Esquecer o `use ExUnitProperties`.** Sem ele, `property` e `check all` não existem e você
+  recebe `undefined function property/2`.
+
+## ✏️ Exercícios
+
+Para os exercícios, suponha um projeto com `{:stream_data, "~> 1.1", only: [:test, :dev]}` no
+`mix.exs`, `mix deps.get` rodado, e um arquivo de teste com `use ExUnit.Case` **e**
+`use ExUnitProperties`. Tente cada um antes de abrir a solução.
+
+**1. 🟢** Escreva uma propriedade chamada `"somar zero não muda o número"` que, para qualquer
+inteiro `n`, verifique que `n + 0 == n`. Use o gerador `integer()`.
+
+**2. 🟢** Escreva uma propriedade que, para qualquer **lista de inteiros**, verifique que
+concatenar a lista com a lista vazia (`lista ++ []`) devolve a própria lista. Use
+`list_of(integer())`.
+
+**3. 🟡** A função `Enum.sort/1` deve devolver uma lista **ordenada de forma não-decrescente**.
+Escreva uma propriedade que gere listas de inteiros e verifique essa invariante. Dica:
+compare `Enum.sort(lista)` com cada par de vizinhos, ou use `Enum.sort(lista) ==
+Enum.sort(Enum.sort(lista))`... não — pense em como afirmar que **cada elemento é menor ou
+igual ao seguinte**.
+
+**4. 🟡** Combine **dois** geradores: gere uma `quantidade <- integer(1..50)` e um
+`preco <- integer(0..1000)` e verifique a propriedade de que `quantidade * preco` é sempre
+`>= 0`.
+
+**5. 🔴** Crie uma função `caesar/2` (cifra de César) que desloca cada letra de uma string por
+`n` posições, e a função inversa implícita: deslocar por `n` e depois por `-n` devolve o
+texto original. Escreva uma propriedade de **round-trip** usando `string(:alphanumeric)` para
+o texto e `integer(0..25)` para o deslocamento. (Você pode usar uma implementação simplificada
+de `caesar/2`; o foco é a propriedade.)
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+property "somar zero não muda o número" do
+  check all n <- integer() do
+    assert n + 0 == n
+  end
+end
+```
+
+**2.**
+
+```elixir
+property "concatenar com lista vazia não muda a lista" do
+  check all lista <- list_of(integer()) do
+    assert lista ++ [] == lista
+  end
+end
+```
+
+**3.**
+
+A invariante "ordenada" significa: percorrendo o resultado, **cada elemento é menor ou igual
+ao próximo**. Comparamos a lista ordenada com ela deslocada de uma posição (`tl/1`):
+
+```elixir
+property "Enum.sort devolve uma lista não-decrescente" do
+  check all lista <- list_of(integer()) do
+    ordenada = Enum.sort(lista)
+
+    pares_em_ordem? =
+      ordenada
+      |> Enum.zip(Enum.drop(ordenada, 1))
+      |> Enum.all?(fn {atual, proximo} -> atual <= proximo end)
+
+    assert pares_em_ordem?
+  end
+end
+```
+
+`Enum.zip(ordenada, Enum.drop(ordenada, 1))` forma os pares de vizinhos `{atual, proximo}`;
+`Enum.all?` confirma que em **todos** eles `atual <= proximo`. Para listas vazias ou de um
+elemento, não há pares e `Enum.all?` devolve `true` — o que é correto.
+
+**4.**
+
+```elixir
+property "quantidade vezes preço é sempre não-negativo" do
+  check all quantidade <- integer(1..50),
+            preco <- integer(0..1000) do
+    assert quantidade * preco >= 0
+  end
+end
+```
+
+**5.**
+
+Uma implementação simplificada que só desloca letras minúsculas e mantém o resto:
+
+```elixir
+defmodule Cifra do
+  def caesar(texto, deslocamento) do
+    texto
+    |> String.to_charlist()
+    |> Enum.map(fn
+      c when c in ?a..?z ->
+        ?a + rem(c - ?a + deslocamento, 26)
+
+      outro ->
+        outro
+    end)
+    |> List.to_string()
+  end
+end
+```
+
+E a propriedade de round-trip. Note que decifrar é deslocar por `26 - deslocamento` (o
+inverso de avançar `n` é avançar `26 - n`, evitando deslocamentos negativos):
+
+```elixir
+property "cifrar e decifrar devolve o texto original" do
+  check all texto <- string(:alphanumeric),
+            deslocamento <- integer(0..25) do
+    cifrado = Cifra.caesar(texto, deslocamento)
+    decifrado = Cifra.caesar(cifrado, 26 - deslocamento)
+    assert decifrado == texto
+  end
+end
+```
+
+Como `string(:alphanumeric)` também gera letras maiúsculas e dígitos (que nossa `caesar/2`
+deixa intactos), a propriedade continua valendo: o que não é deslocado na ida também não é
+deslocado na volta.
+
+</details>
+
+## 📎 Resumo
+
+- O **property-based testing** descreve uma **propriedade** verdadeira para **qualquer**
+  entrada e deixa o `StreamData` gerar muitos casos (100 por padrão) tentando quebrá-la.
+- `StreamData` é uma **dependência externa**: adicione
+  `{:stream_data, "~> 1.1", only: [:test, :dev]}` ao `mix.exs` e use
+  `use ExUnitProperties` no teste.
+- **Geradores** como `integer/0`, `list_of/1`, `string/1` e `member_of/1` descrevem como
+  produzir dados; eles se **combinam** (`list_of(integer())`, vários `<-`, `map/2`, `filter/2`).
+- A macro `property` + `check all variavel <- gerador do ... end` é o coração de tudo.
+- O **_shrinking_** entrega o **menor** contraexemplo que falha, tornando os bugs fáceis de
+  diagnosticar.
+- Boas propriedades: **round-trip** (aplicar e desfazer), **idempotência** e **invariantes**.
+- Cuidado com **propriedades fracas** (sempre passam) e **geradores que produzem dados
+  inválidos** para a função.
+
+## ➡️ Próximos passos
+
+Você já tem todas as peças: `ExUnit`, `setup`, doctests, testes assíncronos, mocks com `Mox`
+e agora property-based com `StreamData`. Chegou a hora de juntar tudo numa única suíte de
+testes de ponta a ponta, num projeto de verdade.
+
+👉 [Mini-projeto: suíte de testes completa](./mini-projeto)

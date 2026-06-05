@@ -1,0 +1,517 @@
+---
+sidebar_position: 5
+title: "Forms no LiveView"
+description: "Formulários reativos com validação em tempo real ligada a changesets do Ecto."
+---
+
+# Forms no LiveView
+
+Formulário é onde o LiveView mais impressiona quem vem de SPA. Você vai validar **a cada
+tecla**, mostrar erros **na hora**, e tudo isso ligado direto ao **changeset** do Ecto —
+sem escrever uma linha de JavaScript, sem montar um endpoint de validação, sem duplicar
+regras entre cliente e servidor. Vamos entender o fluxo completo: digitar, validar, mostrar
+erro e submeter.
+
+:::note
+Os exemplos são **ilustrativos**: usam um contexto `Catalogo` com um schema `Produto`. Para
+rodar de verdade, você precisa de um projeto Phoenix com Ecto/Postgres configurado (veja a
+seção "Na prática"). O foco aqui é entender o **mecanismo**, não copiar e colar um projeto
+pronto.
+:::
+
+## 🎯 O que você vai aprender
+
+- Como transformar um **changeset** em um form com `to_form/1`.
+- O componente `<.form>` com `phx-change` (validação a cada tecla) e `phx-submit` (envio).
+- Por que usar `Ecto.Changeset.apply_action/2` com `:validate` no `handle_event` de validação.
+- Como exibir campos e erros com `<.input>` e `<.error>` dos _core components_.
+- O **fluxo reativo completo**: digitar → validar → mostrar erro → submeter → persistir.
+
+## 📖 Do changeset ao form: `to_form/1`
+
+No Phoenix 1.7+, o template não conversa diretamente com um changeset. Ele conversa com uma
+**struct de form** (`Phoenix.HTML.Form`), e a ponte entre os dois é a função `to_form/1`.
+Você passa um changeset, ela devolve um form que o `<.form>` e o `<.input>` sabem renderizar.
+
+Comecemos pelo schema e pelo contexto. Eles são o "modelo" e a "camada de regras de negócio":
+
+```elixir
+defmodule MeuApp.Catalogo.Produto do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "produtos" do
+    field :nome, :string
+    field :preco, :decimal
+    field :estoque, :integer
+    timestamps()
+  end
+
+  @doc "Changeset com as regras de validação do produto."
+  def changeset(produto, attrs) do
+    produto
+    |> cast(attrs, [:nome, :preco, :estoque])
+    |> validate_required([:nome, :preco, :estoque])
+    |> validate_length(:nome, min: 3)
+    |> validate_number(:preco, greater_than: 0)
+    |> validate_number(:estoque, greater_than_or_equal_to: 0)
+  end
+end
+```
+
+O **contexto** expõe funções que a interface vai chamar — inclusive uma que devolve um
+changeset "em branco" para inicializar o formulário:
+
+```elixir
+defmodule MeuApp.Catalogo do
+  alias MeuApp.Repo
+  alias MeuApp.Catalogo.Produto
+
+  @doc "Changeset para o formulário (vazio ou pré-preenchido)."
+  def change_produto(%Produto{} = produto, attrs \\ %{}) do
+    Produto.changeset(produto, attrs)
+  end
+
+  @doc "Persiste um produto novo."
+  def create_produto(attrs) do
+    %Produto{}
+    |> Produto.changeset(attrs)
+    |> Repo.insert()
+  end
+end
+```
+
+Agora o `mount/3` do LiveView monta o estado inicial. Repare que guardamos o resultado de
+`to_form/1` no socket, em uma _assign_ chamada `:form`:
+
+```elixir
+defmodule MeuAppWeb.ProdutoLive.Novo do
+  use MeuAppWeb, :live_view
+
+  alias MeuApp.Catalogo
+  alias MeuApp.Catalogo.Produto
+
+  def mount(_params, _session, socket) do
+    changeset = Catalogo.change_produto(%Produto{})
+    {:ok, assign(socket, form: to_form(changeset))}
+  end
+
+  # handle_event/3 vem a seguir...
+end
+```
+
+:::tip[Vindo de POO]
+Em uma SPA com React, você criaria um **estado controlado** para cada campo — algo como
+`const [nome, setNome] = useState("")` — e um `onChange` por input para sincronizar.
+A validação normalmente é **outra** camada: ou uma lib no cliente (`yup`, `zod`), ou uma
+chamada à API. Resultado: a regra "nome tem no mínimo 3 caracteres" pode acabar escrita
+**duas vezes** — no front e no back.
+
+No LiveView, o **changeset** é a única fonte de verdade. As mesmas validações que protegem o
+banco no `Repo.insert` são as que iluminam o erro embaixo do campo enquanto o usuário digita.
+Uma regra, um lugar.
+:::
+
+## 📖 O componente `<.form>`: `phx-change` e `phx-submit`
+
+No template (`~H`), o `<.form>` recebe o form do socket via `for={@form}` e declara **dois**
+eventos:
+
+- `phx-change="validate"` — disparado a **cada** alteração de qualquer campo (cada tecla,
+  cada clique em um select). É aqui que mora a validação em tempo real.
+- `phx-submit="save"` — disparado quando o usuário envia o formulário. É aqui que persistimos.
+
+```heex
+<.form for={@form} phx-change="validate" phx-submit="save">
+  <.input field={@form[:nome]} type="text" label="Nome" />
+  <.input field={@form[:preco]} type="number" label="Preço" step="0.01" />
+  <.input field={@form[:estoque]} type="number" label="Estoque" />
+
+  <.button phx-disable-with="Salvando...">Salvar produto</.button>
+</.form>
+```
+
+Três coisas valem destaque:
+
+1. `field={@form[:nome]}` entrega ao `<.input>` o campo `:nome` daquele form. O `<.input>`
+   dos _core components_ já sabe extrair dali o **name**, o **id**, o **valor atual** e — o
+   que mais nos interessa — os **erros**.
+2. Não escrevemos um `<label>`, um `<input>` e um `<span>` de erro à mão. O `<.input>`
+   encapsula tudo isso, inclusive a chamada ao `<.error>` quando há mensagens.
+3. O `phx-disable-with` no botão desabilita-o e troca o texto enquanto o submit viaja ao
+   servidor — um detalhe de UX que você ganha de graça.
+
+### O que o `<.input>` faz por baixo
+
+Você não precisa reescrevê-lo, mas vale ver o miolo do `<.input>` gerado pelo Phoenix para
+entender de onde vêm os erros na tela:
+
+```heex
+<div>
+  <label for={@id}>{@label}</label>
+  <input
+    type={@type}
+    name={@name}
+    id={@id}
+    value={Phoenix.HTML.Form.normalize_value(@type, @value)}
+  />
+  <.error :for={msg <- @errors}>{msg}</.error>
+</div>
+```
+
+O `:for={msg <- @errors}` é um comprehension no HEEx: para **cada** mensagem de erro daquele
+campo, renderiza um `<.error>`. Se a lista de erros está vazia, nada aparece. Ou seja: quem
+"liga" e "desliga" a mensagem de erro é, no fim das contas, o **changeset**.
+
+## 📖 O segredo da reatividade: `apply_action(:validate)`
+
+Aqui está o ponto mais importante da lição. Quando você cria um changeset com
+`Produto.changeset(...)`, ele **tem** os erros calculados, mas o Phoenix **não os exibe** —
+porque um changeset cuja `:action` é `nil` é considerado "ainda não submetido". Mostrar erros
+antes de o usuário interagir seria hostil.
+
+A função `Ecto.Changeset.apply_action/2` resolve isso. Ela tenta aplicar uma ação ao
+changeset; se houver erros, devolve `{:error, changeset}` com a `:action` **marcada**. É essa
+marca que faz o `<.input>` decidir mostrar (ou não) as mensagens.
+
+No `handle_event` de validação, usamos a ação `:validate`:
+
+```elixir
+def handle_event("validate", %{"produto" => produto_params}, socket) do
+  changeset =
+    %Produto{}
+    |> Catalogo.change_produto(produto_params)
+    |> Map.put(:action, :validate)
+
+  {:noreply, assign(socket, form: to_form(changeset))}
+end
+```
+
+O `Map.put(:action, :validate)` é a forma direta e idiomática no LiveView 1.7+: marcamos a
+ação como `:validate` para que os erros apareçam, **sem** tentar tocar no banco. (Você também
+veria por aí `apply_action(changeset, :validate)` — faz a mesma marcação; a diferença é que
+ele devolve a tupla `{:ok, _}` / `{:error, _}`, que aqui não precisamos.)
+
+O fluxo completo, então, é:
+
+1. O usuário digita uma letra no campo **nome**.
+2. O navegador dispara `phx-change`, enviando **todos** os campos como `produto_params`.
+3. O `handle_event("validate", ...)` recria o changeset com esses params e marca
+   `:action` como `:validate`.
+4. `to_form/1` transforma o changeset (com erros e ação) em um novo form.
+5. O `assign` atualiza o socket; o LiveView **re-renderiza só o que mudou** e manda o _diff_
+   pelo WebSocket.
+6. A mensagem de erro aparece (ou some) embaixo do campo — em milissegundos.
+
+:::tip[Vindo de POO/SPA]
+Compare com o ciclo de um formulário controlado em React: `onChange` → `setState` → re-render
+→ rodar o validador → atualizar o estado de erros → re-render de novo. Você orquestra tudo isso
+à mão, em JavaScript, no cliente.
+
+No LiveView, **você não escreve nenhum desses passos no cliente**. O `phx-change` manda os
+dados, o servidor recalcula o changeset, e o LiveView envia de volta apenas o _diff_ do HTML.
+O "estado controlado" existe — mas mora no **socket**, no servidor, e é o changeset que o
+descreve.
+:::
+
+## 📖 O submit: validar de novo e persistir
+
+O `handle_event("save", ...)` chama o contexto, que tenta inserir no banco. Como o
+`create_produto` roda **o mesmo** changeset, a validação acontece outra vez — agora valendo de
+verdade. Tratamos as duas pontas com pattern matching:
+
+```elixir
+def handle_event("save", %{"produto" => produto_params}, socket) do
+  case Catalogo.create_produto(produto_params) do
+    {:ok, produto} ->
+      {:noreply,
+       socket
+       |> put_flash(:info, "Produto #{produto.nome} criado!")
+       |> push_navigate(to: ~p"/produtos")}
+
+    {:error, %Ecto.Changeset{} = changeset} ->
+      {:noreply, assign(socket, form: to_form(changeset))}
+  end
+end
+```
+
+- No `{:ok, produto}`: mostramos um flash e navegamos para a listagem com `push_navigate` e a
+  rota verificada `~p"/produtos"`. O `~p` (rota verificada) faz o compilador **avisar** se essa
+  rota não existir — adeus links quebrados por digitação.
+- No `{:error, changeset}`: o changeset que volta do `Repo.insert` **já** vem com `:action`
+  preenchida (`:insert`), então os erros aparecem na tela imediatamente. Só precisamos refazer
+  o form e atribuir ao socket.
+
+Repare que **não recriamos** um `%Produto{}` em branco no ramo de erro: usamos o changeset que
+voltou do contexto, que carrega tanto os dados digitados quanto os erros. Recriar um form em
+branco aqui apagaria o que o usuário escreveu — um erro clássico que veremos a seguir.
+
+## 📖 Juntando tudo
+
+O LiveView completo, do `mount` ao `render`:
+
+```elixir
+defmodule MeuAppWeb.ProdutoLive.Novo do
+  use MeuAppWeb, :live_view
+
+  alias MeuApp.Catalogo
+  alias MeuApp.Catalogo.Produto
+
+  def mount(_params, _session, socket) do
+    changeset = Catalogo.change_produto(%Produto{})
+    {:ok, assign(socket, form: to_form(changeset))}
+  end
+
+  def handle_event("validate", %{"produto" => params}, socket) do
+    changeset =
+      %Produto{}
+      |> Catalogo.change_produto(params)
+      |> Map.put(:action, :validate)
+
+    {:noreply, assign(socket, form: to_form(changeset))}
+  end
+
+  def handle_event("save", %{"produto" => params}, socket) do
+    case Catalogo.create_produto(params) do
+      {:ok, produto} ->
+        {:noreply,
+         socket
+         |> put_flash(:info, "Produto #{produto.nome} criado!")
+         |> push_navigate(to: ~p"/produtos")}
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        {:noreply, assign(socket, form: to_form(changeset))}
+    end
+  end
+
+  def render(assigns) do
+    ~H"""
+    <.header>Novo produto</.header>
+
+    <.form for={@form} phx-change="validate" phx-submit="save">
+      <.input field={@form[:nome]} type="text" label="Nome" />
+      <.input field={@form[:preco]} type="number" label="Preço" step="0.01" />
+      <.input field={@form[:estoque]} type="number" label="Estoque" />
+
+      <.button phx-disable-with="Salvando...">Salvar produto</.button>
+    </.form>
+    """
+  end
+end
+```
+
+É um arquivo, uma linguagem, um lugar para a regra de validação. A interface inteira — com
+validação a cada tecla — cabe nessas poucas dezenas de linhas.
+
+## 📖 Na prática
+
+Se quiser montar o ambiente para testar de verdade, estes são os passos típicos:
+
+```bash
+# 1. Criar o projeto (já vem com Ecto, Postgres e os core components)
+mix phx.new meu_app
+cd meu_app
+
+# 2. Criar o banco
+mix ecto.create
+
+# 3. Gerar contexto + schema + LiveView de CRUD prontos (ótimo para estudar)
+mix phx.gen.live Catalogo Produto produtos nome:string preco:decimal estoque:integer
+
+# 4. Seguir a instrução que o gerador imprime: adicionar as rotas ao router
+# 5. Rodar a migration e subir o servidor
+mix ecto.migrate
+mix phx.server
+```
+
+O `mix phx.gen.live` cria justamente um `*Live.Index`, um `*Live.Show` e um `*Live.FormComponent`
+com **exatamente** o padrão `to_form` + `phx-change`/`phx-submit` desta lição. Abra os arquivos
+gerados e compare com o que você acabou de aprender — é um ótimo gabarito.
+
+As rotas vivem no `router.ex`, dentro do escopo com `:browser`:
+
+```elixir
+scope "/", MeuAppWeb do
+  pipe_through :browser
+
+  live "/produtos", ProdutoLive.Index, :index
+  live "/produtos/novo", ProdutoLive.Novo, :new
+end
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de marcar a ação no `phx-change`.** Se o seu `handle_event("validate", ...)`
+recria o changeset mas **não** faz `Map.put(:action, :validate)` (nem
+`apply_action(changeset, :validate)`), o changeset volta com `:action` em `nil` e o
+`<.input>` **não mostra erro nenhum** — o usuário digita "ab" no nome e nada acontece, mesmo
+o campo sendo inválido. A reatividade "morre" silenciosamente. Sempre marque a ação na
+validação.
+:::
+
+Outros tropeços frequentes:
+
+- **Recriar o form errado no ramo de erro do submit.** No `{:error, changeset}`, use o
+  **changeset que voltou** do contexto (`to_form(changeset)`). Se você fizer
+  `to_form(Catalogo.change_produto(%Produto{}))`, joga fora os dados digitados **e** os erros —
+  o formulário "pisca" para o estado vazio. Sempre reaproveite o changeset com erros.
+- **Esquecer o `for={@form}` ou o `field={...}`.** O `<.form>` precisa de `for={@form}`, e cada
+  `<.input>` precisa de `field={@form[:campo]}`. Sem isso, o input não sabe seu `name`, seu
+  valor nem onde achar os erros — e a validação não liga ao changeset.
+- **Confundir o nome do parâmetro.** O Phoenix aninha os params sob o **nome do schema**
+  (`"produto"`), então o pattern é `%{"produto" => params}`. Se você nomeou o form com
+  `to_form(changeset, as: :item)`, o pattern passa a ser `%{"item" => params}`. O nome no
+  `handle_event` precisa bater com o do form.
+- **Tentar inserir no banco no `phx-change`.** A validação **não** deve tocar o `Repo`. Marque
+  a ação com `:validate` (que não persiste) e deixe o `Repo.insert` apenas para o `phx-submit`.
+
+## ✏️ Exercícios
+
+Pense na resposta **antes** de abrir a solução. Como o tema exige um projeto Phoenix rodando,
+trate os exercícios como "complete/corrija o código".
+
+**1. 🟢** Dado o `mount/3` abaixo, complete a linha que falta para que o socket tenha uma
+_assign_ `:form` pronta para o template. O contexto `Catalogo.change_produto/1` já existe.
+
+```elixir
+def mount(_params, _session, socket) do
+  changeset = Catalogo.change_produto(%Produto{})
+  # ??? complete aqui
+end
+```
+
+**2. 🟢** Escreva o `<.form>` de um cadastro de **usuário** com os campos `:nome` (texto) e
+`:email` (texto), validando a cada tecla e persistindo no submit. Use o form em `@form` e os
+eventos `"validate"` e `"save"`.
+
+**3. 🟡** O `handle_event("validate", ...)` abaixo **não** mostra os erros na tela mesmo com
+dados inválidos. Aponte o problema e corrija.
+
+```elixir
+def handle_event("validate", %{"produto" => params}, socket) do
+  changeset = Catalogo.change_produto(%Produto{}, params)
+  {:noreply, assign(socket, form: to_form(changeset))}
+end
+```
+
+**4. 🟡** Complete o ramo de erro do `handle_event("save", ...)` para que o formulário
+**preserve** o que o usuário digitou e exiba os erros, sem apagar nada.
+
+```elixir
+def handle_event("save", %{"produto" => params}, socket) do
+  case Catalogo.create_produto(params) do
+    {:ok, produto} ->
+      {:noreply, push_navigate(socket, to: ~p"/produtos")}
+
+    {:error, %Ecto.Changeset{} = changeset} ->
+      # ??? complete aqui
+  end
+end
+```
+
+**5. 🔴** O form foi criado com `to_form(changeset, as: :item)`. Mostre como ficam as
+**assinaturas** (o pattern de params) dos dois `handle_event` — `"validate"` e `"save"` — para
+casar com esse nome.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+def mount(_params, _session, socket) do
+  changeset = Catalogo.change_produto(%Produto{})
+  {:ok, assign(socket, form: to_form(changeset))}
+end
+```
+
+O `mount/3` precisa devolver `{:ok, socket}`. Guardamos o resultado de `to_form/1` na assign
+`:form`, que o `<.form for={@form}>` vai consumir.
+
+**2.**
+
+```heex
+<.form for={@form} phx-change="validate" phx-submit="save">
+  <.input field={@form[:nome]} type="text" label="Nome" />
+  <.input field={@form[:email]} type="text" label="E-mail" />
+
+  <.button phx-disable-with="Salvando...">Cadastrar</.button>
+</.form>
+```
+
+Cada `<.input>` recebe o campo via `field={@form[:campo]}`, e o `<.form>` liga os dois
+eventos: `phx-change` para validar a cada tecla e `phx-submit` para enviar.
+
+**3.**
+
+O changeset é recriado, mas a `:action` continua `nil` — então o Phoenix entende que o form
+"ainda não foi submetido" e **esconde** os erros. A correção é marcar a ação como `:validate`:
+
+```elixir
+def handle_event("validate", %{"produto" => params}, socket) do
+  changeset =
+    %Produto{}
+    |> Catalogo.change_produto(params)
+    |> Map.put(:action, :validate)
+
+  {:noreply, assign(socket, form: to_form(changeset))}
+end
+```
+
+**4.**
+
+```elixir
+{:error, %Ecto.Changeset{} = changeset} ->
+  {:noreply, assign(socket, form: to_form(changeset))}
+```
+
+Reaproveitamos o **changeset que voltou** do `create_produto`. Ele já traz os dados digitados
+e, como o `Repo.insert` preenche a `:action`, os erros aparecem na hora. Recriar um changeset
+em branco aqui apagaria tudo o que o usuário escreveu.
+
+**5.**
+
+```elixir
+def handle_event("validate", %{"item" => params}, socket) do
+  changeset =
+    %Produto{}
+    |> Catalogo.change_produto(params)
+    |> Map.put(:action, :validate)
+
+  {:noreply, assign(socket, form: to_form(changeset, as: :item))}
+end
+
+def handle_event("save", %{"item" => params}, socket) do
+  # ... mesma lógica, casando com %{"item" => params}
+end
+```
+
+Como o form foi nomeado `as: :item`, o Phoenix aninha os params sob a chave `"item"`. Os dois
+`handle_event` precisam casar com `%{"item" => params}` — e, ao refazer o form na validação, o
+`as: :item` precisa ser repetido para manter o mesmo nome.
+
+</details>
+
+## 📎 Resumo
+
+- `to_form/1` transforma um **changeset** em uma struct de form que o `<.form>` e o
+  `<.input>` sabem renderizar; guarde-a numa assign (ex.: `:form`).
+- O `<.form for={@form}>` declara `phx-change` (validação a cada tecla) e `phx-submit`
+  (envio). Cada `<.input field={@form[:campo]}>` extrai sozinho name, valor e **erros**.
+- No `handle_event` de validação, marque a `:action` do changeset como **`:validate`**
+  (via `Map.put` ou `apply_action/2`) — é isso que faz os erros aparecerem **sem** tocar o
+  banco.
+- No `phx-submit`, persista via **contexto** e trate `{:ok, _}` / `{:error, changeset}` com
+  pattern matching; no erro, **reaproveite** o changeset que voltou (não recrie em branco).
+- O fluxo reativo — digitar → validar → mostrar erro → submeter — roda no **servidor**: o
+  changeset é a única fonte de verdade e o LiveView envia apenas o _diff_ do HTML.
+- `<.error>` só renderiza quando há mensagens; quem "liga" e "desliga" os erros é o changeset.
+
+## ➡️ Próximos passos
+
+Você já tem um formulário reativo de ponta a ponta. O passo natural é **fatiar** essa interface
+em pedaços reutilizáveis — _function components_ e _live components_ — para que o form, os
+inputs e os blocos de tela virem peças que você compõe e reaproveita.
+
+👉 [Componentes no LiveView](./componentes-liveview)

@@ -1,0 +1,683 @@
+---
+sidebar_position: 7
+title: "Associações"
+description: "Relacionamentos entre schemas: has_many, belongs_to, many_to_many e preload."
+---
+
+# Associações
+
+Tabelas de verdade quase nunca vivem sozinhas. Um usuário tem vários posts; um post pertence
+a um usuário e tem muitos comentários; um post pode ter várias tags, e cada tag aparece em
+vários posts. No banco, esses relacionamentos viram **chaves estrangeiras** e **tabelas de
+junção**. No Ecto, eles viram **associações** declaradas no schema — e, como tudo no Ecto, o
+carregamento dos dados relacionados é **explícito**. Nada de _lazy loading_ mágico. Vamos
+entender por quê.
+
+## 🎯 O que você vai aprender
+
+- Como declarar relacionamentos com `belongs_to`, `has_many`, `has_one` e `many_to_many`.
+- Por que o Ecto **não** tem _lazy loading_ — e como isso te protege do temido **problema N+1**.
+- Como carregar associações sob demanda com `Repo.preload`.
+- Como consultar a partir de um registro com `Ecto.assoc`.
+- Como criar registros associados com `Ecto.build_assoc`.
+- Como inserir/atualizar **dados aninhados** em changesets com `cast_assoc` e `put_assoc`.
+
+## 📖 O que os exemplos assumem
+
+Esta lição continua de onde paramos: assume um projeto com **Ecto**, **postgrex** e um
+**PostgreSQL** rodando, exatamente como configuramos na _Introdução ao Ecto_. Para referência,
+o `mix.exs` deve conter:
+
+```elixir
+defp deps do
+  [
+    {:ecto_sql, "~> 3.12"},
+    {:postgrex, "~> 0.19"}
+  ]
+end
+```
+
+E você precisa de um módulo `Repo` já configurado (`MeuApp.Repo`) e do banco criado com
+`mix ecto.create`. Vamos trabalhar com três tabelas — `users`, `posts` e `tags` — mais uma
+tabela de junção `posts_tags`. As migrations correspondentes precisam existir antes de rodar
+os exemplos; mostramos um esboço delas mais adiante.
+
+## 📖 O modelo que vamos usar
+
+Antes do código, vale fixar o desenho. São quatro relacionamentos clássicos:
+
+- Um **`User`** tem **muitos** `Post` → `has_many`.
+- Um **`Post`** **pertence a** um `User` → `belongs_to` (é o lado que guarda a chave estrangeira `user_id`).
+- Um **`Post`** tem **muitos** `Comment` → `has_many`.
+- Um **`Post`** tem **muitas** `Tag` e uma `Tag` tem **muitos** `Post` → `many_to_many` (via a tabela `posts_tags`).
+
+A regra de ouro para lembrar onde fica a chave estrangeira: ela mora na tabela do lado
+**`belongs_to`**. O post "pertence ao" usuário, então é a tabela `posts` que tem a coluna
+`user_id`.
+
+## 📖 `belongs_to` e `has_many`: o um-para-muitos
+
+Vamos declarar os dois lados do relacionamento entre usuários e posts. Repare que cada lado
+descreve o relacionamento do **seu** ponto de vista.
+
+```elixir
+defmodule MeuApp.User do
+  use Ecto.Schema
+
+  schema "users" do
+    field :nome, :string
+    field :email, :string
+
+    has_many :posts, MeuApp.Post
+
+    timestamps()
+  end
+end
+
+defmodule MeuApp.Post do
+  use Ecto.Schema
+
+  schema "posts" do
+    field :titulo, :string
+    field :corpo, :string
+
+    belongs_to :user, MeuApp.User
+    has_many :comments, MeuApp.Comment
+
+    timestamps()
+  end
+end
+
+defmodule MeuApp.Comment do
+  use Ecto.Schema
+
+  schema "comments" do
+    field :texto, :string
+
+    belongs_to :post, MeuApp.Post
+
+    timestamps()
+  end
+end
+```
+
+O que cada declaração faz:
+
+- `belongs_to :user, MeuApp.User` no `Post` diz: "este schema tem uma coluna `user_id` que
+  aponta para um `User`". Ele cria, nos bastidores, o campo `user_id` **e** a associação `user`.
+- `has_many :posts, MeuApp.Post` no `User` diz: "do outro lado, existem vários posts cuja
+  coluna `user_id` aponta para mim". Ele **não** adiciona nenhuma coluna em `users` — o
+  um-para-muitos é representado pela chave estrangeira do lado `belongs_to`.
+
+A migration que sustenta isso precisa criar a coluna `user_id` em `posts`. Em esboço:
+
+```elixir
+create table(:posts) do
+  add :titulo, :string
+  add :corpo, :text
+  add :user_id, references(:users, on_delete: :delete_all)
+  timestamps()
+end
+
+create index(:posts, [:user_id])
+```
+
+## 📖 `has_one`: o um-para-um
+
+`has_one` é como `has_many`, mas para "no máximo um". Imagine que cada usuário tem **um**
+perfil:
+
+```elixir
+defmodule MeuApp.Profile do
+  use Ecto.Schema
+
+  schema "profiles" do
+    field :bio, :string
+    belongs_to :user, MeuApp.User
+    timestamps()
+  end
+end
+
+# E no User:
+#   has_one :profile, MeuApp.Profile
+```
+
+A diferença para `has_many` é só a cardinalidade: a associação carregada será **uma struct**
+(ou `nil`), em vez de uma **lista**. A chave estrangeira (`user_id`) continua na tabela do
+lado `belongs_to`, ou seja, em `profiles`.
+
+## 📖 Não existe _lazy loading_ — e isso é de propósito
+
+Aqui chegamos no ponto mais importante da lição. Em um ORM clássico, depois de carregar um
+usuário você poderia simplesmente escrever `usuario.posts` e o framework dispararia uma query
+silenciosa para buscar os posts. Conveniente? Parece. Mas é uma armadilha.
+
+No Ecto, quando você carrega um `User`, o campo `posts` **não** vem preenchido com os dados.
+Ele vem como uma marca especial:
+
+```elixir
+user = Repo.get(MeuApp.User, 1)
+user.posts
+# => #Ecto.Association.NotLoaded<association :posts is not loaded>
+```
+
+Isso é intencional. O Ecto **se recusa** a ir ao banco escondido de você. Se você quer os
+posts, precisa **pedir** explicitamente. Essa decisão de design tem um nome para o problema
+que ela evita: o **N+1**.
+
+:::tip[Vindo de POO]
+Em JPA/Hibernate, uma associação `@OneToMany` muitas vezes é **_lazy_** por padrão: o objeto
+`Usuario` parece ter a lista `getPosts()`, mas a lista só é carregada quando você a acessa —
+disparando uma query naquele instante. Some isso a um laço:
+
+```java
+for (Usuario u : usuarios) {        // 1 query para os usuários
+    System.out.println(u.getPosts()); // +1 query POR usuário
+}
+```
+
+São **N+1** queries para algo que poderia ser uma só. Pior: elas são **invisíveis** no
+código — não há nenhuma chamada explícita ao banco, então o problema passa despercebido até a
+aplicação ficar lenta em produção. Em Hibernate, esquecer um `JOIN FETCH` (ou o tamanho certo
+de _fetch batch_) é uma fonte clássica de bugs de performance. E há ainda a famosa
+`LazyInitializationException`, quando você acessa a associação depois que a sessão fechou.
+
+O Ecto corta o problema pela raiz: **não há acesso mágico**. Ou o dado foi carregado de forma
+explícita (e você vê isso no código), ou ele aparece como `Ecto.Association.NotLoaded`. O
+custo de cada ida ao banco fica **visível** — é mais verboso, mas é honesto, e quase impossível
+de cair em um N+1 sem perceber.
+:::
+
+## 📖 `Repo.preload`: carregando associações
+
+Para popular uma associação, use `Repo.preload`. Ele recebe um registro (ou uma lista de
+registros) e devolve uma **nova** struct com a associação preenchida — lembre-se: dados são
+imutáveis, então `preload` não modifica o original, ele retorna um novo.
+
+```elixir
+user = Repo.get(MeuApp.User, 1)
+user = Repo.preload(user, :posts)
+
+user.posts
+# => [%MeuApp.Post{titulo: "Olá", ...}, %MeuApp.Post{titulo: "Ecto", ...}]
+```
+
+O grande mérito do `preload` é resolver o N+1 **de propósito**. Quando você dá `preload` em
+uma **lista** de usuários, o Ecto faz **uma única** query extra com `WHERE user_id IN (...)`
+para todos eles de uma vez — não uma por usuário:
+
+```elixir
+users =
+  MeuApp.User
+  |> Repo.all()
+  |> Repo.preload(:posts)
+# Apenas 2 queries no total: 1 para os usuários, 1 para TODOS os posts.
+```
+
+Você também pode preencher associações já dentro de uma query, com a opção `preload`, fazendo
+o `JOIN` no mesmo `SELECT`:
+
+```elixir
+import Ecto.Query
+
+query =
+  from u in MeuApp.User,
+    join: p in assoc(u, :posts),
+    preload: [posts: p]
+
+Repo.all(query)
+```
+
+E dá para fazer **preload aninhado** com uma lista de palavras-chave — por exemplo, carregar os
+posts de um usuário e, para cada post, seus comentários:
+
+```elixir
+Repo.preload(user, posts: [:comments])
+# user.posts |> hd() |> Map.get(:comments) => [%Comment{...}, ...]
+```
+
+## 📖 `Ecto.assoc`: consultar a partir de um registro
+
+Às vezes você não quer carregar tudo, só montar uma **query** que parte de um registro. O
+`Ecto.assoc/2` constrói uma query já filtrada pela chave estrangeira:
+
+```elixir
+import Ecto.Query
+
+user = Repo.get(MeuApp.User, 1)
+
+# Uma query "os posts deste usuário", que você pode compor mais ainda:
+posts_publicados =
+  user
+  |> Ecto.assoc(:posts)
+  |> where([p], p.titulo != "")
+  |> order_by([p], desc: p.inserted_at)
+  |> Repo.all()
+```
+
+A diferença para o `preload`: `preload` **preenche** o campo `posts` na struct do usuário;
+`Ecto.assoc` te dá uma **query** que você pode filtrar, ordenar e paginar antes de executar.
+Use `preload` quando quer o dado pendurado no registro; use `Ecto.assoc` quando quer
+consultar os relacionados com critérios próprios.
+
+## 📖 `Ecto.build_assoc`: criar associados já ligados
+
+Para criar um registro **filho** já com a chave estrangeira preenchida, use
+`Ecto.build_assoc/3`. Ele monta a struct do associado com o `user_id` correto a partir do pai:
+
+```elixir
+user = Repo.get(MeuApp.User, 1)
+
+post =
+  Ecto.build_assoc(user, :posts, titulo: "Meu primeiro post", corpo: "Conteúdo...")
+
+# post.user_id já vem preenchido com o id do user:
+post.user_id # => 1
+
+{:ok, post} = Repo.insert(post)
+```
+
+Sem `build_assoc`, você teria que lembrar de setar `user_id: user.id` na mão. Com ele, o Ecto
+faz isso por você e ainda deixa claro o relacionamento.
+
+## 📖 `cast_assoc` e `put_assoc`: dados aninhados em changesets
+
+Os dois anteriores criam **um** associado de cada vez. Mas e quando você recebe, de um
+formulário ou de um JSON, um pai **com os filhos juntos** — um usuário e seus posts numa única
+estrutura aninhada? É aí que entram `cast_assoc` e `put_assoc`, usados dentro de changesets.
+
+### `cast_assoc`: validar e converter filhos a partir de dados crus
+
+Use `cast_assoc` quando os dados dos filhos vêm **crus** (de um formulário, por exemplo) e
+precisam passar pelo **changeset deles** para validação. Cada schema fornece sua própria função
+de changeset:
+
+```elixir
+defmodule MeuApp.Post do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "posts" do
+    field :titulo, :string
+    field :corpo, :string
+    belongs_to :user, MeuApp.User
+    timestamps()
+  end
+
+  def changeset(post, attrs) do
+    post
+    |> cast(attrs, [:titulo, :corpo])
+    |> validate_required([:titulo])
+  end
+end
+
+defmodule MeuApp.User do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "users" do
+    field :nome, :string
+    field :email, :string
+    has_many :posts, MeuApp.Post
+    timestamps()
+  end
+
+  def changeset(user, attrs) do
+    user
+    |> cast(attrs, [:nome, :email])
+    |> validate_required([:nome])
+    |> cast_assoc(:posts)
+  end
+end
+```
+
+Agora um único `Repo.insert` grava o usuário **e** seus posts, validando cada um:
+
+```elixir
+attrs = %{
+  nome: "Ana",
+  email: "ana@exemplo.com",
+  posts: [
+    %{titulo: "Primeiro", corpo: "..."},
+    %{titulo: "Segundo", corpo: "..."}
+  ]
+}
+
+{:ok, user} =
+  %MeuApp.User{}
+  |> MeuApp.User.changeset(attrs)
+  |> Repo.insert()
+
+# user.posts já vem com os dois posts inseridos, cada um com user_id preenchido.
+```
+
+Se algum post falhar na validação (por exemplo, `titulo` em branco), o `Repo.insert` devolve
+`{:error, changeset}` e **nada** é gravado — tudo acontece numa transação.
+
+:::warning[Ao **atualizar** um pai com filhos: configure `on_replace`]
+O exemplo acima **insere** um pai novo com filhos novos. Mas, quando você usa `cast_assoc`/`put_assoc`
+para **atualizar** um pai já existente — substituindo, removendo ou reordenando filhos —, o Ecto
+precisa saber **o que fazer com os filhos que saíram** da lista. Se você não disser, ele recusa a
+operação com um erro como:
+
+```
+** (RuntimeError) you are attempting to change relation :posts ...
+You can set the `:on_replace` option ...
+```
+
+A solução é declarar a estratégia na própria associação, com a opção `on_replace:`:
+
+```elixir
+# no User:
+has_many :posts, MeuApp.Post, on_replace: :delete
+```
+
+As opções mais comuns: **`:delete`** (apaga o filho removido), **`:nilify`** (zera a FK do filho,
+desligando-o do pai sem apagá-lo) e **`:delete_if_exists`**. Para inserções "do zero" você não
+precisa disso; o `on_replace` só entra em cena ao **substituir** uma associação existente — é o
+caso do exercício 5 de `put_assoc` com `many_to_many`, mais adiante.
+:::
+
+### `put_assoc`: associar structs/changesets já existentes
+
+Use `put_assoc` quando você **já tem** os registros associados (structs ou changesets prontos),
+e só quer **vinculá-los** — sem passá-los por um cast de dados crus. O caso mais comum é o
+`many_to_many` com tags já existentes (que veremos a seguir), mas o princípio vale para
+qualquer associação:
+
+```elixir
+posts = Repo.all(MeuApp.Post)  # posts que já existem no banco
+
+user_changeset =
+  %MeuApp.User{}
+  |> MeuApp.User.changeset(%{nome: "Bia"})
+  |> Ecto.Changeset.put_assoc(:posts, posts)
+```
+
+A regra prática: **`cast_assoc`** quando os filhos chegam como **mapas crus** que precisam ser
+validados; **`put_assoc`** quando você já tem as **structs/changesets** prontas e só quer
+estabelecer o vínculo.
+
+## 📖 `many_to_many`: posts e tags
+
+O muitos-para-muitos precisa de uma **tabela de junção** (`posts_tags`), com uma chave
+estrangeira para cada lado. Declaramos a associação com `many_to_many ... join_through:`:
+
+```elixir
+defmodule MeuApp.Tag do
+  use Ecto.Schema
+
+  schema "tags" do
+    field :nome, :string
+
+    many_to_many :posts, MeuApp.Post, join_through: "posts_tags"
+
+    timestamps()
+  end
+end
+
+# E no Post:
+#   many_to_many :tags, MeuApp.Tag, join_through: "posts_tags"
+```
+
+A migration da tabela de junção, em esboço:
+
+```elixir
+create table(:posts_tags, primary_key: false) do
+  add :post_id, references(:posts, on_delete: :delete_all)
+  add :tag_id, references(:tags, on_delete: :delete_all)
+end
+
+create unique_index(:posts_tags, [:post_id, :tag_id])
+```
+
+Para **vincular** tags existentes a um post, `put_assoc` é a ferramenta certa — você já tem as
+structs de `Tag`, só quer estabelecer o vínculo:
+
+```elixir
+tags = Repo.all(MeuApp.Tag)
+
+{:ok, post} =
+  %MeuApp.Post{}
+  |> MeuApp.Post.changeset(%{titulo: "Sobre Elixir"})
+  |> Ecto.Changeset.put_assoc(:tags, tags)
+  |> Repo.insert()
+
+post = Repo.preload(post, :tags)
+post.tags # => [%MeuApp.Tag{nome: "elixir"}, %MeuApp.Tag{nome: "ecto"}, ...]
+```
+
+O Ecto cuida de inserir as linhas certas em `posts_tags` automaticamente. E, como sempre, para
+**ler** as tags de volta você precisa do `preload` — não há mágica.
+
+## 🧪 Experimente no IEx
+
+Assumindo o `Repo` configurado, o banco criado e ao menos um usuário com posts gravados, abra
+o `iex -S mix` e experimente:
+
+```elixir
+# 1. Carregar um usuário: a associação NÃO vem preenchida
+iex> user = MeuApp.Repo.get(MeuApp.User, 1)
+%MeuApp.User{id: 1, nome: "Ana", posts: #Ecto.Association.NotLoaded<...>, ...}
+
+# 2. Acessar a associação não carregada mostra a marca especial
+iex> user.posts
+#Ecto.Association.NotLoaded<association :posts is not loaded>
+
+# 3. Preload preenche a associação (e devolve uma NOVA struct)
+iex> user = MeuApp.Repo.preload(user, :posts)
+%MeuApp.User{id: 1, nome: "Ana", posts: [%MeuApp.Post{...}], ...}
+
+iex> user.posts
+[%MeuApp.Post{titulo: "Olá", ...}]
+
+# 4. build_assoc cria um filho já com a FK preenchida
+iex> post = Ecto.build_assoc(user, :posts, titulo: "Novo", corpo: "...")
+iex> post.user_id
+1
+
+# 5. Ecto.assoc devolve uma query a partir do registro
+iex> import Ecto.Query
+iex> user |> Ecto.assoc(:posts) |> MeuApp.Repo.aggregate(:count)
+1
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Acessar uma associação que não foi carregada.** Este é o tropeço número um. Se você fizer
+`user.posts` sem antes dar `preload`, **não** recebe uma lista vazia — recebe a struct
+`%Ecto.Association.NotLoaded{}`. E qualquer função que espere uma lista vai quebrar:
+
+```elixir
+user = MeuApp.Repo.get(MeuApp.User, 1)
+length(user.posts)
+# ** (ArgumentError) errors were found at the given arguments:
+#   * 1st argument: not a list
+```
+
+A solução é **carregar a associação** antes: `user = Repo.preload(user, :posts)`. Lembre-se de
+que `preload` devolve uma **nova** struct — reatribua o resultado, ou o original continua sem
+os dados.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer que `preload` não muta.** `Repo.preload(user, :posts)` retorna uma struct nova.
+  Se você escrever só `Repo.preload(user, :posts)` sem capturar o retorno, o `user` original
+  continua com a associação não carregada.
+- **Confundir `cast_assoc` com `put_assoc`.** `cast_assoc` é para **mapas crus** que precisam
+  ser validados pelo changeset do filho; `put_assoc` é para **structs/changesets prontos** que
+  você só quer vincular. Usar o errado costuma resultar em dados não gravados ou em erro.
+- **Procurar a chave estrangeira no lado errado.** A FK (`user_id`) fica na tabela do lado
+  **`belongs_to`** (em `posts`), nunca no lado `has_many`. O `has_many` não adiciona coluna
+  nenhuma.
+- **Esquecer a tabela de junção no `many_to_many`.** Sem a tabela `posts_tags` (e a migration
+  dela), o `join_through:` não tem onde gravar os vínculos.
+- **Tentar `preload` num campo que é só uma `field`, não uma associação.** `preload` só
+  funciona sobre associações declaradas (`has_many`, `belongs_to`, etc.), não sobre colunas
+  comuns.
+
+## ✏️ Exercícios
+
+Considere os schemas `User` (com `has_many :posts`), `Post` (com `belongs_to :user` e
+`has_many :comments`) e `Tag` (com `many_to_many :posts`). Tente cada exercício **antes** de
+abrir a solução.
+
+**1. 🟢** Você carregou `user = Repo.get(User, 1)` e precisa imprimir os títulos dos posts
+dele. Escreva o código que **carrega** a associação `:posts` e devolve a lista de títulos.
+
+**2. 🟢** Você tem um `user` já carregado e quer criar um novo post pertencente a ele, com
+título `"Rascunho"`, **sem** setar `user_id` na mão. Escreva o código que cria e insere esse
+post.
+
+**3. 🟡** Dado um `post` já carregado, monte uma **query** (sem carregar tudo) que devolva
+apenas os comentários daquele post cujo `texto` não seja vazio, ordenados por `inserted_at`
+crescente. Execute com `Repo.all`.
+
+**4. 🟡** Você recebeu este mapa cru vindo de um formulário e quer gravar o usuário **com** os
+posts numa só operação, validando cada post:
+
+```elixir
+attrs = %{
+  nome: "Léo",
+  posts: [%{titulo: "A"}, %{titulo: "B"}]
+}
+```
+
+Escreva a função `User.changeset/2` (com `cast_assoc`) e a chamada de `Repo.insert` que faz
+isso. O que acontece se um dos posts vier com `titulo` em branco?
+
+**5. 🔴** Você tem um `post` recém-criado e uma lista de `tags` **já existentes** no banco
+(`tags = Repo.all(Tag)`). Vincule todas essas tags ao post (relacionamento `many_to_many`) e,
+depois, recarregue o post de forma que `post.tags` traga as tags vinculadas. Explique por que
+`put_assoc` é mais apropriado que `cast_assoc` aqui.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+user = Repo.preload(user, :posts)
+titulos = Enum.map(user.posts, & &1.titulo)
+# => ["Olá", "Ecto", ...]
+```
+
+O `preload` é obrigatório: sem ele, `user.posts` seria `%Ecto.Association.NotLoaded{}` e o
+`Enum.map` quebraria. Note que reatribuímos `user` ao resultado do `preload`.
+
+**2.**
+
+```elixir
+{:ok, post} =
+  user
+  |> Ecto.build_assoc(:posts, titulo: "Rascunho")
+  |> Repo.insert()
+
+post.user_id # => id do user, preenchido automaticamente
+```
+
+`build_assoc` monta a struct do post já com `user_id` ligado ao usuário — não precisamos setar
+a chave estrangeira manualmente.
+
+**3.**
+
+```elixir
+import Ecto.Query
+
+comentarios =
+  post
+  |> Ecto.assoc(:comments)
+  |> where([c], c.texto != "")
+  |> order_by([c], asc: c.inserted_at)
+  |> Repo.all()
+```
+
+Usamos `Ecto.assoc` (e não `preload`) porque queremos uma **query** filtrável, não apenas
+pendurar os comentários na struct do post.
+
+**4.**
+
+```elixir
+defmodule MeuApp.User do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "users" do
+    field :nome, :string
+    has_many :posts, MeuApp.Post
+    timestamps()
+  end
+
+  def changeset(user, attrs) do
+    user
+    |> cast(attrs, [:nome])
+    |> validate_required([:nome])
+    |> cast_assoc(:posts)
+  end
+end
+
+attrs = %{nome: "Léo", posts: [%{titulo: "A"}, %{titulo: "B"}]}
+
+{:ok, user} =
+  %MeuApp.User{}
+  |> MeuApp.User.changeset(attrs)
+  |> Repo.insert()
+```
+
+Se algum post vier com `titulo` em branco, o changeset do `Post` (que tem
+`validate_required([:titulo])`) falha, o changeset do `User` fica inválido, e o `Repo.insert`
+devolve `{:error, changeset}` — **nada** é gravado, porque a operação inteira roda numa
+transação.
+
+**5.**
+
+```elixir
+tags = Repo.all(MeuApp.Tag)
+
+{:ok, post} =
+  post
+  |> Repo.preload(:tags)            # necessário antes de substituir a associação
+  |> Ecto.Changeset.change()
+  |> Ecto.Changeset.put_assoc(:tags, tags)
+  |> Repo.update()
+
+post = Repo.preload(post, :tags, force: true)
+post.tags # => [%MeuApp.Tag{...}, ...]
+```
+
+`put_assoc` é o certo aqui porque as `tags` **já existem** como structs no banco — só queremos
+estabelecer o **vínculo** (gravar as linhas em `posts_tags`), não validar mapas crus. Se
+usássemos `cast_assoc`, o Ecto tentaria tratar as tags como dados a serem inseridos/atualizados
+campo a campo, o que não é o que queremos. Note também o `preload(:tags)` **antes** do
+`put_assoc`: para substituir uma associação `many_to_many`, o Ecto precisa saber o estado
+atual dela. (Para um `has_many`, essa substituição exigiria ainda a opção `on_replace:` na
+declaração da associação — veja a nota na seção de `cast_assoc`. No `many_to_many` via
+`join_through`, o padrão já cuida das linhas da tabela de junção.)
+
+</details>
+
+## 📎 Resumo
+
+- Associações são declaradas no schema: **`belongs_to`** (lado da chave estrangeira),
+  **`has_many`** / **`has_one`** (lado oposto) e **`many_to_many`** (via `join_through:` e uma
+  tabela de junção).
+- A **chave estrangeira** sempre mora na tabela do lado **`belongs_to`**.
+- O Ecto **não** tem _lazy loading_: uma associação não carregada aparece como
+  **`%Ecto.Association.NotLoaded{}`**. Isso é proposital e evita o **problema N+1** silencioso.
+- **`Repo.preload`** carrega associações de forma explícita (e resolve o N+1, com uma única
+  query extra para listas) — devolvendo sempre uma **nova** struct.
+- **`Ecto.assoc`** te dá uma **query** a partir de um registro; **`Ecto.build_assoc`** cria um
+  filho já com a FK preenchida.
+- Em changesets, **`cast_assoc`** valida e converte **filhos crus** (de formulários), enquanto
+  **`put_assoc`** **vincula** structs/changesets **já prontos** — comum no `many_to_many`.
+
+## ➡️ Próximos passos
+
+Vimos que `cast_assoc` grava um pai e seus filhos numa só operação atômica — graças a uma
+**transação** por baixo. Na próxima lição vamos olhar essas transações de frente: como agrupar
+várias operações de banco de modo que **todas** aconteçam ou **nenhuma** aconteça, usando
+`Repo.transaction` e o elegante `Ecto.Multi`.
+
+👉 [Transações e Ecto.Multi](./transacoes-multi)

@@ -1,0 +1,565 @@
+---
+sidebar_position: 8
+title: "Mini-projeto: uma suíte de testes completa"
+description: "Escreva testes de verdade para a calculadora: unitários, doctests e uma propriedade."
+---
+
+# Mini-projeto: uma suíte de testes completa
+
+Chegou a hora de juntar tudo o que vimos neste módulo em um projeto real. Vamos pegar a
+**Calculadora** que construímos lá no módulo de fundamentos e dar a ela uma suíte de testes
+que um time de verdade ficaria orgulhoso de ter: **testes unitários** cobrindo cada operação
+(inclusive o caso de erro), **`setup`** para os dados comuns, **doctests** que transformam a
+documentação em testes automáticos e, por fim, uma **propriedade** com `StreamData` que
+valida o comportamento para milhares de entradas geradas sozinhas.
+
+No fim, você vai rodar `mix test` e ver tudo passar de uma vez — unitários, doctests e
+propriedades, lado a lado.
+
+## 🎯 O que você vai aprender
+
+- Organizar uma suíte de testes **unitários** com `describe` e `assert`.
+- Usar **`setup`** para preparar dados comuns sem repetição.
+- Escrever **doctests** nos `@doc` das funções e ligá-los ao teste com `doctest`.
+- Adicionar pelo menos uma **propriedade** com `StreamData` (comutatividade da soma e o
+  "ida e volta" soma/subtração).
+- **Montar o projeto Mix** com a dependência `stream_data` e rodar tudo com `mix test`.
+
+## 📖 O projeto: estrutura e setup
+
+Vamos criar um projeto Mix novo. Se quiser, reaproveite um já existente — o que importa é a
+estrutura de pastas `lib/` (código) e `test/` (testes).
+
+```bash
+mix new calculadora
+cd calculadora
+```
+
+A única dependência externa deste mini-projeto é o **`stream_data`**, que dá o suporte a
+testes baseados em propriedades. Abra o `mix.exs` e adicione-o à lista de `deps`. Repare no
+`only: [:dev, :test]`: ele só é necessário durante o desenvolvimento e os testes, não em
+produção.
+
+```elixir
+# mix.exs
+defmodule Calculadora.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :calculadora,
+      version: "0.1.0",
+      elixir: "~> 1.19",
+      start_permanent: Mix.env() == :prod,
+      deps: deps()
+    ]
+  end
+
+  def application do
+    [
+      extra_applications: [:logger]
+    ]
+  end
+
+  defp deps do
+    [
+      {:stream_data, "~> 1.1", only: [:dev, :test]}
+    ]
+  end
+end
+```
+
+Agora baixe a dependência:
+
+```bash
+mix deps.get
+```
+
+:::note
+Sem o `stream_data` instalado, a parte de **propriedades** não compila — mas os **testes
+unitários** e os **doctests** rodam normalmente, pois usam apenas o `ExUnit`, que já vem
+embutido. Ou seja: se você só quer praticar a primeira metade da lição, pode pular o
+`stream_data` por enquanto.
+:::
+
+## 📖 O código: `Calculadora` com `@doc` e doctests
+
+Crie o arquivo `lib/calculadora.ex`. Esta é a mesma calculadora de antes, mas agora cada
+função devolve `{:ok, resultado}` ou `{:error, motivo}` e traz **exemplos na documentação**.
+Esses exemplos com `iex>` não são enfeite: o doctest vai **executá-los** e conferir que a
+saída ainda bate. Documentação que mente vira teste vermelho.
+
+```elixir
+# lib/calculadora.ex
+defmodule Calculadora do
+  @moduledoc """
+  Uma calculadora simples que devolve sempre `{:ok, resultado}` ou
+  `{:error, motivo}`, no estilo idiomático de Elixir.
+  """
+
+  @doc """
+  Soma dois números.
+
+  ## Exemplos
+
+      iex> Calculadora.soma(2, 3)
+      {:ok, 5}
+
+      iex> Calculadora.soma(-1, 1)
+      {:ok, 0}
+
+  """
+  def soma(a, b), do: {:ok, a + b}
+
+  @doc """
+  Subtrai `b` de `a`.
+
+  ## Exemplos
+
+      iex> Calculadora.subtrai(10, 4)
+      {:ok, 6}
+
+  """
+  def subtrai(a, b), do: {:ok, a - b}
+
+  @doc """
+  Multiplica dois números.
+
+  ## Exemplos
+
+      iex> Calculadora.multiplica(3, 5)
+      {:ok, 15}
+
+  """
+  def multiplica(a, b), do: {:ok, a * b}
+
+  @doc """
+  Divide `a` por `b`. Devolve `{:error, :divisao_por_zero}` quando o divisor é 0.
+
+  ## Exemplos
+
+      iex> Calculadora.divide(10, 2)
+      {:ok, 5.0}
+
+      iex> Calculadora.divide(7, 0)
+      {:error, :divisao_por_zero}
+
+  """
+  def divide(_a, 0), do: {:error, :divisao_por_zero}
+  def divide(a, b), do: {:ok, a / b}
+end
+```
+
+Dois detalhes importantes deste módulo:
+
+1. **A cláusula de divisão por zero vem primeiro.** `def divide(_a, 0)` casa o `0` literal
+   no divisor **antes** da cláusula genérica `def divide(a, b)`. Como o Elixir testa as
+   cláusulas de cima para baixo, qualquer divisão por zero é capturada e devolve
+   `{:error, :divisao_por_zero}` em vez de explodir com um erro de aritmética.
+2. **O retorno de `divide/2` é um float.** `10 / 2` em Elixir vale `5.0`, não `5` — por isso
+   o doctest espera `{:ok, 5.0}`. Se a documentação dissesse `{:ok, 5}`, o doctest falharia,
+   e isso é exatamente o tipo de erro sutil que queremos que ele pegue.
+
+:::tip[Vindo de POO]
+Em Java ou C#, o exemplo de uso da função mora no Javadoc/XML doc — um comentário que **não
+roda** e que, com o tempo, fica desatualizado em silêncio. Em Elixir, aquele bloco com
+`iex>` no `@doc` **é** um teste: o `doctest` o executa e quebra a build se a saída mudar.
+A documentação e o código nunca podem divergir, porque um valida o outro a cada `mix test`.
+:::
+
+## 📖 Os testes: unitários, `setup`, doctest e propriedade
+
+Agora o coração do mini-projeto. Crie `test/calculadora_test.exs`. Vamos dissecá-lo logo
+abaixo, mas primeiro veja o arquivo inteiro:
+
+```elixir
+# test/calculadora_test.exs
+defmodule CalculadoraTest do
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  doctest Calculadora
+
+  setup do
+    %{a: 12, b: 4}
+  end
+
+  describe "soma/2" do
+    test "soma dois positivos", %{a: a, b: b} do
+      assert Calculadora.soma(a, b) == {:ok, 16}
+    end
+
+    test "soma com zero é o elemento neutro" do
+      assert Calculadora.soma(7, 0) == {:ok, 7}
+    end
+  end
+
+  describe "subtrai/2" do
+    test "subtrai dois números", %{a: a, b: b} do
+      assert Calculadora.subtrai(a, b) == {:ok, 8}
+    end
+  end
+
+  describe "multiplica/2" do
+    test "multiplica dois números", %{a: a, b: b} do
+      assert Calculadora.multiplica(a, b) == {:ok, 48}
+    end
+
+    test "multiplicar por zero dá zero" do
+      assert Calculadora.multiplica(99, 0) == {:ok, 0}
+    end
+  end
+
+  describe "divide/2" do
+    test "divisão normal devolve float", %{a: a, b: b} do
+      assert Calculadora.divide(a, b) == {:ok, 3.0}
+    end
+
+    test "divisão por zero devolve erro" do
+      assert Calculadora.divide(10, 0) == {:error, :divisao_por_zero}
+    end
+  end
+
+  describe "propriedades" do
+    property "soma é comutativa: soma(a, b) == soma(b, a)" do
+      check all a <- integer(),
+                b <- integer() do
+        assert Calculadora.soma(a, b) == Calculadora.soma(b, a)
+      end
+    end
+
+    property "somar e depois subtrair o mesmo valor volta ao original" do
+      check all a <- integer(),
+                b <- integer() do
+        {:ok, somado} = Calculadora.soma(a, b)
+        assert Calculadora.subtrai(somado, b) == {:ok, a}
+      end
+    end
+  end
+end
+```
+
+Vamos por partes.
+
+### As duas linhas de `use`
+
+```elixir
+use ExUnit.Case, async: true
+use ExUnitProperties
+```
+
+`use ExUnit.Case` traz as macros `test`, `assert`, `describe`, `setup` e companhia. O
+`async: true` permite que este módulo de testes rode **em paralelo** com outros — seguro
+aqui, porque a calculadora é feita de **funções puras**, sem estado compartilhado nem
+efeitos colaterais. `use ExUnitProperties` (que vem do `stream_data`) habilita as macros
+`property` e `check all`.
+
+### `doctest Calculadora`
+
+```elixir
+doctest Calculadora
+```
+
+Uma linha só. Ela varre **todos** os `@doc` e o `@moduledoc` do módulo `Calculadora`,
+encontra os blocos `iex>` e os transforma em testes automáticos. Os seis exemplos que
+escrevemos na documentação viram seis doctests sem que precisemos repetir nada.
+
+### `setup`: dados comuns sem repetição
+
+```elixir
+setup do
+  %{a: 12, b: 4}
+end
+```
+
+O bloco `setup` roda **antes de cada teste** e o mapa que ele devolve fica disponível no
+**contexto** do teste. Por isso vários testes recebem `%{a: a, b: b}` como segundo argumento
+e já entram com `a = 12` e `b = 4` desestruturados — sem ficar repetindo esses números em
+cada `test`. Os testes que não precisam dos valores (como "soma com zero") simplesmente não
+os pedem.
+
+### As propriedades
+
+```elixir
+property "soma é comutativa: soma(a, b) == soma(b, a)" do
+  check all a <- integer(),
+            b <- integer() do
+    assert Calculadora.soma(a, b) == Calculadora.soma(b, a)
+  end
+end
+```
+
+Em vez de escolher números à mão, declaramos uma **propriedade** — algo que deve valer para
+**qualquer** par de inteiros. O `check all a <- integer(), b <- integer()` pede ao
+`StreamData` que **gere** centenas de pares automaticamente e rode a asserção em todos. A
+segunda propriedade verifica uma invariante clássica: se você soma `b` e depois subtrai `b`,
+volta ao valor original. São duas afirmações fortes, testadas com muito mais variedade do
+que qualquer lista de exemplos escrita à mão.
+
+## 🧪 Experimente no IEx
+
+Antes de rodar a suíte, vale brincar com a calculadora direto no IEx para ter intuição do que
+os testes verificam. Inicie o IEx **dentro do projeto** com `iex -S mix` (assim ele já
+compila e carrega o módulo `Calculadora`):
+
+```elixir
+iex> Calculadora.soma(2, 3)
+{:ok, 5}
+
+iex> Calculadora.subtrai(10, 4)
+{:ok, 6}
+
+iex> Calculadora.multiplica(3, 5)
+{:ok, 15}
+
+iex> Calculadora.divide(10, 2)
+{:ok, 5.0}
+
+iex> Calculadora.divide(7, 0)
+{:error, :divisao_por_zero}
+```
+
+Agora rode a suíte completa:
+
+```bash
+mix test
+```
+
+A saída deve ser parecida com esta:
+
+```bash
+Running ExUnit with seed: 482548, max_cases: 22
+
+...............
+Finished in 0.06 seconds (0.06s async, 0.00s sync)
+6 doctests, 2 properties, 7 tests, 0 failures
+```
+
+Repare na última linha: o `ExUnit` conta separadamente **6 doctests**, **2 properties** e
+**7 tests** (os unitários), e some tudo em **0 failures**. Cada pontinho `.` é um teste que
+passou.
+
+Quer ver o nome de cada teste rodando? Use o modo detalhado:
+
+```bash
+mix test --trace
+```
+
+```bash
+CalculadoraTest [test/calculadora_test.exs]
+  * doctest Calculadora.soma/2 (1) (0.00ms) [L#5]
+  * doctest Calculadora.divide/2 (5) (0.00ms) [L#5]
+  * test soma/2 soma dois positivos (0.00ms) [L#12]
+  * test divide/2 divisão por zero devolve erro (0.00ms) [L#42]
+  * property propriedades soma é comutativa: soma(a, b) == soma(b, a) (1.1ms) [L#48]
+  ...
+Finished in 0.07 seconds (0.07s async, 0.00s sync)
+6 doctests, 2 properties, 7 tests, 0 failures
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Doctest que não bate com a saída real.** Se a documentação afirma um valor diferente do que
+a função devolve, o doctest falha — e a mensagem mostra exatamente os dois lados. Se você
+tivesse escrito `{:ok, 6}` no exemplo de `soma(2, 3)`, veria:
+
+```bash
+  1) doctest Calculadora.soma/2 (1) (CalculadoraTest)
+     test/calculadora_test.exs:5
+     Doctest failed
+     doctest:
+       iex> Calculadora.soma(2, 3)
+       {:ok, 6}
+     code:  Calculadora.soma(2, 3) === {:ok, 6}
+     left:  {:ok, 5}
+     right: {:ok, 6}
+     stacktrace:
+       lib/calculadora.ex:12: Calculadora (module)
+```
+
+O `left` é o valor **real** da função; o `right` é o que a documentação prometeu. Corrija a
+documentação (ou o código) e o teste volta a passar.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `doctest Calculadora` no arquivo de teste.** Sem essa linha, seus exemplos de
+  `@doc` viram comentário bonito e **nada é executado**. O contador continua mostrando
+  `0 doctests`. Se você caprichou nos exemplos mas eles não aparecem na contagem, é isso.
+- **Usar `property` sem o `use ExUnitProperties`.** A macro `property` (e o `check all`) vêm
+  do `stream_data`. Sem o `use ExUnitProperties` no topo, você recebe
+  `undefined function property/2` na compilação.
+- **Esperar `{:ok, 5}` na divisão.** Em Elixir, `/` sempre devolve **float**: `10 / 2` é
+  `5.0`. Se o teste espera `{:ok, 5}`, ele falha por `5.0 != 5`. Para divisão inteira existe
+  `div/2`, mas aqui usamos `/` de propósito.
+- **Marcar `async: true` em testes que compartilham estado.** Aqui é seguro porque tudo é
+  função pura. Em testes que mexem em banco, arquivos ou processos globais, o paralelismo
+  pode causar interferência — nesse caso, deixe `async: false`.
+
+## ✏️ Desafios extras
+
+Já temos uma suíte verde. Estes desafios a deixam ainda mais robusta. Tente cada um e rode
+`mix test` para conferir.
+
+**1. 🟢** Adicione um `describe "multiplica/2"` com um teste que verifique a **propriedade do
+elemento neutro**: multiplicar qualquer número por `1` devolve o próprio número. Use os
+valores do `setup` (`a = 12`).
+
+**2. 🟢** Escreva um doctest novo no `@doc` de `divide/2` mostrando que `divide(9, 3)` devolve
+`{:ok, 3.0}`. Rode `mix test` e confirme que o contador de doctests **aumentou** de 6 para 7.
+
+**3. 🟡** Crie uma **propriedade** afirmando que a multiplicação é **comutativa**:
+`multiplica(a, b)` deve ser igual a `multiplica(b, a)` para quaisquer inteiros `a` e `b`.
+Modele-a no mesmo estilo da propriedade de comutatividade da soma.
+
+**4. 🟡** Adicione uma propriedade que valide o "ida e volta" da multiplicação/divisão:
+para qualquer inteiro `a` e qualquer inteiro `b` **diferente de zero**, multiplicar `a` por
+`b` e depois dividir por `b` deve voltar a `a`. Dica: gere `b` com
+`integer() |> filter(&(&1 != 0))` e lembre que `divide/2` devolve **float**, então compare
+contra `a / 1` (ou converta com cuidado).
+
+**5. 🔴** Escreva uma propriedade que **deveria falhar de propósito** afirmando que a
+subtração é comutativa (`subtrai(a, b) == subtrai(b, a)`). Rode `mix test`, leia a saída e
+identifique o **menor** par de valores que o `StreamData` encontrou para quebrar a
+propriedade. Depois **remova** essa propriedade — ela só serve para você ver o _shrinking_ em
+ação.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Dentro do `describe "multiplica/2"`:
+
+```elixir
+test "multiplicar por 1 é o elemento neutro", %{a: a} do
+  assert Calculadora.multiplica(a, 1) == {:ok, a}
+end
+```
+
+**2.** No `@doc` de `divide/2`, acrescente mais um exemplo no bloco `## Exemplos`:
+
+```elixir
+@doc """
+Divide `a` por `b`. Devolve `{:error, :divisao_por_zero}` quando o divisor é 0.
+
+## Exemplos
+
+    iex> Calculadora.divide(10, 2)
+    {:ok, 5.0}
+
+    iex> Calculadora.divide(9, 3)
+    {:ok, 3.0}
+
+    iex> Calculadora.divide(7, 0)
+    {:error, :divisao_por_zero}
+
+"""
+```
+
+Depois de rodar `mix test`, a linha final passa a mostrar `7 doctests`.
+
+**3.** Mais uma `property` dentro do `describe "propriedades"`:
+
+```elixir
+property "multiplicação é comutativa: multiplica(a, b) == multiplica(b, a)" do
+  check all a <- integer(),
+            b <- integer() do
+    assert Calculadora.multiplica(a, b) == Calculadora.multiplica(b, a)
+  end
+end
+```
+
+**4.** A parte sutil é lidar com o float que a divisão devolve:
+
+```elixir
+property "multiplicar e depois dividir pelo mesmo valor volta ao original" do
+  check all a <- integer(),
+            b <- integer() |> filter(&(&1 != 0)) do
+    {:ok, produto} = Calculadora.multiplica(a, b)
+    assert Calculadora.divide(produto, b) == {:ok, a / 1}
+  end
+end
+```
+
+Comparamos com `a / 1` porque `divide/2` sempre devolve **float**: se `a` é o inteiro `12`,
+o lado esquerdo será `{:ok, 12.0}`, então o lado direito precisa ser `12.0` também, e
+`12 / 1` vale `12.0`.
+
+:::tip[Quando o float não é "redondo": `assert_in_delta`]
+Aqui o `==` funciona porque `produto / b` fecha em um valor **exato**. Mas, na vida real, contas
+com float sofrem de **imprecisão de ponto flutuante** (`0.1 + 0.2` vale `0.30000000000000004`,
+não `0.3`). Quando o resultado **calculado** pode ter essa imprecisão, troque a igualdade pela
+macro **`assert_in_delta/3`**, que admite uma margem de erro:
+
+```elixir
+{:ok, resultado} = Calculadora.divide(produto, b)
+assert_in_delta(resultado, a / 1, 0.0001)
+```
+
+Regra prática: float calculado se compara por **proximidade** (`assert_in_delta`), não por
+igualdade exata.
+:::
+
+**5.** A propriedade que falha de propósito:
+
+```elixir
+property "subtração é comutativa (FALHA de propósito)" do
+  check all a <- integer(),
+            b <- integer() do
+    {:ok, ab} = Calculadora.subtrai(a, b)
+    {:ok, ba} = Calculadora.subtrai(b, a)
+    assert ab == ba
+  end
+end
+```
+
+Ao rodar, o `StreamData` encolhe (_shrink_) o contraexemplo até o **menor** par possível:
+
+```bash
+  1) property subtração é comutativa (FALHA de propósito) (CalculadoraTest)
+     Failed with generated values (after 0 successful runs):
+
+         * Clause:    a <- integer()
+           Generated: 1
+
+         * Clause:    b <- integer()
+           Generated: 0
+
+     Assertion with == failed
+     code:  assert ab == ba
+     left:  1
+     right: -1
+```
+
+Ou seja: `a = 1`, `b = 0` já basta para quebrar a "comutatividade" da subtração, porque
+`1 - 0 == 1` mas `0 - 1 == -1`. Esse é o poder do _shrinking_: em vez de despejar o primeiro
+valor aleatório enorme que falhou, o `StreamData` te entrega o contraexemplo **mínimo**.
+Depois de ver isso, apague a propriedade — a subtração realmente não é comutativa.
+
+</details>
+
+## 📎 Resumo
+
+- Uma boa suíte combina **três camadas**: testes **unitários** (casos escolhidos a dedo,
+  incluindo o erro de divisão por zero), **doctests** (a documentação que se autovalida) e
+  **propriedades** (invariantes verificadas em muitas entradas geradas).
+- **`setup`** roda antes de cada teste e injeta dados comuns no **contexto**, eliminando
+  repetição.
+- **`doctest Calculadora`** transforma todos os exemplos `iex>` dos `@doc` em testes — uma
+  linha só, e a documentação nunca mais mente.
+- **`property` + `check all`** (do `stream_data`) descrevem leis como comutatividade e o
+  "ida e volta"; quando falham, o **shrinking** entrega o menor contraexemplo.
+- A dependência **`stream_data`** entra no `mix.exs` com `only: [:dev, :test]`; os unitários
+  e doctests rodam sem ela, pois usam só o `ExUnit` embutido.
+- **`mix test`** roda tudo de uma vez e resume na última linha:
+  `6 doctests, 2 properties, 7 tests, 0 failures`.
+
+## ➡️ Próximos passos
+
+Você fechou o módulo de testes sabendo cobrir lógica pura de ponta a ponta. Daqui em diante,
+o desafio muda de figura: vamos sair do mundo das funções puras e tocar nas **bordas** do
+sistema, onde mora o estado de verdade — o banco de dados. No próximo módulo, conhecemos o
+**Ecto**, a biblioteca que o Elixir usa para conversar com bancos relacionais como o
+PostgreSQL: schemas, changesets, consultas e migrações.
+
+👉 [Ecto & banco de dados](/docs/ecto-banco-de-dados)

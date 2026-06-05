@@ -1,0 +1,547 @@
+---
+sidebar_position: 12
+title: "Mini-projeto: um KV store tolerante a falhas"
+description: "Junte GenServer, Supervisor e Registry para construir um armazenamento chave-valor concorrente e auto-recuperável."
+---
+
+# Mini-projeto: um KV store tolerante a falhas
+
+Chegou a hora de juntar tudo. Ao longo do módulo você viu **processos**, **GenServer**,
+**Supervisor** e a filosofia _let it crash_. Neste mini-projeto vamos construir, do zero,
+um **armazenamento chave-valor** (um "KV store") concorrente e **auto-recuperável**: um
+servidor que guarda dados, responde a vários clientes ao mesmo tempo e — o ponto alto —
+**renasce sozinho** quando alguma coisa dá errado.
+
+Tudo aqui roda em um **único arquivo `.exs`**. Salve, rode com `elixir arquivo.exs` e veja
+acontecer.
+
+## 🎯 O que você vai aprender
+
+- Como modelar um **estado mutável** (um map) por trás de um processo imutável com `GenServer`.
+- Como separar a **API cliente** (o que quem usa chama) dos **callbacks** (o que roda dentro do servidor).
+- Como um `Supervisor` **reinicia** um servidor que quebrou — a tolerância a falhas na prática.
+- Por que o estado se **perde** no restart, e o que isso te ensina sobre design.
+- Desafios extras: **vários** stores nomeados com `Registry` + `DynamicSupervisor`, e **expiração de chaves** (TTL) com `Process.send_after`.
+
+## 📖 O plano
+
+Vamos construir duas peças:
+
+1. Um **`GenServer`** chamado `KV` que guarda um `map` no seu estado e oferece três operações: `put` (guardar), `get` (ler) e `delete` (remover).
+2. Um **`Supervisor`** que mantém esse `KV` vivo. Se ele quebrar, o supervisor o reinicia.
+
+A ideia central de um GenServer é **esconder** o processo atrás de funções normais. Quem usa
+o KV nunca manda mensagens à mão; chama `KV.put/3`, `KV.get/2` e `KV.delete/2` como se fossem
+funções comuns. Por baixo, essas funções conversam com o processo via `GenServer.call` e
+`GenServer.cast`.
+
+## 📖 O servidor `KV`
+
+Aqui está o servidor completo. Repare na divisão em dois blocos: a **API cliente** (funções
+que **você** chama, rodando no processo de quem chamou) e os **callbacks** (`handle_call`,
+`handle_cast` — o código que roda **dentro** do processo do servidor).
+
+```elixir
+defmodule KV do
+  use GenServer
+
+  # ---- API cliente (roda no processo de quem chama) ----
+
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, %{}, opts)
+  end
+
+  def put(server, chave, valor) do
+    GenServer.cast(server, {:put, chave, valor})
+  end
+
+  def get(server, chave) do
+    GenServer.call(server, {:get, chave})
+  end
+
+  def delete(server, chave) do
+    GenServer.cast(server, {:delete, chave})
+  end
+
+  # ---- Callbacks (rodam dentro do processo do servidor) ----
+
+  @impl true
+  def init(estado) do
+    {:ok, estado}
+  end
+
+  @impl true
+  def handle_call({:get, chave}, _from, estado) do
+    {:reply, Map.get(estado, chave), estado}
+  end
+
+  @impl true
+  def handle_cast({:put, chave, valor}, estado) do
+    {:noreply, Map.put(estado, chave, valor)}
+  end
+
+  def handle_cast({:delete, chave}, estado) do
+    {:noreply, Map.delete(estado, chave)}
+  end
+end
+```
+
+Vamos ler com calma as decisões importantes:
+
+- **`start_link/1`** inicia o processo com estado inicial `%{}` (um map vazio). O `opts`
+  permite passar coisas como `name:` para registrar o servidor com um nome.
+- **`get` usa `call`**: precisamos da **resposta** (o valor da chave), então usamos
+  `GenServer.call`, que é **síncrono** — bloqueia até o servidor responder.
+- **`put` e `delete` usam `cast`**: são operações de "manda e segue", não precisamos esperar
+  resposta. `GenServer.cast` é **assíncrono** e devolve `:ok` na hora.
+- Cada callback **devolve o novo estado**. Como tudo em Elixir é imutável, `Map.put` não
+  altera o map — ele cria um **novo** map, que o GenServer passa a guardar como estado.
+
+:::tip[Vindo de POO]
+Em uma classe `KVStore` de Java ou C#, você teria um campo `private Map data` e métodos
+`put`, `get`, `delete` que **mutam** esse campo. O acesso concorrente exigiria `synchronized`,
+`locks` ou um `ConcurrentHashMap` para não corromper os dados.
+
+No GenServer não existe lock nenhum. O map é **imutável** e vive dentro de **um** processo que
+processa uma mensagem **de cada vez**. Mil clientes podem chamar `KV.put` ao mesmo tempo: as
+mensagens entram numa fila e são tratadas em sequência, sem corrida. A "serialização" do acesso
+é de graça, porque é assim que processos funcionam.
+:::
+
+## 📖 O supervisor
+
+Um servidor sozinho não é tolerante a falhas: se ele quebra, fica quebrado. A peça que falta é
+o **supervisor**, cujo único trabalho é **vigiar** filhos e reiniciá-los quando morrem.
+
+```elixir
+children = [
+  %{id: KV, start: {KV, :start_link, [[name: :loja]]}}
+]
+
+{:ok, _sup} = Supervisor.start_link(children, strategy: :one_for_one)
+```
+
+Algumas explicações:
+
+- Cada filho é descrito por uma **especificação** (_child spec_): aqui dizemos que o filho tem
+  `id: KV` e é iniciado chamando `KV.start_link([name: :loja])`. O `name: :loja` registra o
+  servidor com o átomo `:loja`, para podermos chamá-lo por esse nome em vez de pelo PID.
+- **`strategy: :one_for_one`** significa: "se um filho morrer, reinicie **só aquele** filho".
+  É a estratégia mais comum.
+
+A partir de agora, o `:loja` está **sob supervisão**. Se ele cair, o supervisor o levanta de
+novo automaticamente.
+
+## 📖 Provocando um crash de propósito
+
+Para **demonstrar** a recuperação, vamos dar ao servidor uma forma fácil de quebrar. Adicione
+ao módulo `KV` uma função `crash/1` na API cliente e um callback que simplesmente estoura:
+
+```elixir
+# na API cliente:
+def crash(server) do
+  GenServer.cast(server, :crash)
+end
+
+# entre os callbacks:
+def handle_cast(:crash, _estado) do
+  raise "boom!"
+end
+```
+
+Quando alguém chama `KV.crash(:loja)`, o servidor levanta uma exceção, o processo **morre**, e
+o supervisor — que estava vigiando — entra em ação e inicia um **novo** processo no lugar.
+
+## 📖 O arquivo completo
+
+Junte tudo em um arquivo `kv.exs`:
+
+```elixir
+defmodule KV do
+  use GenServer
+
+  # ---- API cliente ----
+
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, %{}, opts)
+  end
+
+  def put(server, chave, valor), do: GenServer.cast(server, {:put, chave, valor})
+  def get(server, chave), do: GenServer.call(server, {:get, chave})
+  def delete(server, chave), do: GenServer.cast(server, {:delete, chave})
+  def crash(server), do: GenServer.cast(server, :crash)
+
+  # ---- Callbacks ----
+
+  @impl true
+  def init(estado), do: {:ok, estado}
+
+  @impl true
+  def handle_call({:get, chave}, _from, estado) do
+    {:reply, Map.get(estado, chave), estado}
+  end
+
+  @impl true
+  def handle_cast({:put, chave, valor}, estado) do
+    {:noreply, Map.put(estado, chave, valor)}
+  end
+
+  def handle_cast({:delete, chave}, estado) do
+    {:noreply, Map.delete(estado, chave)}
+  end
+
+  def handle_cast(:crash, _estado) do
+    raise "boom!"
+  end
+end
+
+# Sobe o supervisor cuidando de um KV chamado :loja
+children = [
+  %{id: KV, start: {KV, :start_link, [[name: :loja]]}}
+]
+
+{:ok, _sup} = Supervisor.start_link(children, strategy: :one_for_one)
+
+# --- Uso normal ---
+KV.put(:loja, :saldo, 999)
+IO.inspect(KV.get(:loja, :saldo), label: "saldo antes do crash")
+IO.inspect(Process.whereis(:loja), label: "pid antes")
+
+# --- Provoca o crash e espera o supervisor reiniciar ---
+KV.crash(:loja)
+Process.sleep(100)
+
+IO.inspect(Process.whereis(:loja), label: "pid depois")
+IO.inspect(KV.get(:loja, :saldo), label: "saldo apos restart")
+```
+
+Rode com:
+
+```bash
+elixir kv.exs
+```
+
+E a saída (com o relatório de erro que o próprio supervisor imprime no meio):
+
+```text
+saldo antes do crash: 999
+pid antes: #PID<0.102.0>
+
+12:19:48.950 [error] GenServer :loja terminating
+** (RuntimeError) boom!
+    kv.exs:30: KV.handle_cast/2
+    ...
+Last message: {:"$gen_cast", :crash}
+State: %{saldo: 999}
+pid depois: #PID<0.103.0>
+saldo apos restart: nil
+```
+
+Leia essa saída como uma pequena história:
+
+1. `saldo antes do crash: 999` — o KV funcionou normalmente.
+2. `pid antes: #PID<0.102.0>` — o processo do servidor tinha esse PID.
+3. O bloco em vermelho (`[error] ... boom!`) é o supervisor **relatando** que o filho morreu.
+   Isso **não** é o seu programa quebrando — é o sistema funcionando como projetado.
+4. `pid depois: #PID<0.103.0>` — repare: **PID diferente**. O servidor antigo morreu e o
+   supervisor criou um **novo** no lugar. O `:loja` continua respondendo.
+5. `saldo apos restart: nil` — o estado **se perdeu**. O novo processo começou do `init`, com
+   o map vazio.
+
+Esse último ponto é a lição mais importante do projeto.
+
+:::tip[Vindo de POO]
+Em uma aplicação tradicional, uma exceção não tratada costuma derrubar a thread (ou o request,
+ou o processo inteiro) e exige `try/catch` defensivo em cada ponto sensível para "se proteger"
+de tudo. O código vira uma muralha de tratamentos de erro.
+
+Aqui a postura é outra: **deixe quebrar** (_let it crash_). O servidor não precisa se blindar
+contra estados inválidos — se algo der muito errado, ele morre e **renasce limpo**, num estado
+inicial conhecido e saudável. A robustez não vem de cada processo ser perfeito; vem da
+**árvore de supervisão** que os ressuscita. Você escreve o caminho feliz e deixa a infra
+cuidar do resto.
+:::
+
+## 📖 "Mas eu perdi os dados!"
+
+Sim — e isso é esperado. O restart te devolve um servidor **saudável**, não os dados antigos.
+Para um cache em memória, perder o conteúdo num crash raro é aceitável. Para dados que
+**precisam** sobreviver, há padrões para isso (persistir em ETS, em disco ou num banco, e
+recarregar no `init`). O importante agora é entender o _trade-off_:
+
+- O supervisor garante **disponibilidade** (o serviço volta).
+- A **durabilidade** dos dados é uma decisão **separada**, que você toma de acordo com a
+  necessidade. Não confunda "o processo voltou" com "os dados voltaram".
+
+## 🧪 Experimente no IEx
+
+Você pode brincar com o KV de forma interativa. Salve só o módulo `KV` (sem o bloco do
+supervisor) num arquivo `kv.exs` e abra o IEx carregando-o:
+
+```bash
+iex kv.exs
+```
+
+Depois, no prompt:
+
+```elixir
+# Inicia um servidor sem supervisor, registrado como :estoque
+iex> KV.start_link(name: :estoque)
+{:ok, #PID<0.110.0>}
+
+# Guarda e lê valores
+iex> KV.put(:estoque, :cafe, 100)
+:ok
+iex> KV.put(:estoque, :leite, 50)
+:ok
+iex> KV.get(:estoque, :cafe)
+100
+
+# Chave que nunca foi gravada devolve nil
+iex> KV.get(:estoque, :acucar)
+nil
+
+# Remove uma chave
+iex> KV.delete(:estoque, :leite)
+:ok
+iex> KV.get(:estoque, :leite)
+nil
+```
+
+Repare que `put` e `delete` devolvem `:ok` na hora (são `cast`, assíncronos), enquanto `get`
+devolve o **valor** (é `call`, síncrono).
+
+## ⚠️ Erros comuns
+
+:::warning
+**Trocar `call` por `cast` quando você precisa da resposta.** Se `get` usasse `GenServer.cast`,
+não haveria como devolver o valor — `cast` sempre retorna `:ok`. Sempre que você precisa de um
+**resultado de volta**, é `call`.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer de devolver o estado no callback.** Todo `handle_call`/`handle_cast` deve retornar
+  uma tupla como `{:reply, resposta, novo_estado}` ou `{:noreply, novo_estado}`. Devolver outra
+  coisa quebra o servidor.
+- **Achar que `Map.put` muta o map.** Não muta — ele devolve um **novo** map. Por isso o
+  callback **precisa** colocar esse novo map como estado: `{:noreply, Map.put(estado, ...)}`.
+- **Bloquear o servidor com trabalho pesado.** Como o GenServer trata **uma** mensagem por vez,
+  um `call` que demora segura todos os outros na fila. Trabalho lento deve ir para um `Task` ou
+  outro processo.
+- **Confundir o relatório de crash com um bug seu.** Aquele bloco `[error] ... terminating` no
+  terminal, num cenário supervisionado, é o sistema **funcionando**. Leia o PID novo: o serviço
+  continuou de pé.
+
+## ✏️ Desafios extras
+
+Este mini-projeto rende várias evoluções. Tente cada uma **antes** de abrir a solução.
+
+**1. 🟢** Adicione ao `KV` uma operação `keys/1` que devolva a **lista de chaves** atualmente
+guardadas (use `Map.keys/1`). Como ela precisa de **resposta**, deve ser um `call`.
+
+**2. 🟡** Faça o servidor sobreviver a chaves duplicadas de forma útil: adicione uma operação
+`update/4` que recebe `server`, `chave`, um valor padrão e uma **função**. Se a chave existir,
+aplique a função ao valor atual; se não, guarde o valor padrão. Dica: `Map.update/4`.
+
+**3. 🟡** Use `Registry` + `DynamicSupervisor` para ter **vários** stores nomeados (um por
+usuário, por exemplo). Crie stores para `"ana"` e `"bia"`, guarde dados diferentes em cada um e
+mostre que eles são independentes.
+
+**4. 🔴** Implemente **expiração de chaves** (TTL). Faça `put/4` aceitar um tempo em
+milissegundos; depois desse tempo, a chave deve sumir sozinha. Dica: `Process.send_after/3`
+para o servidor mandar uma mensagem a **si mesmo** no futuro, e um `handle_info` para tratá-la.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+Na API cliente e nos callbacks:
+
+```elixir
+# API cliente
+def keys(server), do: GenServer.call(server, :keys)
+
+# callback
+def handle_call(:keys, _from, estado) do
+  {:reply, Map.keys(estado), estado}
+end
+```
+
+```elixir
+iex> KV.put(:estoque, :a, 1)
+iex> KV.put(:estoque, :b, 2)
+iex> KV.keys(:estoque)
+[:a, :b]
+```
+
+**2.**
+
+```elixir
+# API cliente
+def update(server, chave, padrao, fun) do
+  GenServer.cast(server, {:update, chave, padrao, fun})
+end
+
+# callback
+def handle_cast({:update, chave, padrao, fun}, estado) do
+  {:noreply, Map.update(estado, chave, padrao, fun)}
+end
+```
+
+```elixir
+iex> KV.update(:estoque, :contador, 1, fn n -> n + 1 end)
+iex> KV.get(:estoque, :contador)
+1
+iex> KV.update(:estoque, :contador, 1, fn n -> n + 1 end)
+iex> KV.get(:estoque, :contador)
+2
+```
+
+`Map.update/4` cuida dos dois casos: se a chave existe, aplica `fun` ao valor atual; se não
+existe, usa o padrão.
+
+**3.**
+
+A chave é registrar cada servidor no `Registry` por um nome, usando uma tupla
+`{:via, Registry, {KV.Registry, nome}}`. Isso permite ter quantos stores quisermos, cada um
+endereçado pelo seu nome:
+
+```elixir
+defmodule KV do
+  use GenServer
+
+  def start_link(nome) do
+    GenServer.start_link(__MODULE__, %{}, name: via(nome))
+  end
+
+  defp via(nome), do: {:via, Registry, {KV.Registry, nome}}
+
+  def put(nome, chave, valor), do: GenServer.cast(via(nome), {:put, chave, valor})
+  def get(nome, chave), do: GenServer.call(via(nome), {:get, chave})
+
+  @impl true
+  def init(estado), do: {:ok, estado}
+
+  @impl true
+  def handle_call({:get, chave}, _from, estado) do
+    {:reply, Map.get(estado, chave), estado}
+  end
+
+  @impl true
+  def handle_cast({:put, chave, valor}, estado) do
+    {:noreply, Map.put(estado, chave, valor)}
+  end
+end
+
+# Sobe o Registry e o DynamicSupervisor
+{:ok, _} = Registry.start_link(keys: :unique, name: KV.Registry)
+{:ok, _} = DynamicSupervisor.start_link(strategy: :one_for_one, name: KV.Sup)
+
+# Cria dois stores independentes, sob demanda
+DynamicSupervisor.start_child(KV.Sup, {KV, "ana"})
+DynamicSupervisor.start_child(KV.Sup, {KV, "bia"})
+
+KV.put("ana", :cor, "azul")
+KV.put("bia", :cor, "verde")
+
+IO.inspect(KV.get("ana", :cor), label: "ana")
+IO.inspect(KV.get("bia", :cor), label: "bia")
+IO.inspect(Registry.count(KV.Registry), label: "stores ativos")
+```
+
+Saída:
+
+```text
+ana: "azul"
+bia: "verde"
+stores ativos: 2
+```
+
+O `DynamicSupervisor` cria filhos **sob demanda** (diferente do `Supervisor` clássico, que tem
+uma lista fixa), e o `Registry` te dá um nome estável para cada um — mesmo que o PID mude num
+restart.
+
+**4.**
+
+A ideia: quando um `put` tem TTL, o servidor agenda uma mensagem `{:expirar, chave}` para si
+mesmo com `Process.send_after`. Quando essa mensagem chega, `handle_info` remove a chave.
+
+```elixir
+defmodule KV do
+  use GenServer
+
+  def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, %{}, opts)
+
+  def put(server, chave, valor, ttl_ms \\ nil) do
+    GenServer.cast(server, {:put, chave, valor, ttl_ms})
+  end
+
+  def get(server, chave), do: GenServer.call(server, {:get, chave})
+
+  @impl true
+  def init(estado), do: {:ok, estado}
+
+  @impl true
+  def handle_call({:get, chave}, _from, estado) do
+    {:reply, Map.get(estado, chave), estado}
+  end
+
+  @impl true
+  def handle_cast({:put, chave, valor, ttl_ms}, estado) do
+    if ttl_ms, do: Process.send_after(self(), {:expirar, chave}, ttl_ms)
+    {:noreply, Map.put(estado, chave, valor)}
+  end
+
+  @impl true
+  def handle_info({:expirar, chave}, estado) do
+    {:noreply, Map.delete(estado, chave)}
+  end
+end
+
+{:ok, _} = KV.start_link(name: :cache)
+KV.put(:cache, :token, "abc123", 200)
+IO.inspect(KV.get(:cache, :token), label: "token logo apos put")
+Process.sleep(300)
+IO.inspect(KV.get(:cache, :token), label: "token apos ttl")
+```
+
+Saída:
+
+```text
+token logo apos put: "abc123"
+token apos ttl: nil
+```
+
+`Process.send_after/3` envia uma mensagem comum ao processo depois do tempo dado. Mensagens que
+não são `call` nem `cast` (como essa, ou as de outros processos) caem no `handle_info` — é por
+isso que precisamos desse terceiro callback.
+
+</details>
+
+## 📎 Resumo
+
+- Um **KV store** vira um `GenServer` que guarda um `map` no estado e oferece `put`, `get` e
+  `delete` via uma **API cliente** limpa.
+- Use **`call`** quando precisa de resposta (`get`) e **`cast`** quando é "manda e segue"
+  (`put`, `delete`).
+- Como o estado é **imutável**, cada callback **devolve o novo estado** — sem locks, sem corridas.
+- Um **`Supervisor`** com `:one_for_one` **reinicia** o servidor quando ele morre: o PID muda,
+  mas o serviço volta. Isso é tolerância a falhas via _let it crash_.
+- O **estado se perde** no restart: disponibilidade (o serviço volta) e durabilidade (os dados
+  voltam) são decisões **separadas**.
+- Para **vários** stores, combine `Registry` (nomes estáveis) com `DynamicSupervisor` (filhos
+  sob demanda). Para **TTL**, use `Process.send_after` + `handle_info`.
+
+## ➡️ Próximos passos
+
+Você construiu, testou e quebrou (de propósito) um serviço concorrente e auto-recuperável —
+exatamente o tipo de coisa que o Elixir foi feito para fazer. Na lição de **Application** você
+já provou o `mix new --sup`, o `mix.exs`, o `iex -S mix` e a árvore de supervisão de uma app de
+verdade. No próximo módulo vamos **aprofundar** o ecossistema em torno do **Mix**: gerenciar
+**dependências** com o Hex, **configurar** o sistema por ambiente, escrever **tarefas Mix** e
+**escripts**, e documentar com ExDoc — as ferramentas que sustentam um projeto Elixir do dia a
+dia.
+
+👉 [Mix & ecossistema](/docs/mix-ecossistema)

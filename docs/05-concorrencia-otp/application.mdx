@@ -1,0 +1,492 @@
+---
+sidebar_position: 9
+title: "Application e a árvore de supervisão"
+description: "Como uma aplicação OTP inicia: o callback Application, a árvore de supervisão raiz e o mix.exs."
+---
+
+# Application e a árvore de supervisão
+
+Você já viu GenServers e Supervisors isolados. Mas quem **liga** tudo isso quando o sistema
+sobe? Quem decide quais processos nascem primeiro e o que acontece quando o sistema é
+encerrado? A resposta é a **Application** — a unidade que dá nome, início e fim ao seu
+sistema OTP, e que enraíza toda a sua árvore de supervisão.
+
+## 🎯 O que você vai aprender
+
+- O que é uma **Application** no OTP e por que ela é a "raiz" do seu sistema.
+- Como o `mix.exs` declara a Application com o callback `mod: {MinhaApp.Application, []}`.
+- Como escrever o módulo `Application` com `use Application` e `start/2` que devolve um
+  `Supervisor.start_link`.
+- O **ciclo de vida** (`start`/`stop`) e como **as dependências também são applications**.
+- Como **rodar** e **inspecionar** tudo isso com `iex -S mix`.
+
+## 📖 O que é uma Application
+
+No OTP, uma **Application** não é "um programa com interface gráfica". É um conceito mais
+preciso: uma **unidade que pode ser iniciada e parada como um todo**, e que normalmente
+**supervisiona uma árvore de processos**. Quando você dá `iex -S mix`, o Mix garante que a
+sua Application — e todas as Applications das quais ela depende — sejam iniciadas, na ordem
+certa.
+
+Pense em três camadas que você já conhece, agora encaixadas:
+
+1. **Processos / GenServers** — fazem o trabalho e guardam estado.
+2. **Supervisors** — vigiam esses processos e os reiniciam se caírem.
+3. **Application** — é a **raiz**: inicia o supervisor de topo (que inicia todo o resto) e
+   representa o sistema inteiro perante o restante do BEAM.
+
+A Application é, então, o **ponto de entrada** do seu sistema concorrente. Ela diz: "quando
+eu subir, ligue este supervisor raiz com estes filhos".
+
+:::tip[Vindo de POO]
+Em uma aplicação Java/C#/Node você tem um **ponto de entrada** explícito — um `public static
+void main(String[] args)`, um `Program.cs`, um `index.js` — onde você instancia objetos,
+abre o pool de conexões, sobe o servidor HTTP e chama `app.listen(...)`. É o **bootstrap** da
+aplicação.
+
+O callback `start/2` da Application é exatamente esse bootstrap, com duas diferenças
+importantes. Primeiro: em vez de você criar objetos soltos, você devolve uma **lista de
+filhos** para um supervisor — e o OTP cuida de iniciá-los, monitorá-los e reiniciá-los.
+Segundo: o ciclo de vida (subir/descer) é **gerenciado pela plataforma**, não por um `try
+/ finally` que você precisa lembrar de escrever. Você descreve a árvore; o OTP a mantém viva.
+:::
+
+## 📖 O esqueleto: criando o projeto com supervisor
+
+Toda essa estrutura vive **dentro de um projeto Mix**. Quando você gera um projeto com a flag
+`--sup`, o Mix já cria o módulo `Application` e o registra para você:
+
+```bash
+mix new meu_app --sup
+cd meu_app
+```
+
+O `--sup` (de _supervised_) é o detalhe que importa: ele cria o arquivo
+`lib/meu_app/application.ex` e já liga tudo no `mix.exs`. Sem ele, você teria um projeto sem
+árvore de supervisão e precisaria escrever esse encanamento na mão.
+
+## 📖 O `mix.exs`: declarando a Application
+
+O coração da declaração está na função `application/0` do `mix.exs`. É ela que diz ao OTP
+**qual módulo** é o callback de inicialização:
+
+```elixir
+defmodule MeuApp.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :meu_app,
+      version: "0.1.0",
+      elixir: "~> 1.19",
+      start_permanent: Mix.env() == :prod,
+      deps: deps()
+    ]
+  end
+
+  # Esta é a função-chave desta lição.
+  def application do
+    [
+      extra_applications: [:logger],
+      mod: {MeuApp.Application, []}
+    ]
+  end
+
+  defp deps do
+    []
+  end
+end
+```
+
+Duas chaves merecem atenção:
+
+- **`mod: {MeuApp.Application, []}`** — diz "ao iniciar esta application, chame
+  `MeuApp.Application.start/2`, passando `[]` como argumento". É a ponte entre o `mix.exs` e o
+  seu código. Se você **omitir** essa chave, sua application sobe, mas **nenhuma** árvore de
+  processos é iniciada — um erro silencioso e clássico de iniciante.
+- **`extra_applications: [:logger]`** — lista outras applications da biblioteca padrão que
+  precisam estar de pé antes da sua (aqui, o `:logger`). As **dependências** do seu projeto
+  (declaradas em `deps/0`) já viram applications automaticamente; o `extra_applications` é
+  para módulos da OTP que não entram via `deps`.
+
+## 📖 O módulo `Application`: o callback `start/2`
+
+Agora o coração de verdade. O módulo abaixo usa `use Application` e implementa `start/2`,
+que deve devolver `{:ok, pid}` — tipicamente o resultado de `Supervisor.start_link`:
+
+```elixir
+defmodule MeuApp.Application do
+  # Traz os callbacks do comportamento Application e um start/2 padrão.
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      # Cada item aqui é um "filho" do supervisor raiz.
+      # Podem ser GenServers, outros Supervisors, Registries, etc.
+      MeuApp.Cache,
+      {MeuApp.Servidor, porta: 4040}
+    ]
+
+    # A estratégia define como o supervisor reage a quedas dos filhos.
+    opts = [strategy: :one_for_one, name: MeuApp.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Vamos ler com calma:
+
+- **`use Application`** injeta o comportamento (`@behaviour Application`) e fornece um
+  `stop/1` padrão, então você só precisa se preocupar com o `start/2`.
+- **`start(_type, _args)`** recebe o tipo de início (`:normal`, na maioria dos casos) e os
+  argumentos que você colocou em `mod: {MeuApp.Application, []}` — aqui, a lista vazia. Por
+  isso ignoramos ambos com `_`.
+- **`children`** é a **lista de filhos raiz**. Cada elemento é uma _child spec_: pode ser só
+  o nome do módulo (`MeuApp.Cache`) quando não há argumentos, ou uma tupla
+  `{Modulo, argumentos}` quando você precisa passar configuração.
+- **`Supervisor.start_link(children, opts)`** liga o **supervisor de topo**. É o `pid` dele
+  que volta como `{:ok, pid}` — e é a partir dele que **toda** a árvore desce.
+
+O `@impl true` apenas avisa ao compilador "esta função implementa um callback do behaviour";
+se você errar o nome ou a aridade, recebe um aviso útil.
+
+:::note
+O `start/2` deve devolver `{:ok, pid}` (ou `{:ok, pid, estado}`). Como
+`Supervisor.start_link/2` **já** devolve `{:ok, pid}`, o padrão idiomático é simplesmente
+retornar a chamada dele diretamente, sem embrulhar em mais nada.
+:::
+
+:::tip[O que pode ser um filho raiz]
+A lista `children` aceita qualquer coisa com uma _child spec_, e na prática você verá vários
+tipos lado a lado na árvore raiz de uma aplicação real:
+
+```elixir
+children = [
+  MeuApp.Cache,                                  # um GenServer
+  {Registry, keys: :unique, name: MeuApp.Reg},   # um Registry
+  {DynamicSupervisor, name: MeuApp.Sessoes},     # um DynamicSupervisor
+  {Task.Supervisor, name: MeuApp.TaskSup},       # supervisor de Tasks fire-and-forget
+  Pagamentos.Supervisor                          # OUTRA subárvore (Supervisor como filho)
+]
+```
+
+O `Registry` e o `DynamicSupervisor` que você iniciou "na mão" na lição anterior vivem,
+numa app de verdade, **aqui** — iniciados automaticamente quando a aplicação sobe. E o
+`{Task.Supervisor, name: ...}` é o que você usa para disparar tarefas supervisionadas com
+`Task.Supervisor.start_child/2`, como vimos na lição de [Task](./task).
+:::
+
+## 📖 As dependências também são applications
+
+Aqui está uma ideia que organiza todo o ecossistema: **quase tudo no Elixir é uma
+application**. Quando você adiciona uma dependência em `deps/0`, você não está só baixando
+código — está dizendo "esta é mais uma application que precisa estar de pé".
+
+```elixir
+defp deps do
+  [
+    {:jason, "~> 1.4"},
+    {:plug_cowboy, "~> 2.7"}
+  ]
+end
+```
+
+Ao subir o seu sistema, o OTP monta um **grafo de dependências** entre applications e as
+inicia **na ordem topológica correta**: as que você depende sobem primeiro. O `:logger` da
+OTP, o `:jason`, o `:plug_cowboy` — todos são applications que iniciam antes (ou junto) da
+sua. Você não precisa orquestrar isso manualmente; basta declarar as dependências.
+
+Isso explica por que a Application é a unidade certa de empacotamento: ela carrega **suas
+próprias dependências** e seu **próprio supervisor raiz**. Juntar várias dessas unidades é,
+literalmente, como sistemas OTP grandes são montados.
+
+## 📖 O ciclo de vida: start e stop
+
+A Application tem dois momentos bem definidos:
+
+- **`start/2`** — chamado quando a application sobe. Você devolve o `pid` do supervisor raiz,
+  e a partir daí a árvore está viva.
+- **`stop/1`** — chamado quando a application é encerrada (por exemplo, ao fechar o sistema).
+  O `use Application` já fornece um `stop/1` padrão que normalmente basta. Você só o
+  sobrescreve se precisar liberar algum recurso externo na saída.
+
+Você **não** chama `start/2` ou `stop/1` na mão no dia a dia — quem os invoca é o próprio
+OTP, no momento certo. O seu trabalho é **descrever** a árvore; o gerenciamento de quando
+ligar e desligar é da plataforma.
+
+## 🧪 Experimente no IEx
+
+Vamos montar um exemplo mínimo de verdade e vê-lo subir. Primeiro, gere o projeto:
+
+```bash
+mix new contador_app --sup
+cd contador_app
+```
+
+Crie um GenServer simples em `lib/contador_app/contador.ex`:
+
+```elixir
+defmodule ContadorApp.Contador do
+  use GenServer
+
+  def start_link(inicial) do
+    GenServer.start_link(__MODULE__, inicial, name: __MODULE__)
+  end
+
+  def incrementar, do: GenServer.call(__MODULE__, :incrementar)
+  def valor, do: GenServer.call(__MODULE__, :valor)
+
+  @impl true
+  def init(inicial), do: {:ok, inicial}
+
+  @impl true
+  def handle_call(:incrementar, _from, n), do: {:reply, n + 1, n + 1}
+
+  @impl true
+  def handle_call(:valor, _from, n), do: {:reply, n, n}
+end
+```
+
+Agora coloque-o como filho raiz em `lib/contador_app/application.ex`:
+
+```elixir
+defmodule ContadorApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      {ContadorApp.Contador, 0}
+    ]
+
+    opts = [strategy: :one_for_one, name: ContadorApp.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Suba o sistema com `iex -S mix` (o `-S mix` faz o IEx iniciar **dentro** do projeto, já com a
+application no ar) e explore:
+
+```elixir
+# 1. O contador já está vivo: a Application o iniciou ao subir.
+iex> ContadorApp.Contador.valor()
+0
+
+# 2. Conversando com o processo que a árvore manteve de pé
+iex> ContadorApp.Contador.incrementar()
+1
+iex> ContadorApp.Contador.incrementar()
+2
+iex> ContadorApp.Contador.valor()
+2
+
+# 3. Quem é o supervisor raiz? Ele existe e tem um pid.
+iex> Process.whereis(ContadorApp.Supervisor)
+#PID<0.234.0>
+
+# 4. Listando os filhos do supervisor raiz
+iex> Supervisor.which_children(ContadorApp.Supervisor)
+[{ContadorApp.Contador, #PID<0.235.0>, :worker, [ContadorApp.Contador]}]
+
+# 5. Confirmando que sua application está mesmo iniciada
+iex> Application.started_applications() |> Enum.any?(fn {app, _, _} -> app == :contador_app end)
+true
+```
+
+Repare no item 1: você **não** chamou `start_link` em lugar nenhum no IEx. O contador já
+estava de pé porque a **Application** o iniciou automaticamente quando o sistema subiu. Esse
+é o ponto da lição.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer a chave `mod:` no `mix.exs`.** Sem `mod: {MeuApp.Application, []}` na função
+`application/0`, o seu `start/2` **nunca é chamado** e nenhuma árvore sobe. O sintoma é
+traiçoeiro: tudo compila, o IEx abre, mas seus processos "somem":
+
+```elixir
+iex> ContadorApp.Contador.valor()
+** (exit) exited in: GenServer.call(ContadorApp.Contador, :valor, 5000)
+    ** (EXIT) no process: the process is not alive or there's no process
+    currently associated with the given name
+```
+
+A correção é garantir que o `mix.exs` aponte para o módulo Application correto.
+:::
+
+Outros tropeços frequentes:
+
+- **`start/2` que não devolve `{:ok, pid}`.** Se você esquecer de retornar o
+  `Supervisor.start_link(...)` (por exemplo, fazendo algum trabalho depois e retornando
+  `:ok`), a application falha ao iniciar com `bad return value`. Devolva sempre o `pid` do
+  supervisor raiz.
+- **Child spec mal formada.** Um filho é o **módulo** (`MeuApp.Cache`) quando não há
+  argumentos, ou a **tupla** `{MeuApp.Cache, args}` quando há. Passar `MeuApp.Cache.start_link`
+  (já chamando a função) no lugar da spec **não** funciona — o supervisor espera a
+  _especificação_, não o resultado.
+- **Nome do módulo diferente do declarado.** Se o `mix.exs` diz `MeuApp.Application` mas o
+  arquivo define `MeuApp.App`, você recebe um erro de módulo indefinido ao subir. Os dois
+  precisam bater exatamente.
+- **Confundir `extra_applications` com `deps`.** Dependências do Hex vão em `deps/0` e viram
+  applications automaticamente. O `extra_applications` é só para applications da OTP/Erlang
+  (como `:logger`, `:crypto`, `:os_mon`) que não entram via `deps`.
+
+## ✏️ Exercícios
+
+Para estes exercícios, gere um projeto com `mix new ... --sup` e edite os arquivos. Tente
+cada um **antes** de abrir a solução.
+
+**1. 🟢** Em um projeto novo `loja_app` criado com `--sup`, localize a função `application/0`
+no `mix.exs` e escreva qual é o valor **exato** da chave `mod:`. Explique, em uma frase, o
+que essa chave faz.
+
+**2. 🟢** No módulo `LojaApp.Application`, qual é a aridade do callback que o `use Application`
+exige você implementar, e o que ele deve **retornar** em caso de sucesso? Escreva a assinatura
+da função.
+
+**3. 🟡** Crie um GenServer `LojaApp.Estoque` que guarda um inteiro (a quantidade em estoque,
+começando em 100) e responde a uma chamada `:quantidade`. Adicione-o como **filho raiz** na
+árvore de supervisão da application, de forma que, ao dar `iex -S mix`, a chamada
+`LojaApp.Estoque.quantidade()` já devolva `100` sem você iniciar nada manualmente.
+
+**4. 🟡** A partir de um `iex -S mix` com a árvore do exercício 3 no ar, escreva as chamadas
+que (a) descobrem o `pid` do supervisor raiz pelo nome e (b) listam os filhos desse
+supervisor.
+
+**5. 🔴** Suponha que alguém removeu a chave `mod:` do `mix.exs`. Descreva o que acontece ao
+dar `iex -S mix` e chamar `LojaApp.Estoque.quantidade()`, e explique **por quê** — relacionando
+com o papel do callback `start/2`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+A chave é:
+
+```elixir
+mod: {LojaApp.Application, []}
+```
+
+Ela diz ao OTP qual módulo é o **callback de inicialização** da application: ao subir, o OTP
+chama `LojaApp.Application.start/2` passando `[]` como `args`. É a ponte entre o `mix.exs` e o
+código que monta a árvore de supervisão.
+
+**2.**
+
+O `use Application` exige `start/2` (aridade 2), que deve devolver `{:ok, pid}` em caso de
+sucesso:
+
+```elixir
+def start(_type, _args) do
+  # ...
+  Supervisor.start_link(children, opts)  # devolve {:ok, pid}
+end
+```
+
+O `pid` retornado é o do **supervisor raiz**, a partir do qual desce toda a árvore.
+
+**3.**
+
+`lib/loja_app/estoque.ex`:
+
+```elixir
+defmodule LojaApp.Estoque do
+  use GenServer
+
+  def start_link(inicial) do
+    GenServer.start_link(__MODULE__, inicial, name: __MODULE__)
+  end
+
+  def quantidade, do: GenServer.call(__MODULE__, :quantidade)
+
+  @impl true
+  def init(inicial), do: {:ok, inicial}
+
+  @impl true
+  def handle_call(:quantidade, _from, n), do: {:reply, n, n}
+end
+```
+
+`lib/loja_app/application.ex`:
+
+```elixir
+defmodule LojaApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      {LojaApp.Estoque, 100}
+    ]
+
+    opts = [strategy: :one_for_one, name: LojaApp.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Ao dar `iex -S mix`:
+
+```elixir
+iex> LojaApp.Estoque.quantidade()
+100
+```
+
+**4.**
+
+```elixir
+# (a) pid do supervisor raiz a partir do nome registrado
+iex> Process.whereis(LojaApp.Supervisor)
+#PID<0.234.0>
+
+# (b) filhos do supervisor raiz
+iex> Supervisor.which_children(LojaApp.Supervisor)
+[{LojaApp.Estoque, #PID<0.235.0>, :worker, [LojaApp.Estoque]}]
+```
+
+**5.**
+
+Sem a chave `mod:`, o OTP **não tem para quem chamar `start/2`**, então **nenhuma** árvore de
+supervisão é iniciada. O projeto compila e o IEx abre normalmente, mas o GenServer
+`LojaApp.Estoque` nunca foi posto de pé. Ao chamar:
+
+```elixir
+iex> LojaApp.Estoque.quantidade()
+** (exit) exited in: GenServer.call(LojaApp.Estoque, :quantidade, 5000)
+    ** (EXIT) no process: the process is not alive or there's no process
+    currently associated with the given name
+```
+
+O motivo: `start/2` é o **bootstrap** da application — é nele que o supervisor raiz (e seus
+filhos) são iniciados. A chave `mod:` é o que conecta a application a esse callback. Sem ela,
+o callback nunca roda, e processos com nome registrado simplesmente não existem.
+
+</details>
+
+## 📎 Resumo
+
+- Uma **Application** é a **unidade que inicia e supervisiona** uma árvore de processos — a
+  **raiz** do seu sistema OTP.
+- No `mix.exs`, a função `application/0` declara `mod: {MeuApp.Application, []}`, conectando a
+  application ao seu **callback de inicialização**.
+- O módulo usa `use Application` e implementa **`start/2`**, que devolve
+  `Supervisor.start_link(children, opts)` — ou seja, `{:ok, pid}` do **supervisor raiz**.
+- A lista `children` define os **filhos raiz** (GenServers, Supervisors, etc.) como _child
+  specs_.
+- O **ciclo de vida** (`start`/`stop`) é gerenciado pelo OTP; você **descreve** a árvore, não
+  a liga na mão.
+- **As dependências também são applications**: o OTP as inicia na ordem correta antes da sua.
+- Rode e inspecione tudo com **`iex -S mix`** — o sistema já sobe com a árvore no ar.
+
+## ➡️ Próximos passos
+
+Você já tem todas as peças: processos, GenServers, Supervisors e, agora, a Application que
+enraíza tudo. Antes de juntar tudo no mini-projeto, vale conhecer duas ferramentas que todo
+sistema concorrente acaba precisando: um lugar **em memória** para guardar dados com leitura
+rápida e concorrente (sem serializar tudo num processo), e um conjunto de técnicas para
+**depurar** processos vivos quando algo não sai como esperado.
+
+👉 [ETS e `:persistent_term`](./ets)

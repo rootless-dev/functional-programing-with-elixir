@@ -1,0 +1,387 @@
+---
+sidebar_position: 2
+title: "Introdução a mensageria"
+description: "Por que e quando usar trabalho assíncrono, filas e pipelines, e qual ferramenta para cada caso."
+---
+
+# Introdução a mensageria
+
+Toda aplicação séria, mais cedo ou mais tarde, esbarra na mesma pergunta: **isso precisa
+mesmo acontecer enquanto o usuário espera?** Enviar um e-mail, redimensionar uma imagem,
+chamar uma API lenta, processar um arquivo de um milhão de linhas — colocar esse tipo de
+trabalho dentro da requisição é uma das causas mais comuns de aplicações lentas e frágeis.
+Mensageria é o conjunto de ideias e ferramentas para tirar esse trabalho do caminho. Vamos
+com calma, do conceito até o critério de escolha.
+
+## 🎯 O que você vai aprender
+
+- A diferença entre trabalho **síncrono** e **assíncrono**, e por que mover trabalho pesado
+  para fora da requisição é quase sempre a decisão certa.
+- O vocabulário de filas: **produtores**, **consumidores**, **fila** e **backpressure**.
+- Por que **não afogar o sistema** é tão importante quanto processar rápido.
+- Quando alcançar cada ferramenta do ecossistema Elixir: **Oban**, **Broadway**,
+  **GenStage/Flow** e **brokers** externos (RabbitMQ/Kafka).
+- Que o **PubSub** que você já viu no módulo de canais já é uma forma leve de mensageria.
+
+## 📖 Síncrono vs assíncrono
+
+**Síncrono** é o jeito que você já programa o tempo todo: você chama uma função e **espera**
+ela terminar antes de seguir para a próxima linha. Numa requisição web, isso significa que o
+usuário fica olhando o navegador "rodando" enquanto cada passo acontece, um após o outro.
+
+Imagine um cadastro que, depois de salvar o usuário, dispara um e-mail de boas-vindas por um
+serviço externo:
+
+```elixir
+def criar(conn, %{"usuario" => params}) do
+  # 1. Salva no banco — rápido, alguns milissegundos.
+  {:ok, usuario} = Contas.criar_usuario(params)
+
+  # 2. Chama um serviço externo de e-mail — pode levar segundos, ou falhar.
+  Mailer.enviar_boas_vindas(usuario)
+
+  # 3. Só então responde ao usuário.
+  redirect(conn, to: ~p"/bem-vindo")
+end
+```
+
+O problema salta aos olhos quando você pensa no que pode dar errado no passo 2:
+
+- Se o serviço de e-mail demora **3 segundos**, o usuário espera 3 segundos por algo que
+  nem precisa ver acontecer.
+- Se o serviço de e-mail **cai**, o `criar/2` inteiro falha — e o cadastro, que já tinha
+  dado certo, vira um erro 500 para o usuário.
+
+**Assíncrono** inverte isso. Em vez de **fazer** o trabalho na hora, você **registra** que
+ele precisa ser feito e responde imediatamente. Outro processo, em segundo plano, pega o
+trabalho registrado e o executa depois — com novas tentativas se algo falhar.
+
+```elixir
+def criar(conn, %{"usuario" => params}) do
+  {:ok, usuario} = Contas.criar_usuario(params)
+
+  # Em vez de enviar o e-mail agora, registramos a tarefa.
+  # Ela será executada por um trabalhador em segundo plano.
+  Contas.agendar_email_boas_vindas(usuario)
+
+  # Resposta imediata — o usuário não espera o e-mail.
+  redirect(conn, to: ~p"/bem-vindo")
+end
+```
+
+A diferença não é cosmética. Mover trabalho para fora da requisição traz três ganhos que se
+repetem o módulo inteiro:
+
+- **Latência** — a requisição responde rápido, sem esperar o trabalho pesado.
+- **Resiliência** — se uma dependência externa cair, a tarefa fica registrada e é tentada de
+  novo, em vez de derrubar a operação principal.
+- **Vazão** (throughput) — você absorve picos de carga colocando trabalho numa fila e
+  processando no ritmo que o sistema aguenta.
+
+:::tip[Vindo de POO]
+Se você vem de Java/.NET, isso é exatamente o papel de uma **fila de mensagens** (JMS, AWS
+SQS, RabbitMQ) ou de uma biblioteca de jobs em segundo plano (Sidekiq no Ruby, Hangfire no
+.NET, Celery no Python). A intuição é a mesma: o controlador **produz** uma tarefa e um
+**worker** a consome depois. A diferença é que, no Elixir, boa parte disso já roda **dentro
+da sua aplicação**, sobre processos da BEAM — muitas vezes você nem precisa subir um broker
+externo. Voltaremos a esse ponto quando falarmos do Oban.
+:::
+
+## 📖 O vocabulário das filas
+
+Quase tudo em mensageria se descreve com quatro palavras. Vale fixá-las desde já, porque
+elas vão reaparecer em cada ferramenta.
+
+- **Produtor** (producer) — quem **gera** trabalho. No exemplo do cadastro, o controlador é
+  o produtor: ele cria a tarefa "enviar e-mail".
+- **Fila** (queue) — o lugar **durável** onde o trabalho fica guardado esperando ser
+  processado. Pode ser uma tabela no Postgres, uma fila no RabbitMQ, um tópico no Kafka.
+- **Consumidor** (consumer) — quem **pega** o trabalho da fila e o executa. É o trabalhador
+  em segundo plano.
+- **Backpressure** — o mecanismo que impede o produtor de afogar o consumidor (já já
+  detalhamos).
+
+O fluxo, no caso mais simples, é uma linha reta:
+
+```text
+Produtor  ──►  Fila  ──►  Consumidor
+(controller)  (Postgres)   (worker)
+```
+
+A peça que faz toda a diferença é a **fila durável** no meio. É ela que desacopla os dois
+lados: o produtor pode produzir mesmo que nenhum consumidor esteja livre, e um consumidor
+pode reiniciar (ou a máquina inteira pode cair e voltar) **sem perder** o trabalho que ainda
+não foi processado. Sem essa durabilidade, "assíncrono" viraria só "torça para dar certo".
+
+## 📖 Backpressure: não afogar o sistema
+
+Aqui está o conceito que separa um sistema de mensageria de brinquedo de um de produção.
+
+Imagine que um produtor consegue gerar **10 mil** mensagens por segundo, mas cada mensagem
+exige uma chamada a um banco que aguenta processar **mil** por segundo. O que acontece com
+as 9 mil sobrando a cada segundo? Se você simplesmente disparar um processo para cada uma,
+elas se acumulam na memória até a aplicação **estourar** — o famoso _out of memory_.
+
+**Backpressure** é a solução: o consumidor diz ao produtor "**mais devagar**, ainda estou
+processando". Em vez de o produtor **empurrar** (_push_) tudo o que tem, o consumidor
+**puxa** (_pull_) só a quantidade que consegue digerir. É um fluxo de **demanda**: o
+consumidor pede 100 itens, o produtor entrega 100 e para; quando o consumidor termina, pede
+mais 100.
+
+```text
+                  "me manda 100"
+Consumidor  ──────────────────────►  Produtor
+            ◄──────────────────────
+                 entrega 100, para
+```
+
+Essa ideia — o consumidor controlando o ritmo pela **demanda** — é o coração do **GenStage**
+e, por cima dele, do **Broadway**. Você não precisa implementá-la na mão: as ferramentas do
+ecossistema já cuidam disso. Mas precisa **reconhecer** o problema, porque escolher uma
+ferramenta que não faz backpressure para ingerir um fluxo grande é receita para desastre.
+
+:::note
+Backpressure só faz sentido para **fluxos contínuos** (ler um arquivo gigante, consumir um
+tópico Kafka cheio). Para **jobs discretos** ("envie este e-mail"), o controle de ritmo
+costuma vir de outro mecanismo: um limite de **concorrência** na fila (por exemplo, "no
+máximo 10 e-mails em paralelo"). São duas formas de não afogar o sistema, cada uma para um
+cenário.
+:::
+
+## 📖 Você já viu mensageria: o PubSub
+
+Antes de olhar as ferramentas pesadas, vale reconhecer que você **já usou** uma forma de
+mensageria no módulo de canais: o **Phoenix.PubSub**.
+
+Quando um processo faz `Phoenix.PubSub.broadcast(MeuApp.PubSub, "sala:1", mensagem)` e
+outros processos inscritos naquele tópico recebem a mensagem, isso é mensageria: há um
+**produtor** (quem faz broadcast), um **tópico** (a fila lógica) e **consumidores** (os
+inscritos). A diferença é que o PubSub é **leve e em memória**: ele não persiste nada. Se
+não houver ninguém inscrito no momento do broadcast, a mensagem simplesmente se perde, e nada
+é retentado.
+
+Isso o torna perfeito para o que ele faz — **notificar processos vivos em tempo real**
+(atualizar uma tela via LiveView, avisar um canal) — e inadequado para trabalho que
+**não pode se perder**. Para "envie este e-mail mesmo que o servidor reinicie", você precisa
+de uma fila **durável**, e é aí que entram as ferramentas a seguir.
+
+A regra mental: **PubSub** para notificações efêmeras entre processos; **fila durável** para
+trabalho que precisa sobreviver a falhas.
+
+## 📖 Qual ferramenta para cada caso
+
+Não existe uma ferramenta única para tudo. A escolha depende, antes de mais nada, de uma
+pergunta: você está lidando com **jobs** (tarefas discretas para executar depois) ou com
+**fluxos** (dados que chegam continuamente)? E, no caso de fluxos, **de onde** eles vêm?
+
+### Oban — jobs duráveis com Postgres
+
+O **Oban** é uma fila de **jobs** persistida no **PostgreSQL que você já tem**. É a escolha
+padrão para trabalho assíncrono em apps Phoenix. Cada job vira uma linha numa tabela; um
+conjunto de workers pega essas linhas e as executa, com **novas tentativas** automáticas,
+**agendamento** (rodar daqui a 1 hora, ou todo dia às 3h), **prioridades** e visibilidade do
+que está acontecendo.
+
+Use o Oban quando o seu problema é "**rode isto depois, de forma confiável**": enviar
+e-mails, processar uploads, gerar relatórios, tarefas agendadas (_cron_). Se você está em
+dúvida e o trabalho nasce **dentro** da sua aplicação, comece por aqui.
+
+```elixir
+# Definir um job é definir um módulo com uma função `perform/1`.
+defmodule MeuApp.Workers.EmailBoasVindas do
+  use Oban.Worker, queue: :emails, max_attempts: 5
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"usuario_id" => id}}) do
+    usuario = MeuApp.Contas.obter_usuario!(id)
+    MeuApp.Mailer.enviar_boas_vindas(usuario)
+  end
+end
+
+# Enfileirar é só inserir o job (uma linha no Postgres).
+%{usuario_id: usuario.id}
+|> MeuApp.Workers.EmailBoasVindas.new()
+|> Oban.insert()
+```
+
+### Broadway — ingestão de fluxos externos
+
+O **Broadway** é a ferramenta para **consumir dados** que chegam de uma fonte externa: uma
+fila SQS, um tópico Kafka, uma fila RabbitMQ, o Google Pub/Sub. Ele resolve, de forma
+declarativa, exatamente os problemas difíceis de um pipeline de alto volume:
+**backpressure**, **concorrência**, processamento em **lote** (_batching_) e tratamento de
+falhas **por mensagem** (uma mensagem ruim não derruba o lote inteiro).
+
+Use o Broadway quando o trabalho **chega de fora** num fluxo contínuo e você precisa
+consumi-lo com robustez. A estrutura é sempre a mesma: você diz de onde vêm as mensagens e o
+que fazer com cada uma.
+
+```elixir
+defmodule MeuApp.Pipeline do
+  use Broadway
+
+  # `handle_message/3` é chamada para cada mensagem, com a concorrência
+  # e o backpressure já gerenciados pelo Broadway.
+  def handle_message(_processador, mensagem, _contexto) do
+    Broadway.Message.update_data(mensagem, &processar/1)
+  end
+
+  defp processar(dado), do: dado
+end
+```
+
+### GenStage / Flow — controle fino do pipeline
+
+O **GenStage** é a **base** sobre a qual o Broadway é construído. Ele define o contrato de
+**produtor/consumidor** com **demanda** — ou seja, a mecânica do backpressure que descrevemos
+acima, na sua forma mais crua. Sobre ele, o **Flow** oferece processamento de coleções
+**paralelo** e particionado, no estilo do `Enum`/`Stream` que você já conhece, mas
+distribuído entre vários núcleos.
+
+Você desce a esse nível quando precisa de **controle fino** sobre o pipeline e nenhuma
+abstração pronta encaixa. Na maioria dos casos, o Broadway (que já vem com tudo configurado)
+é a escolha mais sensata — mas entender GenStage explica **por que** o Broadway funciona.
+
+### Brokers (RabbitMQ / Kafka) — integrar sistemas
+
+Quando a mensageria **atravessa as fronteiras** da sua aplicação — comunicação entre
+serviços, _event streaming_, integração com sistemas de outros times — entram os **brokers**
+externos. **RabbitMQ** é um broker de mensagens clássico (filas, roteamento, confirmação de
+entrega); **Kafka** é uma plataforma de _streaming_ de eventos, pensada para retenção e
+releitura de grandes volumes.
+
+Eles não competem com o Oban: o Oban resolve trabalho **interno** ao seu app; os brokers
+conectam **vários** apps. Frequentemente você consome um broker **através** do Broadway, que
+já tem produtores prontos para RabbitMQ e Kafka.
+
+### A tabela de decisão
+
+Resumindo o critério em uma olhada:
+
+| Você precisa de...                              | Use         |
+| ----------------------------------------------- | ----------- |
+| Notificar processos vivos em tempo real         | PubSub      |
+| Rodar uma tarefa depois, de forma confiável     | Oban        |
+| Consumir um fluxo externo de alto volume        | Broadway    |
+| Controle fino sobre demanda/processamento       | GenStage/Flow |
+| Integrar com outros sistemas/serviços           | RabbitMQ/Kafka |
+
+A regra prática que fecha tudo: **PubSub** para notificações efêmeras, **Oban** para jobs
+internos, **Broadway** para ingerir fluxos externos, **GenStage/Flow** para construir o
+pipeline na unha, e **brokers** quando a mensageria precisa cruzar os limites do sistema.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Fazer trabalho pesado dentro da requisição.** É o erro número um. Chamar uma API externa,
+enviar e-mail, processar imagem ou gerar PDF **dentro** do controlador prende o usuário
+esperando e, pior, faz a requisição inteira falhar quando a dependência externa cai. Se o
+trabalho não precisa do resultado para responder ao usuário, ele deveria estar numa fila.
+:::
+
+Outros tropeços frequentes:
+
+- **Escolher a ferramenta errada.** Usar um broker externo pesado (Kafka) para o que era um
+  job interno simples (um e-mail) é complexidade desnecessária; usar PubSub (que não persiste)
+  para trabalho que **não pode se perder** é perigoso. Comece pela pergunta "job ou fluxo? interno
+  ou externo? pode se perder ou não?".
+- **Ignorar o backpressure ao ingerir fluxos.** Disparar um processo por mensagem para
+  consumir um arquivo gigante ou um tópico cheio leva a aplicação ao _out of memory_. Para
+  fluxos, use algo que controle a demanda (Broadway/GenStage).
+- **Confundir "assíncrono" com "sem garantias".** Tirar o trabalho da requisição **não**
+  significa torcer para dar certo. O ponto da fila durável e dos retries é justamente garantir
+  que o trabalho **acontece**, mesmo com falhas pelo caminho.
+- **Achar que tudo precisa ser assíncrono.** Se o usuário **precisa** do resultado para
+  continuar (validar um pagamento antes de confirmar o pedido), aquilo é síncrono por
+  natureza. Assíncrono é para o que pode acontecer **depois**.
+
+## ✏️ Exercícios
+
+Estes exercícios são **conceituais**: pense na resposta e só então confira a solução.
+
+**1. 🟢** Em uma frase, explique por que enviar um e-mail de confirmação **dentro** da
+requisição de cadastro é uma má ideia, citando ao menos um dos três ganhos (latência,
+resiliência, vazão) que você perderia.
+
+**2. 🟢** Associe cada papel ao seu significado: **produtor**, **fila**, **consumidor**.
+Use o exemplo "redimensionar uma imagem que o usuário acabou de enviar" para ilustrar quem é
+quem.
+
+**3. 🟡** Um colega diz: "vou usar `Phoenix.PubSub.broadcast` para disparar os e-mails de
+cobrança mensais". Explique por que essa escolha é arriscada e qual ferramenta seria mais
+adequada.
+
+**4. 🟡** Para cada cenário, escolha a ferramenta mais adequada (PubSub, Oban, Broadway ou
+um broker como Kafka) e justifique em uma frase:
+- (a) Atualizar em tempo real um painel LiveView quando um pedido muda de status.
+- (b) Gerar um relatório PDF pesado depois que o usuário clica em "exportar".
+- (c) Consumir 50 mil eventos por segundo vindos de um tópico Kafka de outro time.
+- (d) Reprocessar, à meia-noite, todos os pedidos pendentes do dia.
+
+**5. 🔴** Um produtor gera 10 mil mensagens por segundo; o consumidor processa mil por
+segundo. Descreva, em poucas linhas, **o que acontece** se não houver backpressure e **como**
+o mecanismo de demanda (_pull_) evita esse problema.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Porque o usuário fica preso esperando o serviço de e-mail responder (você perde
+**latência**) e, se esse serviço cair, o cadastro inteiro falha mesmo já tendo salvado o
+usuário (você perde **resiliência**). O envio do e-mail não é necessário para responder à
+requisição, então deveria ir para uma fila.
+
+**2.**
+- **Produtor**: o controlador que recebe o upload e registra a tarefa "redimensionar esta
+  imagem".
+- **Fila**: o lugar durável onde essa tarefa fica guardada esperando (por exemplo, uma tabela
+  do Oban no Postgres).
+- **Consumidor**: o worker em segundo plano que pega a tarefa da fila e de fato redimensiona
+  a imagem.
+
+**3.** O `Phoenix.PubSub` é **em memória** e **não persiste** nada: se nenhum processo estiver
+inscrito no momento do broadcast, a mensagem se perde, e não há retry. Para e-mails de cobrança
+— trabalho que **não pode se perder** e que precisa de novas tentativas se o serviço de e-mail
+falhar — a escolha correta é uma fila durável com retries e agendamento, ou seja, o **Oban**.
+
+**4.**
+- (a) **PubSub** — é uma notificação efêmera para um processo vivo (o LiveView); não precisa
+  persistir.
+- (b) **Oban** — é um job interno, discreto e pesado, que pode rodar depois com retry se falhar.
+- (c) **Broadway** — é a ingestão de um fluxo externo de alto volume, onde backpressure,
+  concorrência e batching são essenciais.
+- (d) **Oban** — é uma tarefa **agendada** (_cron_) interna; o Oban tem agendamento e retries
+  embutidos.
+
+**5.** Sem backpressure, as 9 mil mensagens excedentes a cada segundo se acumulam na memória
+(uma por processo, ou numa fila interna sem limite) até a aplicação esgotar a memória e cair
+(_out of memory_). Com demanda (_pull_), o consumidor **puxa** apenas a quantidade que
+consegue processar — por exemplo, mil por vez — e só pede mais quando termina. O produtor,
+por sua vez, segura o restante na origem (no arquivo, no tópico Kafka), que é feita para
+guardar grandes volumes. Assim o ritmo do sistema é ditado pelo elo mais lento, sem estourar
+a memória.
+
+</details>
+
+## 📎 Resumo
+
+- Trabalho **síncrono** prende o usuário esperando; **assíncrono** registra a tarefa numa
+  fila e responde na hora, executando o trabalho em segundo plano depois.
+- Mover trabalho pesado para fora da requisição melhora **latência**, **resiliência** e
+  **vazão**.
+- O vocabulário central é **produtor → fila durável → consumidor**; é a fila durável que
+  desacopla os lados e garante que o trabalho não se perde.
+- **Backpressure** é o consumidor controlando o ritmo por **demanda** (_pull_), para não
+  afogar o sistema ao ingerir fluxos grandes.
+- O **PubSub** já é mensageria, mas **efêmera e em memória** — ótimo para notificações,
+  inadequado para trabalho que não pode se perder.
+- Escolha pela natureza do problema: **Oban** (jobs internos duráveis), **Broadway** (ingestão
+  de fluxos externos), **GenStage/Flow** (controle fino) e **brokers** RabbitMQ/Kafka
+  (integração entre sistemas).
+
+## ➡️ Próximos passos
+
+Com os conceitos firmes, vamos ao caso mais comum e imediatamente útil: colocar trabalho
+assíncrono numa fila **durável** sobre o Postgres que sua aplicação já usa. É hora de
+escrever, enfileirar e supervisionar jobs de verdade.
+
+👉 [Jobs com Oban](./oban-jobs)

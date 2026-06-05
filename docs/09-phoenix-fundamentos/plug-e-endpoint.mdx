@@ -1,0 +1,549 @@
+---
+sidebar_position: 3
+title: "Plug e o Endpoint"
+description: "A abstração fundamental do Phoenix: a conexão (conn), plugs como transformações e o endpoint."
+---
+
+# Plug e o Endpoint
+
+Antes de falar de _controllers_, _views_ ou LiveView, precisamos entender a peça que sustenta
+**tudo** no Phoenix: o **Plug**. Quando essa ideia clicar, você vai perceber que o Phoenix
+inteiro nada mais é do que programação funcional aplicada à web — uma requisição é só um
+**dado** que flui por uma **pipeline** de transformações. É o operador `|>` que você já
+conhece, agora movendo uma requisição HTTP.
+
+## 🎯 O que você vai aprender
+
+- O que é a struct `Plug.Conn` e por que ela representa **a requisição e a resposta juntas**.
+- O que é um **plug**: uma função que recebe uma `conn` e devolve uma `conn` transformada.
+- A diferença entre **function plugs** e **module plugs** (`init/1` e `call/2`).
+- Como o **Endpoint** encadeia uma **pipeline de plugs** (parsers, logger, sessão...).
+- Como escrever o seu próprio plug e por que `halt/1` existe.
+- Por que isso é o operador `|>` aplicado a uma requisição HTTP.
+
+:::note
+Esta lição é **ilustrativa**: os trechos pressupõem um projeto Phoenix gerado com
+`mix phx.new`. Você não precisa rodar tudo para acompanhar o raciocínio, mas, se já tiver um
+projeto à mão, experimente. No fim há uma seção **Na prática** com os comandos.
+:::
+
+## 📖 A `conn` é o dado central
+
+Em uma aplicação web, cada requisição HTTP tem duas metades: o que **chegou** (método, caminho,
+cabeçalhos, parâmetros, corpo) e o que vai **sair** (status, cabeçalhos de resposta, corpo da
+resposta). No Phoenix, essas duas metades vivem na **mesma** struct: a `Plug.Conn`.
+
+```elixir
+# Uma conn é uma struct grande. Alguns campos da metade "requisição":
+%Plug.Conn{
+  method: "GET",
+  request_path: "/usuarios/42",
+  params: %{"id" => "42"},
+  req_headers: [{"accept", "text/html"}],
+  # ... e da metade "resposta":
+  status: nil,
+  resp_headers: [{"cache-control", "max-age=0, private, must-revalidate"}],
+  resp_body: nil,
+  # ... além de campos de controle que veremos adiante:
+  assigns: %{},
+  halted: false
+}
+```
+
+A `conn` é um **dado imutável**, como toda struct em Elixir. Você nunca "modifica" a conexão:
+você cria uma **nova versão** dela a cada passo. As funções de `Plug.Conn` existem justamente
+para isso — elas recebem uma `conn` e devolvem **outra** `conn`:
+
+```elixir
+import Plug.Conn
+
+# Cada chamada devolve uma NOVA conn, com aquela alteração aplicada:
+conn = put_resp_header(conn, "x-app", "meu_app")
+conn = put_resp_content_type(conn, "text/html")
+conn = send_resp(conn, 200, "<h1>Olá!</h1>")
+```
+
+Repare no padrão: **recebe `conn`, devolve `conn`**. Esse é o contrato que rege o framework
+inteiro.
+
+:::tip[Vindo de POO]
+Em Express (Node), Spring ou em um Servlet Java, o objeto de requisição (`req`) e o de resposta
+(`res`/`HttpServletResponse`) são **mutáveis** e geralmente **separados**: você chama
+`res.setHeader(...)` e o objeto muda no lugar, por efeito colateral. Em Phoenix, requisição e
+resposta são **a mesma** struct imutável, e cada transformação devolve uma **nova** `conn`. Em
+vez de "mexer no objeto", você descreve uma **sequência de transformações** sobre um dado. É a
+diferença entre mutar estado e transformar valores — o coração da programação funcional.
+:::
+
+## 📖 O que é um plug
+
+Um **plug** é simplesmente isto: **uma função que recebe uma `conn` (e opções) e devolve uma
+`conn`**. Só isso. Não é uma classe, não é uma interface, não é um objeto com ciclo de vida.
+É uma transformação de `conn` em `conn`.
+
+Existem duas formas de escrever um plug.
+
+### Function plug
+
+Um **function plug** é uma função normal, com dois argumentos: a `conn` e um segundo
+parâmetro de opções (`_opts`). Ela devolve a `conn` transformada.
+
+```elixir
+# Um plug que adiciona um cabeçalho à resposta.
+def put_app_header(conn, _opts) do
+  Plug.Conn.put_resp_header(conn, "x-powered-by", "Phoenix")
+end
+```
+
+É só uma função. Você poderia chamá-la na mão: `put_app_header(conn, [])`. O que a torna um
+"plug" é unicamente o **formato**: dois argumentos, devolve a `conn`.
+
+### Module plug
+
+Um **module plug** é um módulo que implementa duas funções: `init/1` e `call/2`.
+
+```elixir
+defmodule MeuApp.Plugs.MedirTempo do
+  @behaviour Plug
+  import Plug.Conn
+
+  # init/1 roda em tempo de COMPILAÇÃO (uma vez) e prepara as opções.
+  # O valor que ela devolve será passado como 2º argumento de call/2.
+  @impl true
+  def init(opts), do: opts
+
+  # call/2 roda a CADA requisição: recebe a conn, devolve a conn.
+  @impl true
+  def call(conn, _opts) do
+    inicio = System.monotonic_time(:millisecond)
+
+    # register_before_send agenda uma função para rodar logo antes de
+    # a resposta sair — útil para medir o tempo total.
+    register_before_send(conn, fn conn ->
+      duracao = System.monotonic_time(:millisecond) - inicio
+      put_resp_header(conn, "x-tempo-ms", Integer.to_string(duracao))
+    end)
+  end
+end
+```
+
+A separação entre `init/1` e `call/2` tem uma razão importante: o `init/1` roda **uma vez**,
+na compilação, e seu resultado fica "embutido" na pipeline. Já o `call/2` roda **a cada
+requisição**. Trabalho pesado de preparação de configuração vai no `init/1`, para não se
+repetir milhões de vezes.
+
+:::tip[Vindo de POO]
+Se você já escreveu um **middleware** no Express (`function(req, res, next) {...}`) ou um
+**filtro/interceptor** de Servlet (`doFilter(req, res, chain)`), o conceito é familiar: código
+que roda no caminho da requisição. A diferença está no **modelo de dados**. No Express, você
+chama `next()` para "passar a bola" e muta `req`/`res` por efeito colateral. Em Phoenix, o
+plug **não chama o próximo** — ele apenas **devolve a `conn`**, e quem encadeia a sequência é a
+própria pipeline. Cada plug é uma função pura(-ish) de `conn -> conn`; o controle de fluxo não
+está dentro do plug, está na composição deles. Um function plug é o "middleware leve"; um
+module plug com `init/1` é o "filtro configurável".
+:::
+
+## 📖 Plugs compõem como `|>`
+
+Aqui está a sacada que conecta tudo ao que você já sabe. Se um plug é `conn -> conn`, então
+encadear plugs é **exatamente** o operador pipe:
+
+```elixir
+# Conceitualmente, uma pipeline de plugs é isto:
+conn
+|> Plug.Logger.call(Plug.Logger.init([]))
+|> Plug.RequestId.call(Plug.RequestId.init([]))
+|> put_app_header([])
+|> MeuApp.Router.call(MeuApp.Router.init([]))
+```
+
+A requisição entra de um lado como uma `conn`, passa por uma transformação de cada vez, e sai
+do outro lado como uma `conn` pronta para virar resposta HTTP. Você já fez isso com listas e o
+módulo `Enum`; o Phoenix faz a **mesma** coisa com requisições. O framework só esconde esse
+`|>` por trás de uma DSL mais bonita (`plug ...`), mas por baixo é pipe puro.
+
+## 📖 O Endpoint: o ponto de entrada
+
+Toda requisição que chega ao seu app passa **primeiro** pelo **Endpoint**. Ele é o topo da
+pipeline: o módulo que recebe a `conn` crua do servidor web (o Bandit, ou o Cowboy em versões
+anteriores) e a faz atravessar uma sequência de plugs **antes** de chegar ao seu Router.
+
+Um Endpoint gerado pelo `mix phx.new` se parece com isto (simplificado):
+
+```elixir
+defmodule MeuAppWeb.Endpoint do
+  use Phoenix.Endpoint, otp_app: :meu_app
+
+  # Sessão: como cookies de sessão são lidos/gravados.
+  @session_options [
+    store: :cookie,
+    key: "_meu_app_key",
+    signing_salt: "aBcD1234",
+    same_site: "Lax"
+  ]
+
+  # Socket do LiveView (veremos em outro módulo).
+  socket "/live", Phoenix.LiveView.Socket,
+    websocket: [connect_info: [session: @session_options]]
+
+  # Serve arquivos estáticos (CSS, JS, imagens) de priv/static.
+  plug Plug.Static,
+    at: "/",
+    from: :meu_app,
+    gzip: false,
+    only: MeuAppWeb.static_paths()
+
+  # Recarrega o código em desenvolvimento quando você salva um arquivo.
+  if code_reloading? do
+    plug Phoenix.CodeReloader
+  end
+
+  # Loga cada requisição (método, caminho, status, tempo).
+  plug Plug.RequestId
+  plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
+
+  # Faz o parse do corpo: JSON, formulários (urlencoded) e multipart (uploads).
+  plug Plug.Parsers,
+    parsers: [:urlencoded, :multipart, :json],
+    pass: ["*/*"],
+    json_decoder: Phoenix.json_library()
+
+  # Permite sobrescrever o método HTTP (ex.: PUT/DELETE via formulário).
+  plug Plug.MethodOverride
+  plug Plug.Head
+
+  # Habilita a sessão usando as opções definidas lá em cima.
+  plug Plug.Session, @session_options
+
+  # Por último, entrega a conn ao SEU Router.
+  plug MeuAppWeb.Router
+end
+```
+
+Leia o Endpoint **de cima para baixo**: é a ordem em que cada plug transforma a `conn`. Quando
+a requisição finalmente chega na linha `plug MeuAppWeb.Router`, ela já passou por _logging_,
+_parsing_ do corpo, sessão e mais. O `Router` é só o **último** plug dessa lista — e ele
+próprio é um module plug. Tudo são plugs, de ponta a ponta.
+
+A macro `plug` aqui não é mágica: ela só **acumula** os plugs em ordem e, em tempo de
+compilação, gera uma função que os encadeia com aquele `|>` que mostramos antes. Você escreve
+uma lista declarativa; o Phoenix gera a pipeline.
+
+## 📖 Escrevendo e plugando um plug seu
+
+Vamos juntar tudo. Suponha que você queira que **toda** resposta do app carregue um cabeçalho
+`x-request-time` com o horário do servidor. Escrevemos um module plug:
+
+```elixir
+# lib/meu_app_web/plugs/carimbo_de_tempo.ex
+defmodule MeuAppWeb.Plugs.CarimboDeTempo do
+  @behaviour Plug
+  import Plug.Conn
+
+  @impl true
+  def init(opts), do: opts
+
+  @impl true
+  def call(conn, _opts) do
+    agora = DateTime.utc_now() |> DateTime.to_iso8601()
+    put_resp_header(conn, "x-request-time", agora)
+  end
+end
+```
+
+E o "plugamos" no Endpoint (ou em uma pipeline do Router — veremos na próxima lição), antes do
+`plug MeuAppWeb.Router`:
+
+```elixir
+plug MeuAppWeb.Plugs.CarimboDeTempo
+plug MeuAppWeb.Router
+```
+
+Pronto. Como toda requisição passa pelo Endpoint, toda resposta agora ganha o cabeçalho. Não
+precisamos tocar em nenhum controller: a transformação foi adicionada à pipeline, em um lugar
+só.
+
+## 📖 `halt/1`: interrompendo a pipeline
+
+E se um plug quiser **barrar** a requisição? Por exemplo, um plug de autenticação que descobre
+que o usuário não está logado e quer responder `401` sem deixar a requisição seguir até o
+controller.
+
+Para isso existe a `halt/1`. Ela marca a `conn` com `halted: true`, e a pipeline para de
+chamar os próximos plugs:
+
+```elixir
+defmodule MeuAppWeb.Plugs.ExigeApiKey do
+  @behaviour Plug
+  import Plug.Conn
+
+  @impl true
+  def init(opts), do: opts
+
+  @impl true
+  def call(conn, _opts) do
+    case get_req_header(conn, "x-api-key") do
+      ["chave-secreta"] ->
+        # Tudo certo: devolve a conn intacta para o próximo plug.
+        conn
+
+      _ ->
+        # Chave ausente ou errada: responde e ENCERRA a pipeline.
+        conn
+        |> send_resp(401, "Não autorizado")
+        |> halt()
+    end
+  end
+end
+```
+
+Repare que `halt/1` **não** lança exceção nem retorna cedo de forma mágica: ela só devolve uma
+`conn` com a flag `halted` ligada. É a **pipeline** que, ao ver essa flag, decide não chamar
+os plugs seguintes. Coerente com o modelo funcional: até "parar" é só mais um valor na `conn`.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de retornar a `conn`.** Como um plug é uma função `conn -> conn`, ela **precisa**
+devolver uma `conn` — sempre. Um erro clássico é fazer um efeito colateral (logar, medir algo)
+e esquecer de devolver a conexão:
+
+```elixir
+# ERRADO: a última expressão é o retorno de Logger.info (um :ok),
+# então este plug "devolve" :ok em vez de uma conn -> a pipeline quebra.
+def call(conn, _opts) do
+  Logger.info("Chegou: #{conn.request_path}")
+end
+
+# CERTO: faça o efeito colateral e devolva a conn no fim.
+def call(conn, _opts) do
+  Logger.info("Chegou: #{conn.request_path}")
+  conn
+end
+```
+
+Em uma linguagem de POO você "não precisaria retornar nada"; aqui, **o valor de retorno é o
+contrato**. Se não devolver uma `conn`, a próxima etapa da pipeline recebe lixo.
+:::
+
+Outros tropeços frequentes:
+
+- **`halt/1` sem responder.** Chamar `halt(conn)` **sem** ter enviado uma resposta (`send_resp`
+  ou um `put_status` + render) deixa o cliente sem resposta nenhuma. O par usual é
+  `conn |> send_resp(...) |> halt()`.
+- **Esquecer que a `conn` é imutável.** `put_resp_header(conn, ...)` **não** altera `conn`: ele
+  devolve uma **nova** conn. Se você não capturar o retorno (`conn = put_resp_header(...)` ou
+  encadear com `|>`), a alteração se perde.
+- **Por trabalho pesado em `init/1` achando que roda por requisição.** O `init/1` roda **uma
+  vez**, na compilação. Lógica que depende da requisição (ler cabeçalho, checar usuário) vai
+  no `call/2`, não no `init/1`.
+- **Confiar na ordem errada.** A ordem dos `plug` importa: a sessão precisa vir antes de um
+  plug que lê a sessão; o parser do corpo precisa vir antes de quem lê `conn.params`. Leia a
+  pipeline de cima para baixo, como uma sequência de `|>`.
+
+## 🛠️ Na prática
+
+Se quiser ver isso rodando, crie um projeto e adicione um plug seu.
+
+```bash
+# 1. Crie um projeto Phoenix (precisa do gerador phx.new instalado).
+mix phx.new meu_app
+cd meu_app
+
+# 2. Baixe as dependências e prepare o banco (Postgres).
+mix deps.get
+mix ecto.create
+```
+
+Crie o arquivo do plug:
+
+```elixir
+# lib/meu_app_web/plugs/carimbo_de_tempo.ex
+defmodule MeuAppWeb.Plugs.CarimboDeTempo do
+  @behaviour Plug
+  import Plug.Conn
+
+  @impl true
+  def init(opts), do: opts
+
+  @impl true
+  def call(conn, _opts) do
+    agora = DateTime.utc_now() |> DateTime.to_iso8601()
+    put_resp_header(conn, "x-request-time", agora)
+  end
+end
+```
+
+Adicione-o no Endpoint, logo antes do `plug MeuAppWeb.Router`:
+
+```elixir
+# lib/meu_app_web/endpoint.ex
+plug MeuAppWeb.Plugs.CarimboDeTempo
+plug MeuAppWeb.Router
+```
+
+Suba o servidor e confira o cabeçalho na resposta:
+
+```bash
+# 3. Inicie o servidor.
+mix phx.server
+
+# 4. Em outro terminal, faça uma requisição e olhe os cabeçalhos (-I = só headers).
+curl -I http://localhost:4000/
+# Você deve ver algo como:
+#   x-request-time: 2026-06-04T12:00:00.000000Z
+```
+
+Mude o plug para usar `IO.inspect(conn)` dentro do `call/2` e observe, no console do servidor,
+a `conn` inteira sendo impressa a cada requisição. É um ótimo jeito de ver, com os próprios
+olhos, o dado que flui pela pipeline.
+
+## ✏️ Exercícios
+
+Faça cada um em um projeto Phoenix (ou raciocine no papel) **antes** de abrir a solução.
+
+**1. 🟢** Escreva um **function plug** chamado `put_versao/2` que adiciona à resposta o
+cabeçalho `x-api-version` com o valor `"1.0"`. Lembre: ele recebe `conn` e `_opts` e devolve a
+`conn`.
+
+**2. 🟢** Explique, em uma frase, por que o código abaixo quebra a pipeline e mostre a correção:
+
+```elixir
+def call(conn, _opts) do
+  Plug.Conn.put_resp_header(conn, "x-debug", "on")
+  Logger.info("passou aqui")
+end
+```
+
+**3. 🟡** Escreva um **module plug** `BloqueiaUserAgent` que, se o cabeçalho `user-agent` da
+requisição contiver a palavra `"curl"`, responda `403` com o corpo `"Sem curl, por favor"` e
+**encerre** a pipeline. Caso contrário, deixe a `conn` seguir intacta.
+
+**4. 🟡** No Endpoint que mostramos, qual plug faz com que `conn.params` contenha o corpo JSON
+enviado em uma requisição `POST`? Por que ele precisa vir **antes** do `plug MeuAppWeb.Router`?
+
+**5. 🔴** Escreva um module plug `MedirTempo` que meça quantos milissegundos a requisição levou
+e coloque esse valor no cabeçalho `x-tempo-ms`. Dica: capture o tempo no início do `call/2` e
+use `register_before_send/2` para calcular a duração e gravar o cabeçalho logo antes de a
+resposta sair. Explique por que `register_before_send/2` é melhor do que medir "no fim do
+`call/2`".
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+def put_versao(conn, _opts) do
+  Plug.Conn.put_resp_header(conn, "x-api-version", "1.0")
+end
+```
+
+Como é um function plug, ele é só uma função `conn -> conn`. Para usá-lo numa pipeline do
+Router, basta `plug :put_versao`.
+
+**2.**
+
+O plug **não devolve uma `conn`**: a última expressão é o retorno de `Logger.info/1` (um
+`:ok`), e o `put_resp_header` foi descartado (a `conn` é imutável e ninguém capturou o
+retorno). Correção:
+
+```elixir
+def call(conn, _opts) do
+  conn = Plug.Conn.put_resp_header(conn, "x-debug", "on")
+  Logger.info("passou aqui")
+  conn
+end
+```
+
+**3.**
+
+```elixir
+defmodule MeuAppWeb.Plugs.BloqueiaUserAgent do
+  @behaviour Plug
+  import Plug.Conn
+
+  @impl true
+  def init(opts), do: opts
+
+  @impl true
+  def call(conn, _opts) do
+    user_agent =
+      conn
+      |> get_req_header("user-agent")
+      |> List.first()
+      |> to_string()
+
+    if String.contains?(user_agent, "curl") do
+      conn
+      |> send_resp(403, "Sem curl, por favor")
+      |> halt()
+    else
+      conn
+    end
+  end
+end
+```
+
+**4.**
+
+É o `plug Plug.Parsers` (com `parsers: [:urlencoded, :multipart, :json]`). Ele lê e decodifica
+o corpo da requisição e preenche `conn.params`. Ele precisa vir **antes** do `plug
+MeuAppWeb.Router` porque o Router (e os controllers depois dele) leem `conn.params` já
+prontos — se o parser rodasse depois, os parâmetros ainda não estariam disponíveis. Lembre: a
+pipeline é uma sequência de `|>`; cada plug só vê as transformações dos **anteriores**.
+
+**5.**
+
+```elixir
+defmodule MeuAppWeb.Plugs.MedirTempo do
+  @behaviour Plug
+  import Plug.Conn
+
+  @impl true
+  def init(opts), do: opts
+
+  @impl true
+  def call(conn, _opts) do
+    inicio = System.monotonic_time(:millisecond)
+
+    register_before_send(conn, fn conn ->
+      duracao = System.monotonic_time(:millisecond) - inicio
+      put_resp_header(conn, "x-tempo-ms", Integer.to_string(duracao))
+    end)
+  end
+end
+```
+
+`register_before_send/2` é melhor do que medir "no fim do `call/2`" porque o `call/2` deste
+plug termina **antes** de os plugs seguintes (o Router, o controller, o render) rodarem — nesse
+ponto a requisição mal começou a ser processada. A função registrada com
+`register_before_send/2` roda **no último instante**, logo antes de a resposta sair, capturando
+o tempo **total** de processamento, incluindo tudo o que veio depois deste plug.
+
+</details>
+
+## 📎 Resumo
+
+- A **`Plug.Conn`** é a struct que representa **requisição e resposta juntas** — um dado
+  imutável que flui pelo sistema.
+- Um **plug** é uma **função `conn -> conn`**: recebe uma conexão e devolve uma conexão
+  transformada. Nada além disso.
+- **Function plugs** são funções `f(conn, opts)`; **module plugs** implementam `init/1` (roda
+  na compilação) e `call/2` (roda a cada requisição).
+- O **Endpoint** é o ponto de entrada: ele encadeia uma **pipeline de plugs** (estáticos,
+  logger, parsers, sessão...) e termina entregando a `conn` ao seu **Router**, que também é um
+  plug.
+- Encadear plugs é **literalmente** o operador `|>`: a `conn` é transformada um passo de cada
+  vez. Web no Phoenix é programação funcional aplicada à requisição.
+- **`halt/1`** marca a `conn` para que a pipeline pare de chamar os próximos plugs — útil para
+  autenticação e respostas precoces.
+- O erro nº 1 é **esquecer de retornar a `conn`**: o valor de retorno é o contrato.
+
+## ➡️ Próximos passos
+
+Vimos como uma requisição entra no Phoenix e atravessa a pipeline de plugs do Endpoint. O
+último plug dessa lista é o **Router** — e é nele que decidimos **para onde** cada requisição
+vai, com suas próprias pipelines de plugs e as rotas verificadas com o sigil `~p`.
+
+👉 [Router e rotas](./router-e-rotas)

@@ -1,0 +1,721 @@
+---
+sidebar_position: 8
+title: "Mini-projeto: empacotando uma CLI"
+description: "Transforme a calculadora num app Mix completo, com config, documentação e um executável via escript."
+---
+
+# Mini-projeto: empacotando uma CLI
+
+Você já viu cada peça do ferramental separadamente: o esqueleto do Mix, as dependências do
+Hex, a configuração por ambiente, a documentação com ExDoc e o empacotamento com escript.
+Chegou a hora de juntar **tudo** num projeto só. Vamos pegar a **Calculadora** que você
+construiu como mini-projeto do Módulo 02 — aquela que avalia operações representadas como
+dados — e transformá-la num app profissional: organizado em `lib/`, documentado, configurável
+por ambiente e empacotado num executável de linha de comando que você roda como `./calc add 2 3`.
+
+No fim, você terá um programa de verdade, com a cara de qualquer ferramenta Elixir que
+encontra por aí.
+
+## 🎯 O que você vai aprender
+
+- Como transformar um módulo solto num **projeto Mix completo**, com `lib/`, `config/` e
+  `mix.exs` bem organizados.
+- Como documentar o código com **`@moduledoc`/`@doc`** e gerar um site navegável com **ExDoc**.
+- Como expor o projeto como um **executável de linha de comando** com **escript**, lendo a
+  operação dos **argumentos** (`./calc add 2 3`).
+- Como ler **configuração por ambiente** dentro do app.
+- Como dar o acabamento profissional: **typespecs** + **Dialyzer**, **doctests** e o fluxo de
+  **publicação no Hex**.
+
+## 📖 O que vamos precisar
+
+Este mini-projeto é, antes de tudo, um **projeto Mix de verdade**. Você vai precisar de:
+
+- **Elixir** e **Mix** instalados (o Mix vem junto com o Elixir).
+- Uma conexão à internet na primeira vez, para o `mix deps.get` baixar as dependências de
+  desenvolvimento do **Hex**.
+
+Vamos usar duas bibliotecas, ambas **só em desenvolvimento** (não vão para produção):
+
+- **ExDoc**, que gera o site de documentação a partir dos seus comentários.
+- **Dialyxir**, que roda o **Dialyzer** (a ferramenta de análise de tipos do Erlang) com uma
+  interface amigável.
+
+Nenhuma das duas precisa de banco de dados nem de serviço externo — é tudo local.
+
+## 📖 Passo 1 — criar o esqueleto do projeto
+
+Tudo começa com `mix new`. Vamos criar o projeto já dizendo que o módulo principal se chama
+`Calc`:
+
+```bash
+mix new calc --module Calc
+cd calc
+```
+
+O Mix monta o esqueleto de sempre:
+
+```bash
+* creating README.md
+* creating .formatter.exs
+* creating .gitignore
+* creating mix.exs
+* creating lib
+* creating lib/calc.ex
+* creating test
+* creating test/test_helper.exs
+* creating test/calc_test.exs
+```
+
+A estrutura final do nosso projeto, depois de tudo pronto, vai ficar assim:
+
+```bash
+calc/
+├── config/
+│   ├── config.exs
+│   ├── dev.exs
+│   ├── prod.exs
+│   └── test.exs
+├── lib/
+│   ├── calc.ex          # o "cérebro": avalia operações
+│   └── calc/
+│       └── cli.ex       # a "casca": lê argumentos e imprime
+├── test/
+│   └── calc_test.exs
+├── mix.exs
+└── README.md
+```
+
+Repare na separação: `lib/calc.ex` tem a **lógica pura** (recebe dados, devolve dados), e
+`lib/calc/cli.ex` é a **interface** (lê texto do terminal, imprime na tela). Essa divisão
+entre "núcleo" e "casca" é uma boa prática que deixa o núcleo fácil de testar sem precisar
+simular um terminal.
+
+## 📖 Passo 2 — o módulo `Calc` (o núcleo, agora documentado)
+
+Aproveitamos a calculadora recursiva do Módulo 02, mas agora com **documentação** e
+**typespecs**. Crie o arquivo `lib/calc.ex`:
+
+```elixir
+defmodule Calc do
+  @moduledoc """
+  Uma calculadora simples que avalia operações representadas como dados.
+  """
+
+  @type operando :: number() | operacao()
+  @type operacao ::
+          {:add, operando(), operando()}
+          | {:sub, operando(), operando()}
+          | {:mul, operando(), operando()}
+          | {:div, operando(), operando()}
+  @type motivo :: :divisao_por_zero | {:operacao_invalida, term()}
+
+  @doc """
+  Avalia uma operação e devolve `{:ok, resultado}` ou `{:error, motivo}`.
+
+  ## Exemplos
+
+      iex> Calc.calcular({:add, 2, 3})
+      {:ok, 5}
+
+      iex> Calc.calcular({:div, 10, 0})
+      {:error, :divisao_por_zero}
+
+  """
+  @spec calcular(operacao() | number()) :: {:ok, number()} | {:error, motivo()}
+  def calcular(numero) when is_number(numero), do: {:ok, numero}
+
+  def calcular({:add, a, b}), do: combinar(a, b, &(&1 + &2))
+  def calcular({:sub, a, b}), do: combinar(a, b, &(&1 - &2))
+  def calcular({:mul, a, b}), do: combinar(a, b, &(&1 * &2))
+  def calcular({:div, a, b}), do: combinar_div(a, b)
+  def calcular(outra), do: {:error, {:operacao_invalida, outra}}
+
+  defp combinar(a, b, fun) do
+    with {:ok, va} <- calcular(a),
+         {:ok, vb} <- calcular(b) do
+      {:ok, fun.(va, vb)}
+    end
+  end
+
+  defp combinar_div(a, b) do
+    with {:ok, va} <- calcular(a),
+         {:ok, vb} <- calcular(b) do
+      if vb == 0, do: {:error, :divisao_por_zero}, else: {:ok, va / vb}
+    end
+  end
+end
+```
+
+Três coisas novas em relação à versão do Módulo 02:
+
+1. **`@moduledoc` e `@doc`** descrevem o módulo e a função `calcular/1`. O ExDoc vai
+   transformar esses textos no site de documentação no Passo 5.
+2. **`@type`** define **apelidos de tipos** (`operando`, `operacao`, `motivo`) que tornam o
+   código mais legível e alimentam o Dialyzer.
+3. **`@spec calcular(...) :: ...`** declara a "assinatura de tipos" da função: que tipo ela
+   recebe e que tipo devolve. É a base para o Dialyzer apontar inconsistências.
+
+:::tip[Vindo de POO]
+Os `@type`/`@spec` lembram as **anotações de tipo** de Java/C# ou os _type hints_ do
+TypeScript, mas com uma diferença importante: em Elixir eles são **opcionais** e **não
+mudam** como o código roda. O compilador não os usa para nada — quem os lê é o **Dialyzer**,
+uma ferramenta separada. É verificação de tipos **gradual e por fora**, não um sistema de
+tipos obrigatório embutido na linguagem.
+:::
+
+## 📖 Passo 3 — a CLI (a casca, que lê argumentos)
+
+Agora a interface de linha de comando. Crie `lib/calc/cli.ex`. Ela tem **um** trabalho:
+traduzir os argumentos de texto (`["add", "2", "3"]`) numa operação que o `Calc` entende,
+chamar `Calc.calcular/1` e imprimir o resultado.
+
+```elixir
+defmodule Calc.CLI do
+  @moduledoc """
+  Interface de linha de comando da calculadora, empacotada via escript.
+
+  Uso: `./calc OPERACAO A B`, por exemplo `./calc add 2 3`.
+  """
+
+  @operacoes %{
+    "add" => :add,
+    "sub" => :sub,
+    "mul" => :mul,
+    "div" => :div
+  }
+
+  @doc """
+  Ponto de entrada do escript. Recebe a lista de argumentos da linha de comando.
+  """
+  @spec main([String.t()]) :: :ok
+  def main(args) do
+    case parse(args) do
+      {:ok, operacao} ->
+        operacao
+        |> Calc.calcular()
+        |> formatar()
+        |> IO.puts()
+
+      {:error, motivo} ->
+        IO.puts(:stderr, "Erro: #{motivo}")
+        IO.puts(:stderr, "Uso: calc OPERACAO A B  (ex.: calc add 2 3)")
+    end
+
+    :ok
+  end
+
+  defp parse([nome, a, b]) do
+    with {:ok, tag} <- traduzir(nome),
+         {:ok, na} <- numero(a),
+         {:ok, nb} <- numero(b) do
+      {:ok, {tag, na, nb}}
+    end
+  end
+
+  defp parse(_), do: {:error, "esperava 3 argumentos"}
+
+  defp traduzir(nome) do
+    case Map.fetch(@operacoes, nome) do
+      {:ok, tag} -> {:ok, tag}
+      :error -> {:error, "operação desconhecida: #{nome}"}
+    end
+  end
+
+  defp numero(texto) do
+    case Integer.parse(texto) do
+      {n, ""} -> {:ok, n}
+      _ -> {:error, "número inválido: #{texto}"}
+    end
+  end
+
+  # Resultados com casas decimais são arredondados conforme a config :precisao.
+  defp formatar({:ok, valor}) when is_float(valor) do
+    casas = Application.get_env(:calc, :precisao, 2)
+    "= #{Float.round(valor, casas)}"
+  end
+
+  defp formatar({:ok, valor}), do: "= #{valor}"
+  defp formatar({:error, :divisao_por_zero}), do: "Erro: divisão por zero"
+  defp formatar({:error, motivo}), do: "Erro: #{inspect(motivo)}"
+end
+```
+
+Pontos importantes desta casca:
+
+- **`main/1` é o ponto de entrada obrigatório do escript.** Quando você roda `./calc add 2 3`,
+  o escript chama `Calc.CLI.main(["add", "2", "3"])`. O nome `main` e a aridade 1 não são
+  opcionais — é o que o escript procura.
+- **O `with` encadeia validações** e para no primeiro erro, exatamente como na avaliação da
+  calculadora. Se a operação for desconhecida ou um argumento não for número, devolvemos
+  `{:error, motivo}` e a `main/1` imprime a mensagem de uso.
+- **Mensagens de erro vão para `:stderr`.** É a convenção Unix: a saída "normal" vai para a
+  saída padrão, os erros para a saída de erro. Assim, quem usar seu programa num _pipe_ não
+  mistura as duas coisas.
+- **A configuração `:precisao` é usada de verdade.** Quando o resultado é um **float** (caso da
+  divisão), o `formatar/1` lê `Application.get_env(:calc, :precisao, 2)` e arredonda com
+  `Float.round/2`. Assim a configuração que definimos no Passo 5 **muda a saída** — ela não é só
+  lida e ignorada. Mude o valor no `config.exs`, recompile, e veja `div 10 3` ganhar mais ou
+  menos casas decimais.
+
+:::tip[Vindo de POO]
+Em Java, o ponto de entrada é `public static void main(String[] args)`; em C#, é
+`static void Main(string[] args)`. No escript do Elixir é `def main(args)` — a mesma ideia de
+"a função que o sistema chama ao iniciar o programa", recebendo os argumentos da linha de
+comando como uma lista de strings. A diferença é que aqui `args` é uma **lista imutável** de
+binários, não um array.
+:::
+
+## 📖 Passo 4 — `mix.exs`: escript, ExDoc e Dialyzer
+
+O `mix.exs` é onde declaramos **tudo**: as dependências, a configuração do escript e a da
+documentação. Abra o `mix.exs` gerado e deixe-o assim:
+
+```elixir
+defmodule Calc.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :calc,
+      version: "0.1.0",
+      elixir: "~> 1.19",
+      start_permanent: Mix.env() == :prod,
+      escript: escript(),
+      deps: deps(),
+      name: "Calc",
+      description: "Calculadora de linha de comando feita em Elixir.",
+      docs: docs()
+    ]
+  end
+
+  def application do
+    [
+      extra_applications: [:logger]
+    ]
+  end
+
+  # Configuração do executável: qual módulo tem o main/1 e o nome do binário.
+  defp escript do
+    [main_module: Calc.CLI, name: "calc"]
+  end
+
+  defp deps do
+    [
+      {:ex_doc, "~> 0.34", only: :dev, runtime: false},
+      {:dialyxir, "~> 1.4", only: [:dev], runtime: false}
+    ]
+  end
+
+  defp docs do
+    [
+      main: "Calc",
+      extras: ["README.md"]
+    ]
+  end
+end
+```
+
+Os pontos-chave:
+
+- **`escript: escript()`** liga o empacotamento como executável. O `main_module: Calc.CLI`
+  diz qual módulo tem a função `main/1`, e `name: "calc"` define o nome do arquivo gerado.
+- **`{:ex_doc, ..., only: :dev, runtime: false}`** — o ExDoc só faz sentido em
+  desenvolvimento (você gera os docs na sua máquina), e `runtime: false` deixa claro que ele
+  não roda junto com a aplicação. O Dialyxir segue a mesma lógica.
+- **`docs: docs()`** configura o ExDoc: `main: "Calc"` faz a página do módulo `Calc` ser a
+  inicial da documentação, e `extras` inclui o `README.md` como uma página à parte.
+
+Agora baixe as dependências:
+
+```bash
+mix deps.get
+```
+
+```bash
+Resolving Hex dependencies...
+Resolution completed in 0.137s
+New:
+  dialyxir 1.4.7
+  ex_doc 0.40.3
+  ...
+* Getting ex_doc (Hex package)
+* Getting dialyxir (Hex package)
+...
+```
+
+## 📖 Passo 5 — configuração por ambiente
+
+Vamos adicionar uma configuração simples para mostrar como o app lê ajustes diferentes por
+ambiente. Crie a pasta `config/` com quatro arquivos.
+
+`config/config.exs` (o ponto de entrada, comum a todos os ambientes):
+
+```elixir
+import Config
+
+config :calc, precisao: 2
+
+# Carrega o arquivo específico do ambiente atual (dev, test ou prod).
+import_config "#{config_env()}.exs"
+```
+
+`config/dev.exs`:
+
+```elixir
+import Config
+
+config :calc, banner: "Calc (dev)"
+```
+
+`config/prod.exs`:
+
+```elixir
+import Config
+
+config :calc, banner: "Calc"
+```
+
+`config/test.exs` (vazio por enquanto, mas o `import_config` exige que ele exista):
+
+```elixir
+import Config
+```
+
+O `config.exs` é lido primeiro e, na última linha, carrega o arquivo do **ambiente atual**:
+em desenvolvimento, `dev.exs`; em produção, `prod.exs`. Dentro do código, você lê esses
+valores com `Application.get_env/2`:
+
+```elixir
+Application.get_env(:calc, :banner)   # depende do ambiente
+Application.get_env(:calc, :precisao) # 2 (vem do config.exs)
+```
+
+:::note
+Repare que `precisao` vale `2` em **qualquer** ambiente, porque está no `config.exs` comum,
+enquanto `banner` muda conforme o ambiente. Esse é o coração da configuração por ambiente:
+um lugar para o que é comum, arquivos separados para o que varia.
+
+E `precisao` **não é decoração**: no Passo 3, o `formatar/1` da CLI lê esse valor para
+arredondar resultados de divisão (`./calc div 10 3` vira `= 3.33` com `precisao: 2`). Troque
+para `config :calc, precisao: 4`, recompile e a mesma divisão passa a imprimir `= 3.3333` —
+configuração mudando o comportamento de verdade.
+:::
+
+## 📖 Passo 6 — empacotar e rodar a CLI
+
+Com tudo no lugar, gere o executável:
+
+```bash
+mix escript.build
+```
+
+```bash
+Compiling 2 files (.ex)
+Generated calc app
+Generated escript calc with MIX_ENV=dev
+```
+
+O Mix criou um arquivo executável chamado `calc` na raiz do projeto. Agora é só usar:
+
+```bash
+$ ./calc add 2 3
+= 5
+
+$ ./calc sub 10 4
+= 6
+
+$ ./calc mul 3 5
+= 15
+
+$ ./calc div 10 2
+= 5.0
+
+$ ./calc div 10 3
+= 3.33
+
+$ ./calc div 10 0
+Erro: divisão por zero
+
+$ ./calc pow 2 3
+Erro: operação desconhecida: pow
+Uso: calc OPERACAO A B  (ex.: calc add 2 3)
+```
+
+Funciona como qualquer ferramenta de terminal — e o melhor: o arquivo `calc` é
+**autocontido**. Para rodar em outra máquina, basta ter o **Erlang** instalado lá; você não
+precisa do código-fonte nem do Mix.
+
+:::note
+O escript embute o **bytecode** do seu projeto e das dependências de **execução**, mas
+**depende do Erlang/OTP** instalado na máquina de destino para rodar. Repare que o **ExDoc** e
+o **Dialyxir** (declarados com `only: :dev`/`runtime: false`) **não** entram no `calc`: eles
+são ferramentas de desenvolvimento, não fazem parte do que o programa executa. É justamente
+para isso que essas flags servem.
+
+Ele não é um binário totalmente independente como um executável de Go ou Rust. Para entregar
+algo que **não precise** de Erlang no destino — e que rode como **serviço** de produção — o
+caminho é o **`mix release`** (que pode embutir a ERTS, a máquina virtual). Produção web com
+Phoenix usa releases, não escript; veremos isso no [Módulo 16](/docs/deploy-producao). Para a
+maioria dos usos internos de CLI, porém, o escript é mais que suficiente.
+:::
+
+## 📖 Passo 7 — gerar a documentação
+
+Os `@moduledoc` e `@doc` que você escreveu viram um site navegável com **um** comando:
+
+```bash
+mix docs
+```
+
+```bash
+Generating docs...
+View html docs at "doc/index.html"
+View markdown docs at "doc/llms.txt"
+View epub docs at "doc/Calc.epub"
+```
+
+Abra `doc/index.html` no navegador e você verá a documentação do `Calc` formatada,
+pesquisável e com os exemplos destacados — a mesma cara da documentação oficial do Elixir.
+
+E tem um bônus escondido: aqueles exemplos no `@doc` com o prompt `iex>` não são só enfeite.
+Eles são **doctests** — o `mix test` executa cada um e verifica se a saída bate. Adicione
+`doctest Calc` ao seu arquivo de teste:
+
+```elixir
+defmodule CalcTest do
+  use ExUnit.Case
+  doctest Calc
+
+  test "soma dois números" do
+    assert Calc.calcular({:add, 2, 3}) == {:ok, 5}
+  end
+
+  test "divisão por zero" do
+    assert Calc.calcular({:div, 10, 0}) == {:error, :divisao_por_zero}
+  end
+end
+```
+
+```bash
+$ mix test
+....
+Finished in 0.02 seconds (0.00s async, 0.02s sync)
+2 doctests, 2 tests, 0 failures
+```
+
+Os "2 doctests" são exatamente os dois exemplos do `@doc` de `calcular/1`. Documentação que
+**não pode** ficar desatualizada, porque quebra o teste se mentir.
+
+## 🧪 Experimente no IEx
+
+Antes de empacotar, vale exercitar o núcleo direto no IEx. Dentro da pasta do projeto, rode
+`iex -S mix` (isso inicia o IEx **com o seu projeto carregado**):
+
+```elixir
+# 1. A calculadora funciona com operações simples
+iex> Calc.calcular({:add, 2, 3})
+{:ok, 5}
+
+# 2. ...e com expressões aninhadas (recursão)
+iex> Calc.calcular({:add, {:mul, 2, 3}, 4})
+{:ok, 10}
+
+# 3. Erros lá no fundo se propagam até o topo
+iex> Calc.calcular({:div, {:add, 1, 1}, {:sub, 5, 5}})
+{:error, :divisao_por_zero}
+
+# 4. Operação desconhecida vira um erro etiquetado
+iex> Calc.calcular({:pow, 2, 3})
+{:error, {:operacao_invalida, {:pow, 2, 3}}}
+
+# 5. A configuração por ambiente está acessível
+iex> Application.get_env(:calc, :precisao)
+2
+iex> Application.get_env(:calc, :banner)
+"Calc (dev)"
+```
+
+A última parte mostra a configuração viva: como o IEx roda em ambiente de desenvolvimento,
+`banner` veio do `dev.exs`.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer o `main/1` no escript.** O `escript: [main_module: Calc.CLI]` aponta para um
+  módulo, mas é a função `main/1` **dentro** dele que o escript chama. Sem ela, o build até
+  passa, mas rodar o executável gera
+  `(UndefinedFunctionError) function Calc.CLI.main/1 is undefined`.
+- **Tratar `args` como número.** Os argumentos chegam **sempre como strings**: `./calc add 2 3`
+  entrega `["add", "2", "3"]`, não `["add", 2, 3]`. É por isso que a CLI precisa de
+  `Integer.parse/1` para converter `"2"` em `2`.
+- **Pôr o ExDoc ou o Dialyxir sem `only: :dev`.** Sem isso, eles entram no build de produção e
+  no escript, inchando o pacote sem necessidade. Ferramentas de desenvolvimento levam sempre
+  `only: :dev` e `runtime: false`.
+- **Rodar `mix escript.build` sem antes `mix deps.get`.** Se as dependências não foram
+  baixadas, a compilação falha. A ordem é sempre: `deps.get`, depois `compile`/`escript.build`.
+- **Esquecer de criar `config/test.exs`.** O `import_config "#{config_env()}.exs"` tenta
+  carregar o arquivo do ambiente atual; se você rodar `mix test` e o `test.exs` não existir, o
+  carregamento da config quebra.
+:::
+
+## ✏️ Desafios extras
+
+Como este é um mini-projeto, em vez de exercícios isolados, aqui vão **desafios** que estendem
+o app. Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Adicione o suporte à operação de **negação** na CLI: `./calc neg 5` deve imprimir
+`= -5`. (Dica: a calculadora recursiva já entende `{:neg, expr}` se você adicionar a cláusula;
+falta a CLI aceitar **dois** argumentos para `neg` e traduzir `"neg"` para `:neg`.)
+
+**2. 🟡** Adicione o desafio extra do **Dialyzer**: rode `mix dialyzer` e garanta que o
+projeto passa **sem avisos**. Se aparecer algum, ajuste os `@spec`/`@type` até a saída dizer
+`done (passed successfully)`.
+
+**3. 🟡** Descreva (sem executar de verdade) o **fluxo de publicação no Hex** que tornaria
+seu `calc` instalável por qualquer pessoa. Liste os comandos e o que cada um faz.
+
+**4. 🔴** Faça a CLI aceitar uma **expressão** simples lendo de
+`:stdin`. Por exemplo, `echo "add 2 3" | ./calc` deve imprimir `= 5`. (Dica: detecte quando
+`args` está vazio e, nesse caso, leia uma linha com `IO.read(:stdio, :line)`.)
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Primeiro, garanta a cláusula `{:neg, expr}` no `Calc` (versão recursiva):
+
+```elixir
+def calcular({:neg, expr}) do
+  with {:ok, valor} <- calcular(expr) do
+    {:ok, -valor}
+  end
+end
+```
+
+Depois, na CLI, aceite **dois** argumentos para `neg` e três para o resto:
+
+```elixir
+defp parse(["neg", a]) do
+  with {:ok, na} <- numero(a) do
+    {:ok, {:neg, na}}
+  end
+end
+
+defp parse([nome, a, b]) do
+  with {:ok, tag} <- traduzir(nome),
+       {:ok, na} <- numero(a),
+       {:ok, nb} <- numero(b) do
+    {:ok, {tag, na, nb}}
+  end
+end
+
+defp parse(_), do: {:error, "argumentos inválidos"}
+```
+
+```bash
+$ mix escript.build && ./calc neg 5
+= -5
+```
+
+**2.** Com o Dialyxir já no `mix.exs`, rode:
+
+```bash
+mix dialyzer
+```
+
+A primeira execução demora um pouco, porque o Dialyzer constrói uma **PLT** (uma tabela com
+os tipos de toda a biblioteca padrão); as execuções seguintes são rápidas. Com os `@type` e
+`@spec` que escrevemos, a saída é:
+
+```bash
+Total errors: 0, Skipped: 0, Unnecessary Skips: 0
+done in 0m1.22s
+done (passed successfully)
+```
+
+O segredo para passar limpo aqui foi o `@type motivo`: como `calcular/1` pode devolver tanto
+`:divisao_por_zero` quanto `{:operacao_invalida, _}`, o `@spec` precisa cobrir **as duas**
+formas de erro. Se você declarasse só `{:error, :divisao_por_zero}`, o Dialyzer reclamaria de
+que a cláusula `formatar({:error, motivo})` "nunca casa".
+
+**3.** O fluxo de publicação no Hex, sem executar de fato:
+
+```bash
+# 1. Autenticar (uma vez por máquina): autoriza sua conta do Hex na máquina.
+mix hex.user auth   # registre a conta no site hex.pm
+
+# 2. Conferir o que vai no pacote, sem publicar nada.
+mix hex.build
+
+# 3. Publicar o pacote (código + documentação) no repositório público.
+mix hex.publish
+```
+
+Para o `mix hex.publish` funcionar, o `mix.exs` precisa de alguns campos a mais na função
+`project/0` — basicamente um mapa `package` com a licença e os links:
+
+```elixir
+defp package do
+  [
+    licenses: ["MIT"],
+    links: %{"GitHub" => "https://github.com/seu-usuario/calc"}
+  ]
+end
+```
+
+O `mix hex.publish` gera a documentação com `mix docs` automaticamente e a envia junto, então
+o site da sua doc fica disponível em `hexdocs.pm`. **Importante:** versões publicadas no Hex
+são (quase) **imutáveis** — você não sai despublicando, então confira tudo com `mix hex.build`
+antes. Como este é só um exercício, **não** rode o `mix hex.publish` de verdade.
+
+**4.** Detecte a lista de argumentos vazia e leia de `:stdin`:
+
+```elixir
+def main([]) do
+  case IO.read(:stdio, :line) do
+    :eof -> :ok
+    linha ->
+      linha
+      |> String.trim()
+      |> String.split(" ")
+      |> main()
+  end
+end
+
+def main(args) do
+  # ... corpo original que faz parse(args), calcula e imprime ...
+end
+```
+
+```bash
+$ echo "add 2 3" | ./calc
+= 5
+```
+
+A ideia: quando não há argumentos na linha de comando, lemos **uma linha** da entrada padrão,
+quebramos em palavras e chamamos `main/1` de novo com essa lista — reaproveitando todo o
+caminho de `parse/1` que já existia.
+
+</details>
+
+## 📎 Resumo
+
+- Um projeto Mix completo separa o **núcleo** (lógica pura em `lib/calc.ex`) da **casca**
+  (interface de terminal em `lib/calc/cli.ex`) — o núcleo fica fácil de testar isoladamente.
+- **`@moduledoc`/`@doc`** documentam o código e viram um site navegável com **`mix docs`**
+  (ExDoc); os exemplos no `@doc` rodam como **doctests** no `mix test`.
+- O **escript** (`escript: [main_module: ..., name: ...]` no `mix.exs`) empacota o projeto num
+  executável que lê a operação dos **argumentos** e chama `main/1` — basta ter Erlang na
+  máquina de destino.
+- A **configuração por ambiente** vive em `config/`: o `config.exs` carrega o arquivo do
+  ambiente atual, e o app lê os valores com `Application.get_env/2`.
+- **Typespecs** (`@type`/`@spec`) mais **Dialyzer** dão verificação de tipos gradual; o fluxo
+  `mix hex.build` → `mix hex.publish` publica o pacote e a documentação no Hex.
+
+## ➡️ Próximos passos
+
+Você empacotou um app de verdade — falta a parte que separa o código amador do profissional:
+**garantir que ele continua funcionando** conforme cresce. No próximo módulo mergulhamos em
+testes a sério, do `ExUnit` aos doctests, passando por mocks e testes de propriedade.
+
+👉 [Testes](/docs/testes)

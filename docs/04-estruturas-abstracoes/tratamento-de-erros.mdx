@@ -1,0 +1,506 @@
+---
+sidebar_position: 8
+title: "Tratamento de erros"
+description: "A forma idiomatica: tuplas ok/error, with, e quando usar excecoes (raise/rescue)."
+---
+
+# Tratamento de erros
+
+Vindo de POO, "tratar erro" provavelmente lembra `try/catch` em todo lugar. Em Elixir, a
+maior parte das falhas que você espera não são exceções: são **valores** que você combina
+com pattern matching. Exceções existem, mas ficam reservadas para o que é, de fato,
+**excepcional**. Esta lição mostra a forma idiomática — e quando cada ferramenta é a certa.
+
+## 🎯 O que você vai aprender
+
+- A convenção `{:ok, valor}` / `{:error, motivo}` e como tratá-la com `case`.
+- Como encadear vários passos que podem falhar com **`with`** (e sua cláusula `else`).
+- O que são **exceções** (`raise`, `rescue`, `try/after`) e **quando** elas são apropriadas.
+- Como definir a **sua própria exceção** com `defexception` (uma struct, fechando o módulo).
+- A convenção das **funções bang** (`!`), que levantam exceção em vez de devolver `{:error, _}`.
+
+## 📖 A convenção `{:ok, _}` / `{:error, _}`
+
+Em Elixir, uma função que **pode falhar de forma esperada** não devolve `null`, nem lança
+exceção: ela devolve uma **tupla** que diz, na própria forma do dado, se deu certo ou não.
+
+```elixir
+defmodule Divisao do
+  # Caso esperado de falha: dividir por zero.
+  def dividir(_a, 0), do: {:error, :divisao_por_zero}
+  # Caso de sucesso.
+  def dividir(a, b), do: {:ok, a / b}
+end
+```
+
+Quem chama recebe a tupla e a **trata com pattern matching**, normalmente via `case`:
+
+```elixir
+resultado = Divisao.dividir(10, 0)
+
+mensagem =
+  case resultado do
+    {:ok, valor} -> "Resultado: #{valor}"
+    {:error, :divisao_por_zero} -> "Não dá pra dividir por zero."
+  end
+
+mensagem # => "Não dá pra dividir por zero."
+```
+
+Repare no que ganhamos: o **tipo de retorno carrega a informação de sucesso/falha**. É
+impossível usar o `valor` por engano sem antes "abrir" a tupla — e ao abrir, você é
+**obrigado** a considerar o caso `{:error, _}`. O erro vira parte normal do fluxo, não uma
+surpresa que escapa silenciosamente.
+
+:::tip[Vindo de POO]
+Em Java/C#, um erro esperado costuma viajar como **exceção** (`throw new
+NotFoundException(...)`) que sobe pela pilha até alguém capturá-la — e é fácil esquecer de
+capturar. Em Elixir, o erro esperado viaja como **valor de retorno** (`{:error, :not_found}`),
+visível na assinatura e impossível de ignorar sem o compilador ou um `MatchError` reclamar.
+Exceções continuam existindo, mas para o **inesperado**, não para o fluxo normal.
+:::
+
+## 📖 `with`: encadeando vários passos que podem falhar
+
+`case` é ótimo para **um** ponto de decisão. Mas e quando você tem **vários** passos em
+sequência, cada um podendo falhar, e só quer continuar enquanto tudo der `{:ok, _}`?
+
+Aninhar `case` dentro de `case` dentro de `case` fica ilegível rápido. Para isso existe o
+**`with`**: ele encadeia matches e, no primeiro que **não** casar, **para** e devolve aquele
+valor que não casou.
+
+Imagine validar e processar um cadastro em etapas:
+
+```elixir
+defmodule Cadastro do
+  def validar_nome(%{nome: nome}) when byte_size(nome) > 0, do: {:ok, nome}
+  def validar_nome(_), do: {:error, :nome_invalido}
+
+  def validar_idade(%{idade: idade}) when idade >= 18, do: {:ok, idade}
+  def validar_idade(%{idade: _}), do: {:error, :menor_de_idade}
+  def validar_idade(_), do: {:error, :idade_ausente}
+
+  def processar(params) do
+    with {:ok, nome} <- validar_nome(params),
+         {:ok, idade} <- validar_idade(params) do
+      {:ok, %{nome: nome, idade: idade, status: :ativo}}
+    end
+  end
+end
+```
+
+Cada linha do `with` usa `<-` (não `=`): "tente casar o lado esquerdo com o resultado da
+direita". Se casar, segue para a próxima linha. Se **não** casar, o `with` **abandona** o
+bloco e devolve, intacto, o valor que não casou:
+
+```elixir
+Cadastro.processar(%{nome: "Ana", idade: 30})
+# => {:ok, %{nome: "Ana", idade: 30, status: :ativo}}
+
+Cadastro.processar(%{nome: "", idade: 30})
+# => {:error, :nome_invalido}      (parou na 1ª etapa)
+
+Cadastro.processar(%{nome: "Bia", idade: 15})
+# => {:error, :menor_de_idade}     (passou da 1ª, parou na 2ª)
+```
+
+Leia o `with` como uma frase: "**com** um nome válido, **e com** uma idade válida, monte o
+cadastro ativo; **senão**, devolva o motivo da falha". É o `case` para sucesso e falha,
+estendido para uma sequência de passos.
+
+### A cláusula `else`: transformando os erros
+
+No exemplo acima, o `with` devolve o `{:error, _}` **cru** de quem falhou. Muitas vezes você
+quer **transformar** esse erro — por exemplo, virar uma mensagem amigável. Para isso existe a
+cláusula **`else`**, que recebe o valor que não casou e decide o que fazer com ele:
+
+```elixir
+defmodule Conta do
+  def buscar(1), do: {:ok, %{id: 1, saldo: 100}}
+  def buscar(_), do: {:error, :nao_encontrada}
+
+  def sacar(%{saldo: saldo} = conta, valor) when saldo >= valor do
+    {:ok, %{conta | saldo: saldo - valor}}
+  end
+  def sacar(_conta, _valor), do: {:error, :saldo_insuficiente}
+
+  def transacao(id, valor) do
+    with {:ok, conta} <- buscar(id),
+         {:ok, atualizada} <- sacar(conta, valor) do
+      {:ok, atualizada}
+    else
+      {:error, :nao_encontrada} -> {:error, "Conta não existe"}
+      {:error, :saldo_insuficiente} -> {:error, "Saldo insuficiente"}
+    end
+  end
+end
+```
+
+```elixir
+Conta.transacao(1, 30)   # => {:ok, %{id: 1, saldo: 70}}
+Conta.transacao(2, 30)   # => {:error, "Conta não existe"}
+Conta.transacao(1, 9999) # => {:error, "Saldo insuficiente"}
+```
+
+O `else` é, ele mesmo, um `case` sobre "qualquer valor que tenha feito o `with` parar". Você
+casa cada motivo de falha e devolve a versão tratada.
+
+## 📖 Exceções: `raise`, `rescue` e `try/after`
+
+Nem tudo é valor de erro. Para situações **realmente excepcionais** — um invariante que
+nunca deveria ser quebrado, uma configuração ausente sem a qual o programa não pode rodar —
+você **levanta uma exceção** com `raise`:
+
+```elixir
+raise "configuração obrigatória ausente"
+# ** (RuntimeError) configuração obrigatória ausente
+
+raise ArgumentError, "esperava um inteiro positivo"
+# ** (ArgumentError) esperava um inteiro positivo
+```
+
+Uma exceção **interrompe** a execução e sobe pela pilha. Se ninguém a capturar, o processo
+morre (e, em sistemas OTP, é supervisionado e reiniciado — veremos isso depois). Para
+capturar, use `try/rescue`:
+
+```elixir
+resultado =
+  try do
+    raise ArgumentError, "algo deu muito errado"
+  rescue
+    e in ArgumentError -> "Capturado: #{e.message}"
+  end
+
+resultado # => "Capturado: algo deu muito errado"
+```
+
+O `rescue` casa **pelo tipo da exceção** (aqui, `ArgumentError`), e `e` é a struct da
+exceção, com campos como `e.message`. Você pode ter várias cláusulas para tipos diferentes.
+
+Há ainda o `after`, que roda **sempre** — deu certo ou não —, ideal para **limpeza**
+(fechar um arquivo, liberar um recurso):
+
+```elixir
+try do
+  IO.puts("trabalhando...")
+  # ... aqui poderia ocorrer uma exceção ...
+after
+  IO.puts("limpeza sempre roda")
+end
+# trabalhando...
+# limpeza sempre roda
+```
+
+:::note `throw`/`catch` e `exit` existem, mas raramente são o que você quer
+Além de `rescue` (para exceções), o `try` também aceita `catch`, que pega valores
+**lançados** com `throw/1` e sinais de `exit/1`:
+
+```elixir
+try do
+  throw(:para_aqui)
+catch
+  :throw, valor -> "peguei o throw: #{inspect(valor)}"
+end
+# => "peguei o throw: :para_aqui"
+```
+
+`throw`/`catch` servem para abortar um fluxo profundamente aninhado (sair de uma recursão no
+meio, por exemplo), mas quase sempre há uma solução mais clara com `with` ou
+`Enum.find`/`reduce_while`. `exit/1` encerra o **processo** — assunto da concorrência/OTP,
+mais adiante. Saiba que existem; no dia a dia, prefira valores `{:error, _}` e exceções.
+:::
+
+### Definindo sua própria exceção com `defexception`
+
+Você não precisa se limitar às exceções da biblioteca padrão (`RuntimeError`, `ArgumentError`,
+`KeyError`...). Pode definir a **sua**, com `defexception`. E aqui fecha um círculo do módulo:
+uma exceção **é uma struct** — por isso `e.message` no `rescue` funciona como qualquer campo
+de struct. Definir uma exceção é definir uma struct que o `raise`/`rescue` sabem usar:
+
+```elixir
+defmodule SaldoInsuficienteError do
+  defexception message: "saldo insuficiente para a operação"
+end
+```
+
+`defexception message: "..."` cria um módulo-struct com (no mínimo) o campo `:message`. Agora
+você pode `raise`-á-la e capturá-la pelo tipo, exatamente como as built-in:
+
+```elixir
+raise SaldoInsuficienteError
+# ** (SaldoInsuficienteError) saldo insuficiente para a operação
+
+# Com mensagem customizada na hora:
+raise SaldoInsuficienteError, message: "faltam R$ 20,00"
+
+try do
+  raise SaldoInsuficienteError, message: "faltam R$ 20,00"
+rescue
+  e in SaldoInsuficienteError -> "Capturado: #{e.message}"
+end
+# => "Capturado: faltam R$ 20,00"
+```
+
+Como é uma struct, você pode dar a ela **outros campos** além de `:message` — útil para
+carregar contexto do erro (um valor, um id) junto da exceção. Exceções customizadas brilham
+quando você quer que o `rescue` distinga **o seu** erro de qualquer outro pelo **tipo**.
+
+### Quando exceção, quando valor de erro?
+
+Esta é a decisão central. Um guia prático:
+
+| Use **valor de erro** (`{:error, _}`) quando... | Use **exceção** (`raise`) quando...                 |
+|-------------------------------------------------|-----------------------------------------------------|
+| A falha é **esperada** e parte do fluxo         | A falha é **excepcional** e não deveria acontecer   |
+| Quem chama **vai querer tratar** a falha         | Continuar seria um **bug**; melhor parar alto e claro |
+| Ex.: usuário não encontrado, validação falhou  | Ex.: invariante violado, dependência impossível     |
+
+Regra de bolso: se a falha é algo que o **chamador normal precisa lidar**, devolva
+`{:error, _}`. Se é "isso nunca deveria ocorrer; se ocorreu, há um defeito", `raise`.
+
+## 📖 As funções bang (`!`)
+
+A biblioteca padrão segue uma convenção que torna essa escolha **explícita no nome**: muitas
+funções vêm em **dois sabores**. A versão "normal" devolve `{:ok, _}` / `{:error, _}`; a
+versão com **`!`** (bang) devolve o valor direto em caso de sucesso e **levanta exceção** em
+caso de falha.
+
+```elixir
+# Versão "segura": devolve uma tupla, você trata.
+File.read("/caminho/inexistente.txt")
+# => {:error, :enoent}
+
+# Versão bang: devolve o conteúdo direto ou EXPLODE.
+File.read!("/caminho/inexistente.txt")
+# ** (File.Error) could not read file "/caminho/inexistente.txt": no such file or directory
+```
+
+O mesmo padrão aparece em vários módulos:
+
+```elixir
+Map.fetch(%{a: 1}, :z)  # => :error
+Map.fetch!(%{a: 1}, :z) # ** (KeyError) key :z not found in: %{a: 1}
+```
+
+Escolha conforme o contexto: use a versão **sem `!`** quando a falha é esperada e você quer
+tratá-la; use a versão **com `!`** quando a falha seria um bug e você prefere que o programa
+pare na hora, com uma mensagem clara, em vez de carregar um erro adiante.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e siga linha por linha, observando cada resultado:
+
+```elixir
+# 1. Tratando uma tupla de resultado com case
+iex> resultado = {:error, :timeout}
+{:error, :timeout}
+iex> case resultado do
+...>   {:ok, v} -> "ok: #{v}"
+...>   {:error, motivo} -> "falhou: #{motivo}"
+...> end
+"falhou: timeout"
+
+# 2. A versão segura devolve uma tupla
+iex> Map.fetch(%{a: 1}, :a)
+{:ok, 1}
+iex> Map.fetch(%{a: 1}, :z)
+:error
+
+# 3. A versão bang levanta exceção
+iex> Map.fetch!(%{a: 1}, :z)
+** (KeyError) key :z not found in: %{a: 1}
+
+# 4. Capturando uma exceção com try/rescue
+iex> try do
+...>   raise "estourou"
+...> rescue
+...>   e in RuntimeError -> "peguei: #{e.message}"
+...> end
+"peguei: estourou"
+
+# 5. Integer.parse não levanta — devolve uma tupla ou :error
+iex> Integer.parse("42")
+{42, ""}
+iex> Integer.parse("abc")
+:error
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Abusar de exceções para o fluxo normal.** Levantar uma exceção a cada "usuário não
+encontrado" e capturá-la com `try/rescue` é repetir o anti-padrão da POO. Para falhas
+esperadas, devolva `{:error, motivo}` e trate com `case`/`with`. Reserve `raise` para o que
+é, de fato, excepcional.
+:::
+
+:::warning
+**`with` sem tratar o `else`.** Quando você usa `else`, ele precisa cobrir **todos** os
+valores que podem fazer o `with` parar. Se um `{:error, :outro_motivo}` chega ao `else` e
+nenhuma cláusula casa, você recebe um **`WithClauseError`**. Ou enumere todos os casos, ou
+acrescente uma cláusula "pega-tudo" (por exemplo, `outro -> outro` para repassar o erro cru).
+:::
+
+- **Usar `=` em vez de `<-` dentro do `with`.** Linhas com `=` no `with` funcionam como match
+  comum e, se falharem, levantam `MatchError` (não desviam para o `else`). Use `<-` para os
+  passos que podem falhar e devem ser "capturados" pelo `with`.
+- **Esquecer o `:ok`/`:error` e devolver só o valor.** Se sua função às vezes devolve `valor`
+  e às vezes `{:error, _}`, quem chama não consegue distinguir de forma confiável. Seja
+  consistente: ou sempre tupla, ou sempre valor direto (versão bang).
+- **`rescue` genérico demais.** Capturar tudo (`rescue _ -> ...`) esconde bugs reais. Capture
+  o **tipo específico** que você sabe tratar.
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Escreva uma função anônima `classificar` que receba um resultado e devolva, com
+`case`, `"OK: <valor>"` para `{:ok, valor}` e `"Falhou: <motivo>"` para `{:error, motivo}`.
+Teste com `{:ok, 10}` e `{:error, :timeout}`.
+
+**2. 🟡** Crie um módulo `Loja` com um `checkout(produto, quantidade)` que use `with` para
+encadear três passos, cada um devolvendo `{:ok, _}` ou `{:error, _}`:
+1. `buscar_produto/1` — devolve `{:ok, produto}` para `:cafe`, senão `{:error, :produto_inexistente}`;
+2. `verificar_estoque/2` — `{:ok, produto}` se houver estoque suficiente, senão `{:error, :estoque_insuficiente}`;
+3. `calcular_total/2` — `{:ok, preco * quantidade}`.
+
+Use `else` para transformar cada erro em uma mensagem amigável. Teste com `(:cafe, 2)`,
+`(:cha, 2)` e `(:cafe, 10)`.
+
+**3. 🟡** Escreva sua própria função bang. Crie `Seguro.buscar!(mapa, chave)` que devolva o
+valor da chave quando existir e **levante** `KeyError` quando não existir. Use `Map.fetch/2`
+internamente. Teste com uma chave existente e uma ausente.
+
+**4. 🟡** Defina uma exceção customizada `IdadeInvalidaError` com `defexception` (mensagem
+padrão `"idade inválida"`). Escreva `Cadastro.validar_idade!/1` que **levante** essa exceção
+quando a idade for negativa e devolva a idade quando for `>= 0`. Capture-a com `try/rescue`
+casando `e in IdadeInvalidaError`. Teste com `30` e com `-5`.
+
+**5. 🔴** Explique, em uma frase para cada, por que **cada** uma destas escolhas é
+inadequada e proponha a correção:
+- a) Uma função `buscar_usuario/1` que faz `raise "não encontrado"` quando o usuário não
+  existe, sendo que "não encontrado" é um caso comum e esperado.
+- b) Um `with` com `else` que só cobre `{:error, :a}`, mas algum passo pode devolver também
+  `{:error, :b}`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+classificar = fn resultado ->
+  case resultado do
+    {:ok, valor} -> "OK: #{valor}"
+    {:error, motivo} -> "Falhou: #{motivo}"
+  end
+end
+
+classificar.({:ok, 10})           # => "OK: 10"
+classificar.({:error, :timeout})  # => "Falhou: timeout"
+```
+
+**2.**
+
+```elixir
+defmodule Loja do
+  def buscar_produto(:cafe), do: {:ok, %{nome: "Café", preco: 25, estoque: 3}}
+  def buscar_produto(_), do: {:error, :produto_inexistente}
+
+  def verificar_estoque(%{estoque: e} = produto, qtd) when e >= qtd, do: {:ok, produto}
+  def verificar_estoque(_produto, _qtd), do: {:error, :estoque_insuficiente}
+
+  def calcular_total(%{preco: preco}, qtd), do: {:ok, preco * qtd}
+
+  def checkout(produto, quantidade) do
+    with {:ok, p} <- buscar_produto(produto),
+         {:ok, p} <- verificar_estoque(p, quantidade),
+         {:ok, total} <- calcular_total(p, quantidade) do
+      {:ok, total}
+    else
+      {:error, :produto_inexistente} -> {:error, "Produto não existe"}
+      {:error, :estoque_insuficiente} -> {:error, "Sem estoque suficiente"}
+    end
+  end
+end
+
+Loja.checkout(:cafe, 2)  # => {:ok, 50}
+Loja.checkout(:cha, 2)   # => {:error, "Produto não existe"}
+Loja.checkout(:cafe, 10) # => {:error, "Sem estoque suficiente"}
+```
+
+**3.**
+
+```elixir
+defmodule Seguro do
+  def buscar!(mapa, chave) do
+    case Map.fetch(mapa, chave) do
+      {:ok, valor} -> valor
+      :error -> raise KeyError, key: chave, term: mapa
+    end
+  end
+end
+
+Seguro.buscar!(%{nome: "Ana"}, :nome)
+# => "Ana"
+
+Seguro.buscar!(%{nome: "Ana"}, :idade)
+# ** (KeyError) key :idade not found in: %{nome: "Ana"}
+```
+
+**4.**
+
+```elixir
+defmodule IdadeInvalidaError do
+  defexception message: "idade inválida"
+end
+
+defmodule Cadastro do
+  def validar_idade!(idade) when idade >= 0, do: idade
+  def validar_idade!(_idade), do: raise(IdadeInvalidaError, message: "idade não pode ser negativa")
+end
+
+Cadastro.validar_idade!(30) # => 30
+
+try do
+  Cadastro.validar_idade!(-5)
+rescue
+  e in IdadeInvalidaError -> "Capturado: #{e.message}"
+end
+# => "Capturado: idade não pode ser negativa"
+```
+
+A exceção é uma struct definida com `defexception`; o `rescue ... in IdadeInvalidaError`
+casa **pelo tipo** e `e.message` lê o campo da struct.
+
+**5.**
+
+- **a)** "Não encontrado" é uma falha **esperada**, que o chamador precisa tratar — logo,
+  deveria ser um **valor de erro**, não uma exceção. Correção: devolver `{:error, :not_found}`
+  (e oferecer, se quiser, uma versão `buscar_usuario!/1` que levanta para quem prefere o bang).
+- **b)** Se um passo devolve `{:error, :b}` e o `else` só casa `{:error, :a}`, esse valor não
+  encontra cláusula e gera um `WithClauseError`. Correção: cobrir todos os motivos
+  (`{:error, :b} -> ...`) ou acrescentar uma cláusula pega-tudo, como `outro -> outro`, para
+  repassar o erro não tratado.
+
+</details>
+
+## 📌 Resumo
+
+- Falhas **esperadas** viajam como **valores**: `{:ok, valor}` / `{:error, motivo}`, tratados
+  com pattern matching (`case`).
+- **`with`** encadeia vários passos que podem falhar com `<-`; ele **para no primeiro** que
+  não casar e devolve esse valor. A cláusula **`else`** transforma os erros.
+- **Exceções** (`raise`/`rescue`/`after`) são para o **realmente excepcional** — invariantes
+  quebrados, situações que indicam um bug —, não para o fluxo normal. Você define a **sua**
+  com `defexception` (uma struct, daí `e.message`).
+- A convenção **bang (`!`)** distingue, no nome, a versão que devolve tupla da versão que
+  **levanta** exceção (`File.read` vs `File.read!`).
+- Escolha pela natureza da falha: **esperada → valor**; **excepcional → exceção**.
+
+## ➡️ Próximos passos
+
+Agora que você sabe modelar dados, transformá-los e tratar falhas de forma idiomática, é hora
+de juntar tudo: vamos modelar um domínio completo, da estrutura aos fluxos com `with`.
+
+👉 [Mini-projeto: modelando um baralho](./mini-projeto)

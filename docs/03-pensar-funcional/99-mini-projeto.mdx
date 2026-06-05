@@ -1,0 +1,420 @@
+---
+sidebar_position: 11
+title: "Mini-projeto: pipeline de processamento de dados"
+description: "Aplique tudo: leia, transforme, filtre e agregue dados com Enum, Stream e pipe."
+---
+
+# Mini-projeto: pipeline de processamento de dados
+
+Chegou a hora de juntar tudo o que você viu neste módulo. Vamos pegar um conjunto de dados
+de vendas e respondê-lo perguntas de negócio reais — faturamento total, faturamento por
+categoria, produto mais vendido — usando **só** transformações de dados encadeadas com o
+pipe `|>`. Sem laços, sem variáveis mutáveis: apenas dados entrando de um lado e respostas
+saindo do outro.
+
+## 🎯 O que você vai aprender
+
+- Como modelar um **conjunto de dados** como uma lista de maps em memória.
+- Como construir um **pipeline** completo de transformação com `|>`, `Enum` e `Stream`.
+- Como **agregar** dados: somar, agrupar (`group_by`), reduzir (`reduce`) e ranquear (`max_by`, `sort_by`).
+- Quando trocar `Enum` por **`Stream`** para lidar com volumes grandes.
+- Como **ler e parsear** uma fonte externa simples (uma string CSV).
+
+## 📖 Os dados de exemplo
+
+Nosso "banco de dados" é uma simples **lista de maps**. Cada map é uma venda, com produto,
+categoria, valor unitário e quantidade. Copie isto para um arquivo `vendas.exs` (ou cole no
+IEx) — vamos reusá-lo o tempo todo:
+
+```elixir
+vendas = [
+  %{produto: "Teclado",  categoria: "Periféricos",  valor: 150.0,  quantidade: 4},
+  %{produto: "Mouse",    categoria: "Periféricos",  valor: 80.0,   quantidade: 10},
+  %{produto: "Monitor",  categoria: "Telas",        valor: 900.0,  quantidade: 2},
+  %{produto: "Notebook", categoria: "Computadores", valor: 4500.0, quantidade: 1},
+  %{produto: "Headset",  categoria: "Periféricos",  valor: 200.0,  quantidade: 3},
+  %{produto: "Monitor",  categoria: "Telas",        valor: 900.0,  quantidade: 1}
+]
+```
+
+Repare que esses dados são **imutáveis**: nenhuma das funções abaixo vai alterar `vendas`.
+Cada etapa do pipeline produz um **novo** valor, e a lista original continua intacta do
+começo ao fim. Isso é o que torna o estilo funcional tão fácil de raciocinar — você nunca
+precisa se perguntar "será que alguém mexeu nessa lista lá atrás?".
+
+:::tip[Vindo de POO]
+Em POO, talvez você criasse uma classe `Venda` e um `RelatorioDeVendas` cheio de métodos
+que iteram, acumulam em campos internos e guardam resultados parciais. Aqui não há classe
+nem estado escondido: há um **dado** (a lista) e **funções** que o transformam. Cada cálculo
+é uma expressão independente — você lê de cima para baixo e sabe exatamente o que entra e o
+que sai.
+:::
+
+## 📖 1. Faturamento total
+
+O faturamento de cada venda é `valor * quantidade`. O total é a soma de todos. Em vez de um
+laço com acumulador, descrevemos a transformação: "transforme cada venda no seu faturamento,
+**então** some tudo".
+
+```elixir
+total =
+  vendas
+  |> Enum.map(fn v -> v.valor * v.quantidade end)  # cada venda -> seu faturamento
+  |> Enum.sum()                                    # soma a lista de números
+
+total # => 9200.0
+```
+
+Lê-se de cima para baixo como uma receita. `Enum.map/2` produz a lista intermediária
+`[600.0, 800.0, 1800.0, 4500.0, 600.0, 900.0]`, e `Enum.sum/1` a reduz a um único número.
+
+## 📖 2. Faturamento por categoria
+
+Agora queremos um faturamento **por categoria**. A ferramenta certa é `Enum.group_by/2`:
+ela agrupa os elementos por uma chave que você define, devolvendo um map de
+`categoria => lista de vendas`. Depois, transformamos cada grupo no seu faturamento.
+
+```elixir
+por_categoria =
+  vendas
+  |> Enum.group_by(fn v -> v.categoria end)        # %{"Telas" => [...], ...}
+  |> Enum.map(fn {categoria, lista} ->
+    faturamento =
+      Enum.reduce(lista, 0, fn v, acc -> acc + v.valor * v.quantidade end)
+
+    {categoria, faturamento}                        # {"Telas", 2700.0}
+  end)
+  |> Map.new()                                      # volta a virar um map
+
+por_categoria
+# => %{"Computadores" => 4500.0, "Periféricos" => 2000.0, "Telas" => 2700.0}
+```
+
+Três ideias importantes aqui:
+
+- `Enum.group_by/2` faz o trabalho pesado de **particionar** os dados — sem isso, você
+  precisaria de um laço aninhado.
+- Quando `Enum.map/2` percorre o resultado de `group_by`, cada elemento é uma tupla
+  `{categoria, lista}` — por isso usamos **pattern matching** direto nos argumentos da função.
+- `Enum.reduce/3` é a ferramenta genérica para "espremer" uma lista em um único valor. Aqui
+  ele soma o faturamento de cada grupo, começando do acumulador `0`.
+- `Map.new/1` reconverte a lista de tuplas `{chave, valor}` num map, mais cômodo de consultar.
+
+## 📖 3. Produto mais vendido
+
+"Mais vendido" aqui significa **maior quantidade total** de unidades. Note que "Monitor"
+aparece em duas vendas — precisamos somar as quantidades antes de comparar. O padrão é o
+mesmo: agrupa, agrega, escolhe o máximo.
+
+```elixir
+mais_vendido =
+  vendas
+  |> Enum.group_by(fn v -> v.produto end)          # agrupa por produto
+  |> Enum.map(fn {produto, lista} ->
+    qtd = Enum.reduce(lista, 0, fn v, acc -> acc + v.quantidade end)
+    {produto, qtd}
+  end)
+  |> Enum.max_by(fn {_produto, qtd} -> qtd end)    # tupla com a maior quantidade
+
+mais_vendido # => {"Mouse", 10}
+```
+
+`Enum.max_by/2` percorre a lista e devolve o elemento cujo resultado da função é o maior.
+Aqui passamos `fn {_produto, qtd} -> qtd end`, então ele compara pelas quantidades e nos
+entrega a tupla campeã inteira.
+
+## 📖 4. Filtrar vendas acima de um valor
+
+Por fim, "quais vendas faturaram mais de R$ 600?". Esse é o caso clássico de
+`Enum.filter/2`: mantém só os elementos para os quais a função devolve `true`.
+
+```elixir
+acima_de_600 =
+  vendas
+  |> Enum.filter(fn v -> v.valor * v.quantidade > 600 end)
+  |> Enum.map(fn v -> v.produto end)               # só os nomes, para visualizar
+
+acima_de_600 # => ["Mouse", "Monitor", "Notebook", "Monitor"]
+```
+
+Repare como `filter` seguido de `map` lê quase como português: "fique com as vendas acima de
+600, **então** pegue o nome de cada uma". Essa combinação `filter |> map` aparece o tempo
+todo no dia a dia.
+
+:::tip[Vindo de POO]
+Esse encadeamento `filter |> map |> reduce` é o equivalente funcional ao Stream API do Java
+(`stream().filter(...).map(...).collect(...)`) ou ao LINQ do C# (`.Where(...).Select(...)`).
+A diferença é que em Elixir esse estilo não é um recurso "extra" da linguagem — é o jeito
+**normal** e idiomático de processar dados.
+:::
+
+## 📖 5. Quando usar `Stream` em vez de `Enum`
+
+Cada função de `Enum` é **ansiosa** (_eager_): ela percorre a lista inteira e materializa um
+resultado completo a cada etapa. Para a nossa lista de 6 vendas, isso é perfeito. Mas
+imagine 10 milhões de linhas vindas de um arquivo: criar uma lista intermediária a cada
+`map`/`filter` desperdiça memória.
+
+`Stream` é a versão **preguiçosa** (_lazy_): ele monta uma "receita" de transformações sem
+executá-las, e só processa item por item quando um `Enum` no final pede o resultado. Veja a
+diferença em um caso grande:
+
+```elixir
+resultado =
+  1..1_000_000                                  # uma faixa enorme
+  |> Stream.map(fn n -> n * 2 end)              # ainda não executou nada
+  |> Stream.filter(fn n -> rem(n, 3) == 0 end)  # ainda não executou nada
+  |> Enum.take(3)                               # AQUI o stream "roda", e só o necessário
+
+resultado # => [6, 12, 18]
+```
+
+Como `Enum.take/2` só queria 3 elementos, o `Stream` processou **apenas** o suficiente para
+produzi-los — não percorreu o milhão inteiro. É essa economia que faz `Stream` brilhar com
+arquivos e fontes de dados grandes.
+
+:::note
+Regra prática: para coleções pequenas e já em memória, use `Enum` — é mais simples e direto.
+Troque para `Stream` quando os dados forem **grandes**, vierem de uma fonte **externa**
+(arquivo, rede) ou quando você quiser evitar materializar listas intermediárias gigantes.
+:::
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`), cole a lista `vendas` e rode cada cálculo:
+
+```elixir
+# Cole primeiro a lista `vendas` (da seção "Os dados de exemplo").
+
+# 1. Faturamento total
+iex> vendas |> Enum.map(fn v -> v.valor * v.quantidade end) |> Enum.sum()
+9200.0
+
+# 2. Total de itens vendidos (com reduce)
+iex> Enum.reduce(vendas, 0, fn v, acc -> acc + v.quantidade end)
+21
+
+# 3. Ranking de faturamento por categoria (do maior para o menor)
+iex> vendas \
+...> |> Enum.group_by(& &1.categoria) \
+...> |> Enum.map(fn {cat, lista} -> {cat, Enum.sum(Enum.map(lista, fn v -> v.valor * v.quantidade end))} end) \
+...> |> Enum.sort_by(fn {_cat, fat} -> fat end, :desc)
+[{"Computadores", 4500.0}, {"Telas", 2700.0}, {"Periféricos", 2000.0}]
+
+# 4. Quantos produtos distintos existem?
+iex> vendas |> Enum.map(& &1.produto) |> Enum.uniq() |> length()
+5
+```
+
+Repare no atalho `& &1.categoria`: é a forma curta de escrever `fn v -> v.categoria end`.
+Você verá esse `&` por toda parte em código Elixir idiomático.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esperar que o map de saída mantenha a ordem original.** Maps em Elixir **não** têm ordem
+  garantida. Se você precisa de um resultado ordenado (um ranking, por exemplo), use
+  `Enum.sort_by/3` no final — não confie na ordem em que o map "aparece".
+- **Misturar `+` com tipos diferentes.** Se a quantidade vier como string (`"4"`) de um CSV,
+  `valor * quantidade` quebra. Converta antes com `String.to_integer/1` e `String.to_float/1`.
+- **`String.to_float/1` em número sem decimal.** Ele **exige** um ponto decimal:
+  `String.to_float("150")` levanta `ArgumentError` (só `"150.0"` funciona). Em CSVs reais,
+  prefira `Float.parse/1` (devolve `{float, resto}` e aceita `"150"` e `"150.0"`).
+- **Esquecer o ponto na função anônima.** Funções anônimas se chamam com `.`: `f.(x)`, não
+  `f(x)`. Dentro do `Enum.map(fn v -> ... end)` você não precisa do ponto, mas se guardar a
+  função numa variável, precisa.
+- **Achar que `Stream` "rodou".** Um pipeline só de `Stream.map`/`Stream.filter` **não
+  executa nada** sozinho — ele só descreve a receita. Você precisa de um `Enum` no final
+  (`Enum.to_list`, `Enum.sum`, `Enum.take`...) para forçar a execução.
+- **Comparar strings com `>` esperando ordem numérica.** `valor` aqui é número, então a
+  comparação funciona. Mas se ele viesse como `"900.0"` (string), `"900.0" > 600` daria
+  resultado sem sentido. Garanta que os tipos estejam corretos antes de comparar.
+:::
+
+## ✏️ Exercícios
+
+Use a lista `vendas` do início. Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Calcule o **total de unidades vendidas** (a soma de todas as `quantidade`),
+usando um pipeline com `Enum.map/2` e `Enum.sum/1`.
+
+**2. 🟢** Liste os **nomes dos produtos** que custam (valor unitário) **mais de R$ 500**, em
+uma lista de strings.
+
+**3. 🟡** Calcule o **ticket médio**: o faturamento total dividido pelo total de unidades
+vendidas. (Dica: você já tem as duas partes nos exercícios e exemplos anteriores.)
+
+**4. 🟡** Produza um **ranking de faturamento por categoria**, do maior para o menor, como
+uma lista de tuplas `{categoria, faturamento}`. (Dica: combine `group_by`, `map`,
+`reduce` e `sort_by` com `:desc`.)
+
+**5. 🔴 — Desafio: parsear um CSV.** Os dados raramente chegam como uma lista de maps prontos.
+Dada a string CSV abaixo, transforme-a na **mesma lista de maps** que usamos no projeto
+(com `valor` como float e `quantidade` como inteiro):
+
+```elixir
+csv = """
+produto,categoria,valor,quantidade
+Teclado,Periféricos,150.0,4
+Mouse,Periféricos,80.0,10
+Monitor,Telas,900.0,2
+"""
+```
+
+Dicas: `String.trim/1` para remover espaços nas pontas, `String.split/2` para quebrar em
+linhas (`"\n"`) e colunas (`","`), pattern matching `[cabecalho | linhas]` para descartar o
+cabeçalho, e `String.to_float/1` / `String.to_integer/1` para converter os tipos.
+
+:::warning[`String.to_float/1` exige a casa decimal]
+`String.to_float/1` só aceita um texto que **já tenha ponto decimal**: `String.to_float("150.0")`
+dá `150.0`, mas `String.to_float("150")` **levanta `ArgumentError`**. O CSV deste exercício traz
+todos os valores com `.0`, então funciona — mas se você montar seu próprio CSV com `150` (sem
+decimal), vai quebrar. Para entradas reais, prefira `Float.parse/1`, que devolve uma tupla
+`{float, resto}` e aceita os dois formatos:
+
+```elixir
+String.to_float("150")   # ** (ArgumentError)
+String.to_float("150.0") # => 150.0
+
+Float.parse("150")       # => {150.0, ""}
+Float.parse("150.0")     # => {150.0, ""}
+Float.parse("abc")       # => :error   (não levanta; sinaliza com :error)
+```
+
+Com `Float.parse/1` você extrai o número com pattern matching: `{valor, _} = Float.parse(texto)`.
+:::
+
+**6. 🔴 — Desafio: simular um arquivo grande com `Stream`.** Reescreva o cálculo do
+**faturamento total** a partir da string `csv` do exercício 5, mas usando `Stream` em vez de
+`Enum` em todas as etapas intermediárias, fechando com um único `Enum.sum/1` no final.
+Confirme que o resultado é `3200.0`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+total_unidades =
+  vendas
+  |> Enum.map(fn v -> v.quantidade end)
+  |> Enum.sum()
+
+total_unidades # => 21
+```
+
+(Alternativa com `reduce`: `Enum.reduce(vendas, 0, fn v, acc -> acc + v.quantidade end)`.)
+
+**2.**
+
+```elixir
+caros =
+  vendas
+  |> Enum.filter(fn v -> v.valor > 500 end)
+  |> Enum.map(fn v -> v.produto end)
+
+caros # => ["Monitor", "Notebook", "Monitor"]
+```
+
+**3.**
+
+```elixir
+faturamento = Enum.sum(Enum.map(vendas, fn v -> v.valor * v.quantidade end))
+unidades    = Enum.sum(Enum.map(vendas, fn v -> v.quantidade end))
+
+ticket_medio = faturamento / unidades
+ticket_medio # => 438.0952380952381
+```
+
+**4.**
+
+```elixir
+ranking =
+  vendas
+  |> Enum.group_by(fn v -> v.categoria end)
+  |> Enum.map(fn {categoria, lista} ->
+    fat = Enum.reduce(lista, 0, fn v, acc -> acc + v.valor * v.quantidade end)
+    {categoria, fat}
+  end)
+  |> Enum.sort_by(fn {_categoria, fat} -> fat end, :desc)
+
+ranking
+# => [{"Computadores", 4500.0}, {"Telas", 2700.0}, {"Periféricos", 2000.0}]
+```
+
+**5.**
+
+```elixir
+csv = """
+produto,categoria,valor,quantidade
+Teclado,Periféricos,150.0,4
+Mouse,Periféricos,80.0,10
+Monitor,Telas,900.0,2
+"""
+
+[_cabecalho | linhas] = String.split(String.trim(csv), "\n")
+
+vendas_csv =
+  linhas
+  |> Enum.map(fn linha ->
+    [produto, categoria, valor, quantidade] = String.split(linha, ",")
+
+    %{
+      produto: produto,
+      categoria: categoria,
+      valor: String.to_float(valor),
+      quantidade: String.to_integer(quantidade)
+    }
+  end)
+
+vendas_csv
+# => [
+#      %{produto: "Teclado", categoria: "Periféricos", valor: 150.0, quantidade: 4},
+#      %{produto: "Mouse", categoria: "Periféricos", valor: 80.0, quantidade: 10},
+#      %{produto: "Monitor", categoria: "Telas", valor: 900.0, quantidade: 2}
+#    ]
+```
+
+**6.**
+
+```elixir
+total_stream =
+  csv
+  |> String.trim()
+  |> String.split("\n")
+  |> Stream.drop(1)                                   # descarta o cabeçalho
+  |> Stream.map(fn linha -> String.split(linha, ",") end)
+  |> Stream.map(fn [_p, _c, valor, qtd] ->
+    String.to_float(valor) * String.to_integer(qtd)
+  end)
+  |> Enum.sum()                                       # só aqui o stream executa
+
+total_stream # => 3200.0
+```
+
+Aqui `Stream.drop/2` e os dois `Stream.map/2` apenas **descrevem** o trabalho; nada é
+processado até o `Enum.sum/1` final puxar os valores um a um. Para 3 linhas a diferença é
+imperceptível, mas a estrutura é exatamente a que você usaria para um arquivo de milhões de
+linhas — bastaria trocar a string por `File.stream!/1`.
+
+</details>
+
+## 📌 Resumo
+
+- Um **conjunto de dados** vira uma simples **lista de maps**, e perguntas de negócio viram
+  **pipelines** de transformação com `|>`.
+- **`Enum.map`** transforma, **`Enum.filter`** seleciona, **`Enum.reduce`** agrega, e
+  **`Enum.group_by`** particiona — combinadas, resolvem a maioria dos relatórios.
+- Para escolher um campeão use **`Enum.max_by`**; para ordenar um resultado, **`Enum.sort_by`**.
+- **`Stream`** é a versão preguiçosa: monte a receita com `Stream.map`/`Stream.filter` e
+  feche com um `Enum` para executar — ideal para dados grandes ou vindos de arquivos.
+- A **imutabilidade** garante que a lista original nunca muda: cada etapa cria um novo valor,
+  e o código fica fácil de ler e raciocinar de cima para baixo.
+
+## 📎 Próximos passos
+
+Você fechou o módulo de pensamento funcional construindo um pipeline de verdade. No próximo
+módulo, vamos aprofundar as **estruturas de dados** do Elixir e as **abstrações** que
+permitem escrever código polimórfico e bem organizado.
+
+👉 [Estruturas e abstrações](/docs/estruturas-abstracoes)

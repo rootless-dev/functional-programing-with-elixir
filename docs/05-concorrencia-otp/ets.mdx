@@ -1,0 +1,496 @@
+---
+sidebar_position: 10
+title: "ETS e :persistent_term"
+description: "Tabelas em memória compartilhadas e rápidas (ETS) e :persistent_term: a base de caches, Registry e leitura concorrente sem serializar num processo."
+---
+
+# ETS e :persistent_term
+
+Você já tem um GenServer ou um Agent para guardar estado. Mas há um detalhe incômodo: **todo
+acesso passa pelo processo**, uma mensagem de cada vez. Para um estado pequeno e mudado com
+frequência, isso é ótimo (serialização de graça, sem _locks_). Mas e quando você tem **muita
+leitura concorrente** — milhares de processos lendo o mesmo cache ao mesmo tempo? O GenServer
+vira um **gargalo**: todas as leituras fazem fila atrás de uma única caixa de mensagens.
+
+Para esse caso, a BEAM oferece uma ferramenta de baixo nível e muito rápida: o **ETS**
+(_Erlang Term Storage_). É uma tabela em memória, **compartilhada** entre processos, em que
+vários processos podem **ler ao mesmo tempo** sem passar por ninguém. É a peça que está por
+trás de quase todo cache em Elixir — e do próprio `Registry` que você acabou de ver.
+
+## 🎯 O que você vai aprender
+
+- O que é o **ETS** e por que ele complementa (não substitui) o GenServer.
+- Como criar uma tabela com `:ets.new/2` e os **tipos** `:set`, `:ordered_set` e `:bag`.
+- Como **inserir**, **ler** e **remover** com `:ets.insert/2`, `:ets.lookup/2` e `:ets.delete/2`.
+- O conceito de **ownership**: a tabela morre junto com o processo que a criou.
+- Quando escolher **ETS** e quando escolher **GenServer**.
+- O que é `:persistent_term` — leitura ultrarrápida para dados que **quase nunca** mudam.
+
+## 📖 O que é o ETS
+
+O ETS é um mecanismo da própria VM (vem do Erlang) para guardar **tuplas** em tabelas na
+memória. Pontos que importam desde já:
+
+- A tabela **não é um processo** — é uma estrutura da VM. Você fala com ela por funções do
+  módulo `:ets` (um módulo Erlang, por isso o `:` na frente), sem `send`/`receive`.
+- Os dados são **tuplas**, e um dos elementos é a **chave** (por padrão, o primeiro).
+- Várias coisas podem acontecer **em paralelo**: com a opção certa, muitos processos **leem ao
+  mesmo tempo** sem serializar.
+- A tabela vive **em memória** (some quando o nó da BEAM desliga) e é **mutável no lugar** —
+  diferente de tudo que você viu até aqui em Elixir.
+
+:::tip[Vindo de POO]
+Pense no ETS como um **`ConcurrentHashMap` em memória** (Java) ou um cache em processo (estilo
+`MemoryCache` do .NET): uma tabela compartilhada, otimizada para muitas leituras concorrentes,
+sem você escrever `lock`/`synchronized`. A diferença é que o ETS é **explícito** — você cria,
+escreve e lê a tabela por funções — e está sempre **dentro da sua própria VM**, sem servidor
+externo. É o "mapa global rápido" que falta no mundo imutável de processos isolados.
+:::
+
+## 📖 Criando uma tabela: `:ets.new/2`
+
+Você cria uma tabela com `:ets.new(nome, opcoes)`. Sem a opção `:named_table`, o `nome` é só
+um rótulo e a função devolve um **identificador** (o `tid`) que você precisa guardar. Com
+`:named_table`, você passa a usar o **átomo** como referência em todo lugar:
+
+```elixir
+# tabela anônima: guarde o tid devolvido
+tid = :ets.new(:cache, [:set, :public])
+
+# tabela nomeada: refira-se a ela pelo átomo :cache
+:ets.new(:cache, [:set, :public, :named_table])
+```
+
+As opções mais importantes:
+
+- **Tipo da tabela** (escolha um):
+  - `:set` — uma chave aponta para **um** registro. Inserir a mesma chave **substitui** o
+    valor. É o padrão e o que você usará na maioria dos casos.
+  - `:ordered_set` — como `:set`, mas mantém os registros **ordenados pela chave** (útil para
+    varrer por faixa).
+  - `:bag` — uma chave pode ter **vários** registros (desde que diferentes entre si).
+- **Visibilidade** (quem pode mexer):
+  - `:protected` (padrão) — **todos leem**, mas só o **dono escreve**.
+  - `:public` — qualquer processo lê **e** escreve.
+  - `:private` — só o dono lê e escreve.
+- **Concorrência** (otimizações, ative conforme o uso):
+  - `read_concurrency: true` — otimiza para **muitas leituras** concorrentes (o caso típico de
+    cache).
+  - `write_concurrency: true` — otimiza para muitas escritas em chaves diferentes.
+
+```elixir
+# Um cache típico: leitura concorrente, qualquer um lê, escrita centralizada
+:ets.new(:cache, [:set, :public, :named_table, read_concurrency: true])
+```
+
+## 📖 Inserir, ler e remover
+
+A tripla básica é `:ets.insert/2`, `:ets.lookup/2` e `:ets.delete/2`. Lembre que o **registro
+é uma tupla** e a **chave é o primeiro elemento** (por padrão):
+
+```elixir
+:ets.new(:cache, [:set, :public, :named_table])
+
+# inserir: a tupla {chave, valor}
+:ets.insert(:cache, {:pi, 3.14})
+:ets.insert(:cache, {:e, 2.71})
+
+# ler: lookup devolve uma LISTA de tuplas (vazia se não existir)
+:ets.lookup(:cache, :pi)
+# => [{:pi, 3.14}]
+
+:ets.lookup(:cache, :ausente)
+# => []
+
+# inserir a mesma chave num :set SUBSTITUI o valor
+:ets.insert(:cache, {:pi, 3.14159})
+:ets.lookup(:cache, :pi)
+# => [{:pi, 3.14159}]
+
+# remover por chave
+:ets.delete(:cache, :e)
+:ets.lookup(:cache, :e)
+# => []
+```
+
+Repare que `lookup/2` sempre devolve uma **lista**. Num `:set`, é uma lista de zero ou um
+elemento — um padrão comum é casar com `[{_chave, valor}]` ou cair num default:
+
+```elixir
+def get(chave) do
+  case :ets.lookup(:cache, chave) do
+    [{^chave, valor}] -> valor
+    [] -> nil
+  end
+end
+```
+
+Outras funções úteis no dia a dia: `:ets.member/2` (a chave existe?), `:ets.tab2list/1` (todos
+os registros como lista — ótimo para inspecionar) e `:ets.delete_all_objects/1` (esvaziar a
+tabela).
+
+## 📖 Ownership: a tabela morre com o dono
+
+Aqui está o ponto que mais pega gente de surpresa: **uma tabela ETS pertence ao processo que a
+criou**. Se esse processo **morrer**, a tabela **é destruída junto** — todos os dados somem.
+
+```elixir
+dono = spawn(fn ->
+  :ets.new(:efemera, [:set, :public, :named_table])
+  :ets.insert(:efemera, {:x, 1})
+  Process.sleep(50)
+  # quando esta função acaba, o processo morre... e a tabela some com ele
+end)
+
+Process.sleep(100)
+:ets.lookup(:efemera, :x)
+# ** (ArgumentError) ... the table identifier does not refer to an existing ETS table
+```
+
+A consequência prática: **não crie uma tabela ETS dentro de um processo de vida curta** se você
+quer que os dados durem. O padrão correto é criar a tabela no `init` de um **GenServer**
+supervisionado (ou diretamente na árvore de supervisão). Enquanto esse processo dono estiver
+vivo — e o supervisor garante que ele esteja —, a tabela existe.
+
+:::warning
+Como a tabela morre com o dono, um **GenServer dono de uma ETS** que crasha e é reiniciado
+**perde a tabela** (o novo processo cria uma nova, vazia) — exatamente como o estado interno se
+perde no restart, que você viu na lição de Supervisor. ETS dá **velocidade de leitura**, não
+durabilidade. Se os dados precisam sobreviver a quedas, persista-os fora (disco, banco) e
+recarregue no `init`.
+:::
+
+## 📖 ETS ou GenServer? Como escolher
+
+ETS e GenServer não competem — eles **se combinam**. A regra prática:
+
+- Use **GenServer** quando há **lógica e estado serializados**: cada operação precisa enxergar
+  o resultado da anterior, há regras de negócio, transições de estado, coordenação. O acesso
+  serializado (uma mensagem por vez) é uma **feature** aqui.
+- Use **ETS** quando há **muita leitura concorrente** de dados que mudam pouco e não exigem
+  coordenação: um cache, uma tabela de configuração, um índice. As leituras **não passam por
+  processo nenhum** — vão direto à tabela, em paralelo.
+
+O padrão idiomático mais comum **junta os dois**: um GenServer é o **dono** da tabela e
+**centraliza as escritas** (mantendo a consistência), enquanto as **leituras** vão direto ao
+ETS, sem tocar no GenServer — assim você ganha consistência na escrita **e** leitura
+concorrente sem gargalo.
+
+```elixir
+defmodule Cache do
+  use GenServer
+
+  # --- API ---
+  def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+
+  # ESCRITA passa pelo GenServer (centralizada, consistente)
+  def put(chave, valor), do: GenServer.call(__MODULE__, {:put, chave, valor})
+
+  # LEITURA vai direto à ETS, SEM passar pelo processo (concorrente, rápida)
+  def get(chave) do
+    case :ets.lookup(:cache_tab, chave) do
+      [{^chave, valor}] -> valor
+      [] -> nil
+    end
+  end
+
+  # --- Callbacks ---
+  @impl true
+  def init(:ok) do
+    # o GenServer é o DONO da tabela: ela vive enquanto ele viver
+    :ets.new(:cache_tab, [:set, :public, :named_table, read_concurrency: true])
+    {:ok, :ok}
+  end
+
+  @impl true
+  def handle_call({:put, chave, valor}, _from, estado) do
+    :ets.insert(:cache_tab, {chave, valor})
+    {:reply, :ok, estado}
+  end
+end
+```
+
+É exatamente esse desenho — leitura direta na tabela, escrita supervisionada — que faz o
+`Registry` da lição anterior, o `Phoenix.Presence` e a maioria dos caches de produção (como a
+biblioteca **Cachex**) serem tão rápidos. Por baixo, é tudo ETS.
+
+## 📖 `:persistent_term`: leitura ainda mais rápida (e escrita cara)
+
+Quando os dados **quase nunca** mudam — configuração carregada na partida, uma tabela de
+roteamento fixa, _flags_ de _feature_ —, existe algo ainda mais rápido que o ETS: o
+**`:persistent_term`**. A leitura é praticamente **instantânea** (sem cópia, sem _lookup_ de
+tabela), mas a escrita é **cara**: cada `put` pode forçar a VM a **varrer todos os processos**
+que usam aquele termo. O trade-off é claro:
+
+```elixir
+# guarda um termo global (faça isso RARAMENTE: na partida, em config)
+:persistent_term.put(:minha_config, %{timeout: 5_000, host: "api.exemplo.com"})
+
+# lê (ultrarrápido, faça à vontade)
+:persistent_term.get(:minha_config)
+# => %{timeout: 5000, host: "api.exemplo.com"}
+
+# com default, se a chave não existir
+:persistent_term.get(:ausente, :padrao)
+# => :padrao
+```
+
+A regra de ouro: **`:persistent_term` é para "escreva uma vez (ou raríssimo), leia milhões de
+vezes"**. Se o dado muda com frequência, use **ETS**; se há lógica/coordenação, use
+**GenServer**; e só caia no `:persistent_term` para aquilo que é praticamente **constante**
+durante a vida do sistema.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e vá digitando. Diferente das outras lições, aqui você não precisa de
+módulo nenhum — o `:ets` está sempre disponível.
+
+```elixir
+# 1. Criar uma tabela nomeada, tipo :set, pública
+iex> :ets.new(:cache, [:set, :public, :named_table])
+:cache
+
+# 2. Inserir e ler (lookup devolve uma LISTA de tuplas)
+iex> :ets.insert(:cache, {:nome, "Ana"})
+true
+iex> :ets.lookup(:cache, :nome)
+[{:nome, "Ana"}]
+
+# 3. Chave inexistente devolve lista vazia
+iex> :ets.lookup(:cache, :ausente)
+[]
+
+# 4. Inserir a mesma chave num :set SUBSTITUI
+iex> :ets.insert(:cache, {:nome, "Bia"})
+true
+iex> :ets.lookup(:cache, :nome)
+[{:nome, "Bia"}]
+
+# 5. Ver tudo de uma vez e remover
+iex> :ets.insert(:cache, {:idade, 30})
+true
+iex> :ets.tab2list(:cache)
+[nome: "Bia", idade: 30]
+iex> :ets.delete(:cache, :idade)
+true
+iex> :ets.member(:cache, :idade)
+false
+
+# 6. :persistent_term: escreva raro, leia rápido
+iex> :persistent_term.put(:versao, "1.0.0")
+:ok
+iex> :persistent_term.get(:versao)
+"1.0.0"
+```
+
+No passo 5, repare que `tab2list/1` mostrou `[nome: "Bia", idade: 30]` — é só o jeito do Elixir
+exibir uma lista de tuplas `{chave, valor}` (a mesma sintaxe de _keyword list_).
+
+## ⚠️ Erros comuns
+
+:::warning
+**Criar a tabela num processo que morre logo em seguida.** Como a tabela pertence ao processo
+que a criou, se você fizer `:ets.new` dentro de um `spawn` de vida curta (ou no `start_link` de
+uma `Task`), a tabela some assim que aquele processo termina, e qualquer acesso posterior
+**explode** com `ArgumentError` (a tabela "não existe"). Crie a tabela no `init` de um
+**GenServer supervisionado**, que vive enquanto o sistema viver.
+:::
+
+Outros tropeços frequentes:
+
+- **Esperar que `lookup/2` devolva o valor direto.** Ele devolve uma **lista de tuplas**
+  (`[{chave, valor}]`) ou `[]`. Trate isso com pattern matching: `[{_chave, valor}] -> valor` e
+  `[] -> nil`.
+- **Escrever numa tabela `:protected` a partir de outro processo.** O padrão é `:protected`:
+  todos leem, mas só o **dono** escreve. Se outro processo tentar `:ets.insert`, dá erro. Use
+  `:public` se a escrita pode vir de qualquer lugar (ou centralize a escrita no dono).
+- **Achar que ETS sobrevive a um restart.** A tabela vive na memória e morre com o dono. Um
+  reinício do GenServer dono **zera** a tabela. ETS é cache rápido, não banco de dados.
+- **Usar `:persistent_term` para dados que mudam.** Cada escrita pode ser **muito** cara
+  (varredura global). Use-o só para o que é praticamente constante; para dados que mudam, ETS.
+- **Confundir os tipos.** Inserir a mesma chave num `:set` **substitui**; num `:bag`,
+  **acumula**. Se você esperava substituir e usou `:bag` (ou vice-versa), o resultado do
+  `lookup` vem diferente do esperado.
+
+## ✏️ Exercícios
+
+Tente cada um no IEx ou em um arquivo `.exs` **antes** de abrir a solução.
+
+**1. 🟢** Crie uma tabela ETS nomeada `:placar`, do tipo `:set` e `:public`. Insira
+`{:time_a, 0}` e `{:time_b, 0}`, depois atualize `:time_a` para `3` (lembre: inserir a mesma
+chave num `:set` substitui). Leia os dois e confirme que `:time_a` vale `3` e `:time_b` vale
+`0`.
+
+**2. 🟢** Escreva uma função `get/2` que receba o **nome de uma tabela** e uma **chave**, e
+devolva o valor guardado **ou** `nil` se a chave não existir. Dica: faça pattern matching sobre
+o resultado de `:ets.lookup/2`.
+
+**3. 🟡** Demonstre o **ownership**: crie a tabela `:efemera` dentro de um processo iniciado com
+`spawn` que dorme 50 ms e termina. Depois que esse processo morrer (`Process.sleep(100)` no
+principal), tente `:ets.lookup(:efemera, :x)` e observe o erro. Explique, em uma frase, por que
+a tabela sumiu.
+
+**4. 🟡** Escreva um GenServer `Config` que, no `init`, cria uma tabela ETS `:config` e a
+popula com algumas chaves. Exponha uma função `Config.get/1` que **lê direto da ETS** (sem
+passar pelo GenServer) e uma `Config.put/2` que **escreve via `GenServer.call`**. Mostre que
+`get/1` funciona mesmo enquanto o GenServer está ocupado, porque a leitura não toca nele.
+
+**5. 🔴** Implemente um **contador de visitas por página** usando ETS. Uma função
+`registrar(pagina)` deve **incrementar** o contador daquela página de forma atômica, e
+`visitas(pagina)` deve ler o total. Dica: use `:ets.update_counter/3`, que incrementa um campo
+numérico de um registro **de forma atômica** (e aceita um valor inicial). Teste registrando
+`"/home"` três vezes e `"/sobre"` uma vez.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+:ets.new(:placar, [:set, :public, :named_table])
+:ets.insert(:placar, {:time_a, 0})
+:ets.insert(:placar, {:time_b, 0})
+
+:ets.insert(:placar, {:time_a, 3})   # substitui o valor da chave :time_a
+
+:ets.lookup(:placar, :time_a)  # => [{:time_a, 3}]
+:ets.lookup(:placar, :time_b)  # => [{:time_b, 0}]
+```
+
+**2.**
+
+```elixir
+def get(tabela, chave) do
+  case :ets.lookup(tabela, chave) do
+    [{^chave, valor}] -> valor
+    [] -> nil
+  end
+end
+
+# get(:placar, :time_a)  # => 3
+# get(:placar, :ausente) # => nil
+```
+
+O pin `^chave` garante que a tupla casada é exatamente a da chave pedida.
+
+**3.**
+
+```elixir
+spawn(fn ->
+  :ets.new(:efemera, [:set, :public, :named_table])
+  :ets.insert(:efemera, {:x, 1})
+  Process.sleep(50)
+  # a função acaba aqui -> o processo morre -> a tabela é destruída junto
+end)
+
+Process.sleep(100)
+
+:ets.lookup(:efemera, :x)
+# ** (ArgumentError) errors were found at the given arguments:
+#   * 1st argument: the table identifier does not refer to an existing ETS table
+```
+
+A tabela sumiu porque o **processo dono morreu**: no ETS, a tabela pertence a quem a criou e é
+destruída quando esse processo termina.
+
+**4.**
+
+```elixir
+defmodule Config do
+  use GenServer
+
+  def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+
+  # leitura: direto na ETS, sem passar pelo GenServer
+  def get(chave) do
+    case :ets.lookup(:config, chave) do
+      [{^chave, valor}] -> valor
+      [] -> nil
+    end
+  end
+
+  # escrita: centralizada no GenServer
+  def put(chave, valor), do: GenServer.call(__MODULE__, {:put, chave, valor})
+
+  @impl true
+  def init(:ok) do
+    :ets.new(:config, [:set, :public, :named_table, read_concurrency: true])
+    :ets.insert(:config, {:timeout, 5_000})
+    :ets.insert(:config, {:host, "api.exemplo.com"})
+    {:ok, :ok}
+  end
+
+  @impl true
+  def handle_call({:put, chave, valor}, _from, estado) do
+    :ets.insert(:config, {chave, valor})
+    {:reply, :ok, estado}
+  end
+end
+
+{:ok, _} = Config.start_link()
+Config.get(:timeout)   # => 5000  (não passou pelo processo!)
+Config.put(:host, "novo.com")
+Config.get(:host)      # => "novo.com"
+```
+
+Mesmo que o GenServer esteja ocupado processando um `put` demorado, `Config.get/1` continua
+respondendo na hora, porque ela **lê a tabela diretamente** — a leitura concorrente do ETS não
+faz fila atrás do processo.
+
+**5.**
+
+```elixir
+:ets.new(:visitas, [:set, :public, :named_table])
+
+def registrar(pagina) do
+  # update_counter/3: incrementa o 2º campo em 1; se a chave não existe,
+  # o {default} cria a entrada começando em 0 antes de incrementar.
+  :ets.update_counter(:visitas, pagina, {2, 1}, {pagina, 0})
+end
+
+def visitas(pagina) do
+  case :ets.lookup(:visitas, pagina) do
+    [{^pagina, total}] -> total
+    [] -> 0
+  end
+end
+
+registrar("/home")
+registrar("/home")
+registrar("/home")
+registrar("/sobre")
+
+visitas("/home")   # => 3
+visitas("/sobre")  # => 1
+```
+
+`:ets.update_counter/3` faz a leitura-incremento-escrita **atomicamente** dentro da tabela, sem
+condição de corrida mesmo que vários processos registrem a mesma página ao mesmo tempo — algo
+que, com um GenServer, exigiria serializar tudo num processo.
+
+</details>
+
+## 📎 Resumo
+
+- O **ETS** é uma tabela em memória da BEAM, **compartilhada** entre processos, otimizada para
+  **leitura concorrente** — sem passar por um processo, sem `locks`.
+- Crie com `:ets.new(nome, opcoes)`; escolha o **tipo** (`:set`, `:ordered_set`, `:bag`), a
+  **visibilidade** (`:protected`/`:public`/`:private`) e `:named_table` para usar um átomo.
+- Os registros são **tuplas** com a chave no primeiro elemento; use `:ets.insert/2`,
+  `:ets.lookup/2` (devolve uma **lista**) e `:ets.delete/2`.
+- **Ownership**: a tabela pertence ao processo que a criou e **morre com ele**. Crie-a no
+  `init` de um GenServer supervisionado para que ela viva enquanto o sistema viver.
+- **ETS vs GenServer**: ETS para leitura concorrente sem coordenação (cache, config);
+  GenServer para lógica/estado serializado. O padrão comum **junta os dois**: escrita pelo
+  GenServer, leitura direta na ETS. É a base de caches, do `Registry` e do `Presence`.
+- **`:persistent_term`** é leitura **ultrarrápida** para dados que **quase nunca** mudam
+  (config, constantes) — a escrita é cara; não use para dados voláteis.
+
+## ➡️ Próximos passos
+
+Você já sabe criar processos, supervisioná-los, empacotá-los numa Application e guardar dados
+rápidos em ETS. Quando algo não se comporta como esperado, você precisa **olhar dentro** de um
+processo vivo: ver seu estado, espiar o mailbox, pausar a execução e inspecionar. É disso que
+trata a próxima lição.
+
+👉 [Depuração de processos](./depuracao)

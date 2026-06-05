@@ -1,0 +1,369 @@
+---
+sidebar_position: 8
+title: "Sigils"
+description: "A notação ~ do Elixir: ~s, ~c, ~w, ~r (Regex) e os sigils de data/hora ~D ~T ~U ~N, além de criar sigils próprios."
+---
+
+# Sigils
+
+Você já viu, de relance, um `~c"abc"` na lição de tipos básicos. Aquele `~` é um **sigil** —
+um atalho de sintaxe que o Elixir oferece para escrever certos valores de forma mais curta e
+expressiva. Nesta lição vamos conhecer os sigils mais úteis do dia a dia: textos, listas de
+palavras, expressões regulares e datas/horas.
+
+## 🎯 O que você vai aprender
+
+- O que é um **sigil** e como ele se escreve (`~LETRA"conteúdo"`, com modificadores no fim).
+- `~s` e `~c` para **strings** e **charlists** (e por que servem para evitar escapes).
+- `~w` para criar **listas de palavras** rapidamente, com os modificadores `s`, `a` e `c`.
+- `~r` para **expressões regulares** e o módulo `Regex` (`match?`, `run`, `scan`, `replace`).
+- Os sigils de **data e hora** `~D`, `~T`, `~U` e `~N` (um gancho para a próxima lição).
+- Que dá para **criar sigils próprios** definindo `sigil_X`.
+
+## 📖 O que é um sigil
+
+Um **sigil** é uma forma compacta de construir um valor a partir de um texto, escrita com um
+til (`~`), uma **letra** que diz "que tipo de valor é este", o conteúdo entre delimitadores e,
+opcionalmente, **modificadores** depois do delimitador de fechamento:
+
+```elixir
+~s"olá"        # ~ + s + conteúdo entre aspas  => a string "olá"
+~w"a b c"a     # ~ + w + conteúdo + modificador `a`  => [:a, :b, :c]
+```
+
+O delimitador mais comum é a aspa dupla (`"..."`), mas o Elixir aceita vários outros pares —
+`(...)`, `[...]`, `{...}`, `<...>`, `|...|`, `/.../` — o que é útil quando o próprio conteúdo
+tem aspas. Letra **minúscula** (`~s`) interpola e processa escapes; letra **maiúscula** (`~S`)
+trata o conteúdo de forma **crua** (sem interpolar `#{...}` nem escapes).
+
+```elixir
+nome = "Ana"
+~s"Olá, #{nome}!"   # => "Olá, Ana!"   (minúsculo: interpola)
+~S"Olá, #{nome}!"   # => "Olá, \#{nome}!"  (maiúsculo: cru, não interpola)
+```
+
+## 📖 `~s` e `~c`: strings e charlists
+
+`~s` cria uma **string** e `~c` cria uma **charlist** (lembre da lição de tipos: charlist é uma
+lista de códigos de caractere). Para que servir, se já temos `"..."` e a charlist é rara?
+Principalmente para **evitar escapes** quando o texto tem muitas aspas:
+
+```elixir
+# Sem sigil: precisa escapar cada aspa dupla.
+"Ela disse \"oi\" para mim"
+
+# Com ~s e outro delimitador: nenhuma aspa para escapar.
+~s(Ela disse "oi" para mim)   # => "Ela disse \"oi\" para mim"
+```
+
+O `~c` é o jeito moderno de escrever uma charlist (substitui as antigas aspas simples):
+
+```elixir
+~c"abc"   # => ~c"abc"   (a lista [97, 98, 99])
+```
+
+:::tip[Vindo de POO]
+Linguagens OO costumam ter **literais especiais** para alguns valores: strings cruas (o
+`@"..."` do C#, o `r"..."` do Python para regex), _template strings_ com interpolação (as
+crases de JavaScript) e a sintaxe `/regex/` de regex em Java/JS. Os sigils do Elixir são a
+mesma ideia, mas **unificada e extensível**: a mesma notação `~LETRA` cobre strings cruas,
+listas de palavras, regex, datas — e você ainda pode criar a sua própria.
+:::
+
+## 📖 `~w`: listas de palavras
+
+`~w` é provavelmente o sigil que você mais vai usar. Ele transforma um texto separado por
+**espaços** em uma **lista**, sem você precisar digitar aspas e vírgulas:
+
+```elixir
+~w"maçã banana uva"   # => ["maçã", "banana", "uva"]
+```
+
+Sem `~w`, a mesma lista exigiria `["maçã", "banana", "uva"]` — mais ruído. E há três
+**modificadores** que mudam o **tipo** de cada elemento:
+
+- `s` (padrão): elementos viram **strings** — `~w"a b c"s` é o mesmo que `~w"a b c"`.
+- `a`: elementos viram **átomos**.
+- `c`: elementos viram **charlists**.
+
+```elixir
+~w"todo doing done"a   # => [:todo, :doing, :done]   (átomos)
+~w"a b c"s             # => ["a", "b", "c"]          (strings — o padrão)
+~w"a b c"c             # => [~c"a", ~c"b", ~c"c"]     (charlists)
+```
+
+O `~w"..."a` é um clássico para listar átomos de configuração, status ou campos — bem mais
+limpo que `[:todo, :doing, :done]` quando a lista cresce.
+
+## 📖 `~r`: expressões regulares
+
+`~r` cria uma **expressão regular** (um `Regex`). Use-a com as funções do módulo `Regex` para
+testar, extrair e substituir trechos de texto:
+
+```elixir
+regex = ~r/\d+/   # um ou mais dígitos
+```
+
+### Testar se casa: `Regex.match?/2` e o operador `=~`
+
+```elixir
+Regex.match?(~r/\d+/, "abc123")   # => true
+Regex.match?(~r/\d+/, "abc")      # => false
+
+# `=~` é um atalho para "este texto casa com este regex?"
+"abc123" =~ ~r/\d+/   # => true
+```
+
+### Extrair o que casou: `Regex.run/2` e `Regex.scan/2`
+
+`Regex.run/2` devolve a **primeira** ocorrência (com seus grupos de captura); `Regex.scan/2`
+devolve **todas**:
+
+```elixir
+Regex.run(~r/\d+/, "tenho 2 gatos e 3 cães")
+# => ["2"]   (só a primeira ocorrência)
+
+Regex.scan(~r/\d+/, "tenho 2 gatos e 3 cães")
+# => [["2"], ["3"]]   (todas as ocorrências)
+```
+
+Com **grupos de captura** entre parênteses, cada grupo vira um elemento extra na lista:
+
+```elixir
+Regex.run(~r/(\d+):(\d+)/, "horário 14:30")
+# => ["14:30", "14", "30"]   (o match inteiro + os dois grupos)
+```
+
+### Substituir: `Regex.replace/3`
+
+```elixir
+Regex.replace(~r/\d+/, "tel: 99999", "X")
+# => "tel: X"
+
+# Você pode referenciar os grupos capturados com \1, \2 ...
+Regex.replace(~r/(\d{2}):(\d{2})/, "14:30", "\\2h\\1")
+# => "30h14"
+```
+
+:::note[Modificadores de regex]
+Como em outras linguagens, você adiciona flags **depois** do delimitador: `~r/abc/i`
+(case-insensitive), `~r/^\d+$/m` (multiline), `~r/.../u` (Unicode). Ex.:
+
+```elixir
+"OLA" =~ ~r/ola/i   # => true   (sem acento, a flag `i` já basta)
+```
+
+Mas atenção a um detalhe que pega muita gente: com **caracteres acentuados**, a flag `i`
+sozinha **não** faz o _case-folding_ (ela não enxerga que `Á` e `á` são "a mesma letra"). Para
+isso você precisa **também** da flag `u` (Unicode):
+
+```elixir
+"OLÁ" =~ ~r/olá/i    # => false   (só `i` NÃO casa "Á" com "á")
+"OLÁ" =~ ~r/olá/iu   # => true    (com `u`, o case-folding entende o acento)
+```
+
+Regra prática: ao ignorar maiúsculas/minúsculas em texto que pode ter acentos, use `iu`
+(as duas flags juntas), não só `i`.
+:::
+
+## 📖 Sigils de data e hora: `~D`, `~T`, `~U`, `~N`
+
+O Elixir traz sigils prontos para escrever **datas e horas** no formato ISO 8601, sem chamar
+funções de construção:
+
+```elixir
+~D[2026-06-04]                 # uma Date (só a data)
+~T[14:30:00]                   # uma Time (só a hora)
+~N[2026-06-04 14:30:00]        # um NaiveDateTime (data + hora, SEM fuso)
+~U[2026-06-04 14:30:00Z]       # um DateTime em UTC (o `Z` no fim indica UTC)
+```
+
+Eles devolvem structs de verdade, que você pode desestruturar e comparar:
+
+```elixir
+data = ~D[2026-06-04]
+data.year   # => 2026
+data.month  # => 6
+data.day    # => 4
+```
+
+:::tip[Gancho]
+Isto é só a porta de entrada. Como **criar, comparar, somar prazos e formatar** datas e horas
+(e a diferença entre `NaiveDateTime` e `DateTime` com fuso) é o assunto da próxima lição,
+[Datas e horas](./datas-e-horas).
+:::
+
+## 📖 Criando seus próprios sigils
+
+Os sigils não são mágica embutida: cada `~X` chama uma função/macro chamada `sigil_X`. Isso
+significa que **você pode definir o seu próprio sigil**. Por exemplo, um `~p` que transforma o
+texto em uma lista de palavras já em maiúsculas:
+
+```elixir
+defmodule MeusSigils do
+  def sigil_p(texto, _modificadores) do
+    texto
+    |> String.split()
+    |> Enum.map(&String.upcase/1)
+  end
+end
+
+# Para usar, importe o módulo:
+import MeusSigils
+~p"ana bia caio"   # => ["ANA", "BIA", "CAIO"]
+```
+
+Você raramente vai precisar criar sigils, mas é bom saber que `~r`, `~w` e os demais seguem
+exatamente esse mecanismo — não há nada de especial neles além de uma função `sigil_LETRA`.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite, linha por linha, observando cada resultado:
+
+```elixir
+# 1. ~s evita escapar aspas
+iex> ~s(Ela disse "oi")
+"Ela disse \"oi\""
+
+# 2. ~w cria listas; o modificador `a` gera átomos
+iex> ~w"maçã banana uva"
+["maçã", "banana", "uva"]
+iex> ~w"todo doing done"a
+[:todo, :doing, :done]
+
+# 3. Regex: testar, extrair e substituir
+iex> "abc123" =~ ~r/\d+/
+true
+iex> Regex.scan(~r/\d+/, "2 gatos, 3 cães")
+[["2"], ["3"]]
+iex> Regex.replace(~r/\d+/, "tel 99999", "X")
+"tel X"
+
+# 4. Maiúsculo é cru (não interpola)
+iex> nome = "Ana"
+"Ana"
+iex> ~s"Oi #{nome}"
+"Oi Ana"
+iex> ~S"Oi #{nome}"
+"Oi \#{nome}"
+
+# 5. Sigils de data/hora
+iex> ~D[2026-06-04]
+~D[2026-06-04]
+iex> ~D[2026-06-04].month
+6
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer que maiúsculo é "cru".** `~s` interpola `#{...}` e processa escapes; `~S` **não**.
+  Se a interpolação "não funcionou", confira se você não escreveu a versão maiúscula sem
+  querer.
+- **Confundir os modificadores de `~w`.** `~w"a b c"` (ou `~w"a b c"s`) dá **strings**;
+  para **átomos** é `~w"a b c"a`; para **charlists**, `~w"a b c"c`. Trocar o modificador muda
+  o tipo de **todos** os elementos.
+- **Achar que `Regex.run/2` devolve todas as ocorrências.** Ele devolve só a **primeira**. Para
+  todas, use `Regex.scan/2`.
+- **Vírgulas dentro do `~w`.** `~w"a, b, c"` vira `["a,", "b,", "c"]` — as vírgulas viram parte
+  das palavras! O `~w` separa **só por espaços**; não coloque vírgulas.
+- **Esquecer as barras duplas em `Regex.replace`.** Para referenciar um grupo na string de
+  substituição use `\\1`, `\\2` (a barra precisa ser escapada dentro de uma string).
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Use o sigil `~w` para criar a lista de **átomos** `[:vermelho, :verde, :azul]` a
+partir do texto `"vermelho verde azul"`.
+
+**2. 🟢** Use `~s` (com um delimitador que não seja aspa dupla) para criar a string
+`Ele gritou "para!"` sem precisar escapar nenhuma aspa.
+
+**3. 🟡** Dado o texto `"O pedido 42 custou 199 reais"`, use `Regex.scan/2` com `~r/\d+/` para
+extrair **todos** os números como uma lista de listas. Depois, transforme-os em inteiros.
+
+**4. 🟡** Use `Regex.replace/3` para censurar todos os dígitos do texto
+`"meu CPF é 12345678900"`, trocando cada sequência de dígitos por `"***"`.
+
+**5. 🔴** Sem rodar, **preveja** o resultado de cada linha e depois confira no IEx. Explique a
+diferença entre as duas primeiras.
+
+```elixir
+~w"a b c"
+~w"a b c"a
+"Olá 123" =~ ~r/\d+/u
+Regex.run(~r/(\w+)@(\w+)/, "user@host")
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+~w"vermelho verde azul"a   # => [:vermelho, :verde, :azul]
+```
+
+**2.**
+
+```elixir
+~s(Ele gritou "para!")   # => "Ele gritou \"para!\""
+# Qualquer delimitador serve: ~s[...], ~s{...}, ~s|...| também funcionam.
+```
+
+**3.**
+
+```elixir
+texto = "O pedido 42 custou 199 reais"
+
+numeros = Regex.scan(~r/\d+/, texto)
+# => [["42"], ["199"]]
+
+numeros
+|> List.flatten()
+|> Enum.map(&String.to_integer/1)
+# => [42, 199]
+```
+
+**4.**
+
+```elixir
+Regex.replace(~r/\d+/, "meu CPF é 12345678900", "***")
+# => "meu CPF é ***"
+```
+
+**5.**
+
+```elixir
+~w"a b c"            # => ["a", "b", "c"]   (strings — o padrão é o modificador `s`)
+~w"a b c"a           # => [:a, :b, :c]      (átomos — modificador `a`)
+"Olá 123" =~ ~r/\d+/u  # => true            (há dígitos no texto)
+Regex.run(~r/(\w+)@(\w+)/, "user@host")
+# => ["user@host", "user", "host"]   (o match inteiro + os dois grupos capturados)
+```
+
+A diferença entre as duas primeiras está só no **modificador**: sem ele (ou com `s`), os
+elementos são **strings**; com `a`, são **átomos**.
+
+</details>
+
+## 📌 Resumo
+
+- Um **sigil** (`~LETRA"conteúdo"modificadores`) é um atalho para construir valores a partir de
+  texto. Minúsculo interpola/processa escapes; **maiúsculo** é **cru**.
+- `~s`/`~c` criam **string**/**charlist** (úteis para evitar escapes de aspas).
+- `~w` cria **listas de palavras** separadas por espaço; o modificador define o tipo: `s`
+  (strings, padrão), `a` (átomos), `c` (charlists).
+- `~r` cria **regex**; use com `Regex.match?/2` (ou `=~`), `Regex.run/2` (primeira),
+  `Regex.scan/2` (todas) e `Regex.replace/3`.
+- `~D`, `~T`, `~U`, `~N` escrevem **datas e horas** em ISO 8601 — explorados na próxima lição.
+- Sigils não são mágica: cada `~X` chama `sigil_X`, e você pode **definir o seu próprio**.
+
+## ➡️ Próximos passos
+
+Os sigils `~D`, `~T`, `~U` e `~N` foram só o aperitivo. Na próxima lição vamos trabalhar de
+verdade com **datas e horas**: criar, comparar, calcular prazos e lidar com fusos horários.
+
+👉 [Datas e horas](./datas-e-horas)

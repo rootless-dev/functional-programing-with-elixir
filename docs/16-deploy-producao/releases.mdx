@@ -1,0 +1,509 @@
+---
+sidebar_position: 2
+title: "Releases"
+description: "Empacotar a aplicação e a BEAM num artefato autocontido com mix release."
+---
+
+# Releases
+
+Como você entrega uma aplicação Elixir para um servidor de produção? A resposta idiomática
+não é "instale o Elixir lá e rode `mix phx.server`". É empacotar tudo — o seu código já
+compilado, a máquina virtual e o sistema de runtime — em um **artefato único e autocontido**
+chamado **release**. E o melhor: essa ferramenta já vem embutida no Elixir, no comando
+`mix release`. Vamos entender o que ela faz e como operar o que ela gera.
+
+## 🎯 O que você vai aprender
+
+- O que é um **release** e por que ele é a forma idiomática de levar uma app Elixir para produção.
+- Como **gerar** um release com `mix release` e, em projetos Phoenix, com `mix phx.gen.release`.
+- A **estrutura** do release e os comandos do binário (`start`, `daemon`, `remote`, `eval`, `rpc`).
+- Como o release **inicia a aplicação OTP** automaticamente.
+- As **vantagens** concretas: artefato único, menor, mais rápido de iniciar e sem dependências no servidor.
+
+## 📖 O que é um release
+
+Um **release** é um pacote pronto para rodar que contém **três** coisas:
+
+- O seu **código compilado** (os arquivos `.beam` de toda a aplicação e das dependências).
+- O **ERTS** (_Erlang Runtime System_) — a máquina virtual BEAM que executa esse código.
+- Um conjunto de **scripts de inicialização** que sobem a aplicação OTP na ordem certa.
+
+A consequência prática é direta: o servidor de produção **não precisa ter Elixir nem Erlang
+instalados**. Você copia a pasta do release para a máquina, executa um binário e a aplicação
+sobe. O runtime viaja **junto** com o código.
+
+```bash
+# Em produção, NÃO é assim que se roda uma app Elixir:
+mix phx.server        # exige Elixir, deps, e recompila no servidor — evite
+
+# É assim:
+bin/minha_app start   # um binário autocontido, sem Elixir instalado no servidor
+```
+
+:::tip[Vindo de POO]
+Se você vem do mundo Java, um **release** é o parente mais próximo de um **uberjar**
+(`.jar`/`.war` "fat", auto-contido). A diferença crucial: um `.jar` ainda exige uma **JVM
+instalada** no servidor, na versão certa. O release Elixir vai além e **embute a própria
+máquina virtual** (a BEAM, via ERTS). É como se o uberjar carregasse a JVM dentro dele.
+
+No mundo Node, é como empacotar a aplicação **junto** com o runtime, em vez de torcer para
+que o servidor tenha a versão certa do interpretador. Em todos os casos o objetivo é o
+mesmo: um artefato versionado que roda **igual** em qualquer lugar, sem "funciona na minha
+máquina".
+:::
+
+## 📖 Gerando um release com `mix release`
+
+Para qualquer projeto Mix, basta configurar `MIX_ENV` para `prod` e chamar `mix release`:
+
+```bash
+# Buscar e compilar dependências de produção
+export MIX_ENV=prod
+mix deps.get --only prod
+mix compile
+
+# Gerar o release
+mix release
+```
+
+O Mix compila tudo, monta a pasta do release e imprime, ao final, exatamente como rodá-la:
+
+```bash
+# Saída resumida de `mix release`:
+# Release minha_app-0.1.0 already exists. ...
+# * assembling minha_app-0.1.0 on MIX_ENV=prod
+# * skipping runtime configuration (config/runtime.exs not found)
+#
+# Release created at _build/prod/rel/minha_app
+#
+#     # To start your system
+#     _build/prod/rel/minha_app/bin/minha_app start
+```
+
+O nome do release vem do `:app` no seu `mix.exs`. Você pode declarar e customizar releases
+no `project/0`, na chave `:releases`:
+
+```elixir
+# mix.exs
+def project do
+  [
+    app: :minha_app,
+    version: "0.1.0",
+    elixir: "~> 1.19",
+    releases: [
+      minha_app: [
+        include_executables_for: [:unix],   # gera scripts só para Unix
+        applications: [minha_app: :permanent] # sobe a app como :permanent
+      ]
+    ]
+  ]
+end
+```
+
+A opção `:permanent` significa que, se essa aplicação OTP morrer, o **nó inteiro** é
+encerrado — o comportamento que você quer em produção, para que um orquestrador (Docker,
+Kubernetes, systemd) reinicie o processo do zero.
+
+## 📖 Phoenix: `mix phx.gen.release`
+
+Em um projeto Phoenix, há um gerador que prepara o terreno do release para você:
+
+```bash
+mix phx.gen.release
+```
+
+Esse comando cria **dois** arquivos importantes:
+
+- `lib/minha_app/release.ex` — um módulo de _release_ com funções para tarefas operacionais
+  (rodar migrations, por exemplo) **sem** o Mix, que não existe no servidor de produção.
+- `rel/overlays/bin/server` e `rel/overlays/bin/migrate` — scripts utilitários copiados para
+  dentro do release.
+
+O módulo gerado se parece com isto:
+
+```elixir
+# lib/minha_app/release.ex
+defmodule MinhaApp.Release do
+  @moduledoc """
+  Tarefas usadas no release, sem depender do Mix (que não existe em produção).
+  """
+  @app :minha_app
+
+  def migrate do
+    load_app()
+
+    for repo <- repos() do
+      {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :up, all: true))
+    end
+  end
+
+  def rollback(repo, version) do
+    load_app()
+    {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :down, to: version))
+  end
+
+  defp repos do
+    Application.fetch_env!(@app, :ecto_repos)
+  end
+
+  defp load_app do
+    Application.load(@app)
+  end
+end
+```
+
+Repare que ele usa `Ecto.Migrator` diretamente, em vez de `mix ecto.migrate`. Vamos
+aprofundar migrations no servidor em uma lição própria; aqui basta saber que o release **já
+nasce preparado** para isso.
+
+Se você usa `mix phx.gen.release --docker`, ele também gera um `Dockerfile` multi-estágio
+pronto — tema da lição sobre Docker.
+
+## 📖 A estrutura do release
+
+Depois de `mix release`, olhe a pasta gerada:
+
+```bash
+_build/prod/rel/minha_app/
+├── bin/            # o binário de controle (minha_app) e scripts auxiliares
+│   ├── minha_app
+│   ├── server      # vindo do phx.gen.release (sobe com PHX_SERVER=true)
+│   └── migrate     # vindo do phx.gen.release (roda Release.migrate/0)
+├── erts-15.2/      # o ERTS embutido: a máquina virtual BEAM viaja junto
+├── lib/            # o seu código + dependências, todos compilados (.beam)
+└── releases/
+    └── 0.1.0/      # configuração de boot, vm.args e env.sh desta versão
+```
+
+Essa pasta é **tudo** o que a app precisa para rodar. Você pode compactá-la, copiá-la para
+um servidor "limpo" (sem Elixir, sem Erlang) e executá-la dali. A presença do diretório
+`erts-15.2/` é a prova visível de que a máquina virtual está **dentro** do artefato.
+
+## 📖 Os comandos do binário
+
+O binário em `bin/minha_app` é o seu painel de controle. Os comandos mais usados:
+
+```bash
+# Sobe a app em primeiro plano (o terminal "trava" mostrando os logs)
+bin/minha_app start
+
+# Sobe como daemon (em segundo plano)
+bin/minha_app daemon
+
+# Encerra o nó
+bin/minha_app stop
+
+# Abre um IEx CONECTADO ao nó que já está rodando (sem reiniciar a app!)
+bin/minha_app remote
+
+# Roda uma expressão Elixir em um nó NOVO e temporário, sem subir a app inteira
+bin/minha_app eval "MinhaApp.Release.migrate()"
+
+# Chama uma função em um nó que JÁ está rodando
+bin/minha_app rpc "MinhaApp.Repo.aggregate(MinhaApp.Conta, :count)"
+
+# Mostra a versão do release
+bin/minha_app version
+```
+
+A distinção entre `eval` e `remote`/`rpc` é importante e cai muito em produção:
+
+- **`eval`** sobe um nó **novo e enxuto** só para executar uma expressão e sair. Ele **não**
+  inicia a sua aplicação inteira (não abre portas HTTP, não conecta a fila etc.). É perfeito
+  para tarefas pontuais como **rodar migrations** antes de subir a app de fato.
+- **`remote`** e **`rpc`** conversam com um nó que **já está no ar**, sem reiniciá-lo. Use
+  `remote` para inspecionar um sistema de produção em tempo real; use `rpc` para disparar uma
+  função pontual nele.
+
+```bash
+# Padrão típico de deploy: primeiro migrar (eval), depois subir (start)
+bin/minha_app eval "MinhaApp.Release.migrate()"
+bin/minha_app start
+```
+
+## 📖 Como o release inicia a aplicação OTP
+
+Quando você roda `bin/minha_app start`, não é mágica: o release executa os scripts de boot
+em `releases/0.1.0/` e dá `Application.ensure_all_started/1` na sua aplicação. A partir daí,
+quem assume é o seu `application/0` no `mix.exs` e o módulo de _Application_ que ele aponta:
+
+```elixir
+# mix.exs
+def application do
+  [
+    mod: {MinhaApp.Application, []},
+    extra_applications: [:logger, :runtime_tools]
+  ]
+end
+```
+
+```elixir
+# lib/minha_app/application.ex
+defmodule MinhaApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      MinhaApp.Repo,
+      MinhaAppWeb.Endpoint
+      # ... demais processos supervisionados
+    ]
+
+    opts = [strategy: :one_for_one, name: MinhaApp.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Ou seja: o release apenas **chama** o mesmo `start/2` que você já conhece da árvore de
+supervisão. A diferença é que, em produção, ele faz isso a partir de código **pré-compilado**
+e com a BEAM **embutida** — sem passar pelo Mix.
+
+:::note
+Um detalhe do Phoenix: por padrão, o `Endpoint` só começa a aceitar requisições se a
+variável `PHX_SERVER` estiver definida. O script `bin/server` (gerado pelo `phx.gen.release`)
+faz exatamente isso antes de chamar `start`. Por isso `bin/minha_app start` pode subir a app
+**sem** servir HTTP, enquanto `bin/server` serve. Veremos `PHX_SERVER` em detalhe na lição de
+configuração em runtime.
+:::
+
+## 📖 As vantagens, em concreto
+
+Por que se dar a esse trabalho em vez de só rodar `mix phx.server` no servidor?
+
+- **Artefato único e autocontido.** Um diretório (ou um `.tar.gz`) contém tudo. O servidor
+  não precisa de Elixir, Erlang, nem das suas dependências instaladas.
+- **Arranque mais rápido.** O código já está compilado; não há recompilação no boot. A app
+  sobe em frações de segundo.
+- **Menor e mais previsível.** O release pode incluir **apenas** as aplicações necessárias,
+  descartando ferramentas de desenvolvimento. Menos superfície, menos surpresa.
+- **Operação de primeira classe.** Os comandos `remote`, `eval` e `rpc` te dão um console de
+  produção poderoso para inspecionar e operar o sistema ao vivo — algo que a BEAM oferece de
+  graça.
+- **Reprodutível.** O mesmo artefato roda igual em qualquer máquina, o que casa perfeitamente
+  com contêineres (próximas lições).
+
+## 🛠️ Na prática
+
+Os passos abaixo levam um projeto Phoenix do zero a um release rodando localmente. Faça em um
+projeto seu (ou crie um com `mix phx.new minha_app`).
+
+```bash
+# 1. Garanta o ambiente de produção
+export MIX_ENV=prod
+
+# 2. Instale apenas as dependências de produção
+mix deps.get --only prod
+
+# 3. (Phoenix) Compile e "digera" os assets ANTES do release
+mix assets.deploy
+
+# 4. (Primeira vez) Prepare os arquivos de release do Phoenix
+mix phx.gen.release
+
+# 5. Defina o segredo de produção exigido pelo Phoenix
+export SECRET_KEY_BASE="$(mix phx.gen.secret)"
+
+# 6. Gere o release
+mix release
+
+# 7. Rode as migrations (sobe um nó temporário, sem servir HTTP)
+_build/prod/rel/minha_app/bin/migrate
+
+# 8. Suba a aplicação servindo HTTP
+PHX_SERVER=true _build/prod/rel/minha_app/bin/server
+```
+
+Com a app no ar, abra **outro** terminal e conecte um console ao nó vivo:
+
+```bash
+# Abre um IEx conectado ao nó em execução, sem reiniciar nada
+_build/prod/rel/minha_app/bin/minha_app remote
+```
+
+```elixir
+# Dentro do `remote`, você está DENTRO do nó de produção:
+iex> Application.started_applications() |> Enum.map(&elem(&1, 0))
+[:minha_app, :phoenix, :ecto, ...]
+
+iex> MinhaApp.Repo.aggregate(MinhaApp.Conta, :count)
+0
+```
+
+Quando você quer **só uma resposta** — sem entrar no IEx — o `rpc` faz o mesmo trabalho contra o nó
+vivo, executa a expressão **lá dentro** e imprime o retorno no seu terminal:
+
+```bash
+# Roda a função NO nó que já está no ar e imprime o resultado aqui:
+_build/prod/rel/minha_app/bin/minha_app rpc "MinhaApp.Repo.aggregate(MinhaApp.Conta, :count) |> IO.inspect()"
+# => 0
+```
+
+A diferença para o `eval` é onde o código roda: o `eval` sobe um nó **novo e enxuto** (sem a sua
+app no ar), enquanto o `rpc` executa **dentro do nó que já está servindo** — por isso enxerga o
+`Repo` conectado, os caches quentes e o estado real da produção. Pense em `eval` como "no novo, sem a
+app" e `rpc` como "no vivo, com tudo de pé".
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer `MIX_ENV=prod`.** Se você gerar o release sem `MIX_ENV=prod`, o Mix empacota a
+configuração de **desenvolvimento** — com recarregamento de código, erros detalhados na tela
+e dependências de dev. O sintoma costuma ser sutil (a app "funciona", mas se comporta como em
+dev). Sempre exporte `MIX_ENV=prod` **antes** de `mix deps.get`, `mix compile` e
+`mix release`.
+:::
+
+Outros tropeços frequentes:
+
+- **Compilar assets DEPOIS do release.** Em Phoenix, os arquivos estáticos (CSS/JS) precisam
+  ser compilados e digeridos **antes** de `mix release`, porque o release fotografa o
+  `priv/static` que existe no momento do empacotamento. Rode `mix assets.deploy` **antes**.
+  Se esquecer, a app sobe sem CSS/JS ou com erros de _cache manifest_.
+- **Tentar rodar `mix` no servidor.** Um release **não tem Mix**. Comandos como
+  `mix ecto.migrate` simplesmente não existem lá. Use `bin/minha_app eval "..."` ou o script
+  `bin/migrate` gerado pelo `phx.gen.release`.
+- **Mover configuração para o release achando que ela é lida no boot.** Configuração em
+  `config/config.exs` é resolvida em **tempo de compilação** e congela dentro do artefato.
+  Para ler variáveis de ambiente **na hora de iniciar** (URL do banco, segredos), use
+  `config/runtime.exs` — assunto da próxima lição.
+- **Copiar o release para um SO diferente do que o compilou.** O ERTS embutido é compilado
+  para um sistema operacional e arquitetura específicos. Um release gerado no macOS não roda
+  num Linux. Compile no **mesmo** ambiente de destino (geralmente, dentro de um contêiner
+  Linux).
+- **Esperar que `eval` enxergue a app inteira.** `eval` sobe um nó enxuto e **não** inicia
+  sua árvore de supervisão. Se a tarefa precisa do `Repo` no ar, carregue/inicie o necessário
+  (como faz o `Ecto.Migrator.with_repo/2` do módulo de release) ou use `rpc` contra um nó que
+  já está rodando.
+
+## ✏️ Exercícios
+
+Tente cada um em um projeto Mix ou Phoenix **antes** de abrir a solução.
+
+**1. 🟢** Em um projeto qualquer, gere um release de produção do zero. Escreva a sequência
+de comandos, na ordem correta, partindo de um terminal limpo (incluindo a definição de
+`MIX_ENV`). Depois, qual comando sobe a app em primeiro plano?
+
+**2. 🟢** Você precisa abrir um console Elixir **conectado** a um nó de produção que **já
+está rodando**, sem reiniciá-lo, para inspecionar o estado da aplicação. Qual comando do
+binário você usa? E qual comando, ao contrário, sobe um nó **novo e temporário** só para
+avaliar uma expressão?
+
+**3. 🟡** No `mix.exs`, declare um release chamado `:loja` que gere executáveis **apenas**
+para Unix e suba a aplicação `:loja` no modo `:permanent`. Escreva o bloco `:releases`.
+
+**4. 🟡** Em um projeto Phoenix, descreva o que o comando `mix phx.gen.release` cria e
+explique, em uma frase, por que o módulo `Release` gerado usa `Ecto.Migrator` em vez de
+`mix ecto.migrate`.
+
+**5. 🔴** Liste, em uma sequência de comandos de deploy, a ordem correta para: (a) rodar as
+migrations e (b) subir a app servindo HTTP, usando os scripts gerados pelo
+`phx.gen.release`. Explique por que migrar com `eval`/`migrate` (nó temporário) é preferível
+a migrar de dentro do nó que serve as requisições.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```bash
+export MIX_ENV=prod
+mix deps.get --only prod
+mix compile
+mix release
+```
+
+A app sobe em primeiro plano com:
+
+```bash
+_build/prod/rel/minha_app/bin/minha_app start
+```
+
+**2.**
+
+Para um console **conectado** a um nó que já está no ar, sem reiniciá-lo:
+
+```bash
+bin/minha_app remote
+```
+
+Para um nó **novo e temporário** só para avaliar uma expressão:
+
+```bash
+bin/minha_app eval "1 + 1"
+```
+
+A diferença essencial: `remote` entra no nó **vivo**; `eval` cria um nó descartável que
+**não** sobe a árvore de supervisão da aplicação.
+
+**3.**
+
+```elixir
+# mix.exs
+def project do
+  [
+    app: :loja,
+    version: "0.1.0",
+    elixir: "~> 1.19",
+    releases: [
+      loja: [
+        include_executables_for: [:unix],
+        applications: [loja: :permanent]
+      ]
+    ]
+  ]
+end
+```
+
+**4.**
+
+O `mix phx.gen.release` cria o módulo `lib/minha_app/release.ex` (com `migrate/0` e
+`rollback/2`) e os scripts `rel/overlays/bin/server` e `rel/overlays/bin/migrate`.
+
+O módulo usa `Ecto.Migrator` diretamente porque o **Mix não existe dentro de um release de
+produção** — logo, `mix ecto.migrate` não está disponível no servidor, e a migração precisa
+ser disparada por código Elixir comum que rode via `bin/minha_app eval`.
+
+**5.**
+
+```bash
+# (a) Migrar em um nó temporário, sem servir HTTP
+_build/prod/rel/minha_app/bin/migrate
+
+# (b) Subir a app servindo HTTP
+PHX_SERVER=true _build/prod/rel/minha_app/bin/server
+```
+
+Migrar com um nó **temporário** (`migrate`/`eval`) é preferível porque a migração roda
+**isolada**, **antes** de a aplicação aceitar requisições: o banco já está no esquema certo
+quando o tráfego chega. Além disso, evita disparar migrations dentro de **cada** instância
+que sobe (o que causaria corridas em um cluster) e mantém uma separação limpa entre "preparar
+o banco" e "servir usuários".
+
+</details>
+
+## 📎 Resumo
+
+- Um **release** é um artefato **autocontido**: seu código compilado + a BEAM (ERTS) +
+  scripts de boot. O servidor **não** precisa de Elixir nem Erlang instalados.
+- Gere com `mix release` (qualquer projeto Mix) e, em Phoenix, prepare o terreno com
+  `mix phx.gen.release`, que cria o módulo `Release` e os scripts `server`/`migrate`.
+- O binário `bin/minha_app` controla tudo: `start`, `daemon`, `stop`, `remote` (console no nó
+  vivo), `eval` (nó temporário) e `rpc` (função em nó vivo).
+- O release apenas **chama** o mesmo `start/2` da sua _Application_ OTP, a partir de código
+  pré-compilado.
+- Vantagens: **artefato único**, arranque mais **rápido**, pacote **menor** e operação de
+  produção de primeira classe.
+- Cuidados: sempre `MIX_ENV=prod`, **compile os assets antes**, não há `mix` no servidor, e o
+  ERTS embutido é específico do SO/arquitetura de quem compilou.
+
+## ➡️ Próximos passos
+
+Geramos o artefato, mas deixamos uma pergunta no ar: de onde vêm a URL do banco, o segredo de
+sessão e as chaves de API **na hora de iniciar**? Configuração que viaja dentro do release é
+congelada em tempo de compilação — e segredos jamais deveriam ser versionados. A próxima
+lição mostra como ler essas informações do **ambiente**, em tempo de execução, com
+`config/runtime.exs`.
+
+👉 [Configuração em runtime e segredos](./config-runtime-segredos)

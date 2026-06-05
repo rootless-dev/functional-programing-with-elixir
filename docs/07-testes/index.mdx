@@ -1,0 +1,82 @@
+---
+sidebar_position: 1
+title: "Testes"
+description: "Visão geral: ExUnit, setup, doctests, testes assíncronos, mocks com Mox e property-based com StreamData."
+---
+
+# Testes
+
+Testar não é uma etapa opcional no mundo Elixir — é parte da cultura. O framework de
+testes vem **embutido** na linguagem (chama-se `ExUnit`), todo projeto criado com `mix new`
+já nasce com uma pasta `test/`, e a documentação oficial trata exemplos executáveis como
+testes de primeira classe. Neste módulo você vai aprender a escrever testes claros, rápidos
+e confiáveis — e a deixá-los trabalhando a seu favor, não como um peso.
+
+A boa notícia é que **a programação funcional joga a seu favor aqui**. Boa parte do que
+você escreve em Elixir são **funções puras**: recebem entradas, devolvem saídas e não
+guardam estado escondido nem causam efeitos colaterais. Uma função pura é o tipo de código
+mais fácil que existe para testar — basta verificar que, para uma entrada, sai a saída
+esperada. Sem montar objetos, sem injetar dependências, sem _mock_ de meio mundo só para
+conseguir chamar um método.
+
+:::tip[Vindo de POO]
+Em projetos orientados a objetos, boa parte do esforço de teste vai para **preparar o
+mundo**: instanciar objetos, configurar estado interno, simular colaboradores com _mocks_ e
+_stubs_. Isso acontece porque o comportamento depende de **estado mutável** espalhado pelos
+objetos.
+
+Em Elixir, como a maioria das funções é **pura** (mesma entrada, mesma saída, sem efeitos
+colaterais), o teste costuma ser direto: chame a função e compare o resultado. Você só
+precisa de ferramentas mais pesadas — como _mocks_ — nas **bordas** do sistema, onde há
+mesmo efeitos colaterais (rede, banco, relógio). O miolo da sua lógica fica trivial de
+testar.
+:::
+
+## 🎯 O que você vai aprender
+
+- Como a **cultura de testes** do Elixir funciona e por que funções puras facilitam tudo.
+- Escrever e organizar testes com o **`ExUnit`**, o framework que já vem com a linguagem.
+- Preparar dados e estado para os testes com **`setup`** e _fixtures_.
+- Transformar exemplos da documentação em testes automáticos com **doctests**.
+- Rodar testes em **paralelo** com `async: true` e organizar suítes com **tags**.
+- Isolar efeitos colaterais (rede, serviços externos) com **mocks usando `Mox`**.
+- Ir além de exemplos pontuais com **testes baseados em propriedades** usando `StreamData`.
+
+## 📖 Conteúdo
+
+Este módulo segue uma progressão natural: começamos pelo básico do `ExUnit`, aprendemos a
+preparar o cenário dos testes, depois exploramos recursos que tornam a suíte mais rica
+(doctests), mais rápida (testes assíncronos) e mais robusta (_mocks_ e _property-based_).
+No fim, juntamos tudo em um mini-projeto.
+
+- **[ExUnit: o básico](./exunit-basico)** — a estrutura de um teste, `assert`, `refute`,
+  como rodar a suíte com `mix test` e ler a saída.
+- **[Setup e fixtures](./setup-e-fixtures)** — preparar dados e estado compartilhado antes
+  de cada teste com `setup` e `setup_all`, sem repetição.
+- **[Doctests](./doctests)** — escrever exemplos na documentação que viram testes
+  automáticos, mantendo docs e código sempre em sincronia.
+- **[Testes assíncronos e organização](./async-e-organizacao)** — acelerar a suíte com
+  `async: true` e organizar/filtrar testes com tags e `describe`.
+- **[Mocks com Mox](./mocks-com-mox)** — substituir dependências externas por implementações
+  controladas nos testes, do jeito idiomático em Elixir.
+- **[Property-based com StreamData](./property-based-streamdata)** — descrever
+  **propriedades** que devem valer para muitas entradas geradas automaticamente, em vez de
+  poucos exemplos escolhidos a dedo.
+- **[Mini-projeto](./mini-projeto)** — consolidar tudo testando uma pequena aplicação de
+  ponta a ponta.
+
+## 📌 Resumo
+
+- Testar faz parte da **cultura** de Elixir: `ExUnit` vem embutido e todo projeto já nasce
+  pronto para testar.
+- **Funções puras** tornam os testes simples: chame a função, compare a saída — sem montar
+  estado nem _mockar_ tudo.
+- O módulo cobre desde o **básico do `ExUnit`** até **doctests**, **testes assíncronos**,
+  **mocks com `Mox`** e **property-based com `StreamData`**, terminando em um **mini-projeto**.
+
+## ➡️ Próximos passos
+
+Vamos começar pelo começo: a anatomia de um teste, as macros `assert` e `refute`, e como
+rodar e ler a saída da sua suíte. É a base sobre a qual todo o resto deste módulo é construído.
+
+👉 [ExUnit: o básico](./exunit-basico)

@@ -1,0 +1,590 @@
+---
+sidebar_position: 2
+title: "Estrutura de um projeto"
+description: "O arquivo mix.exs por dentro, a estrutura de pastas e as tarefas Mix do dia a dia."
+---
+
+# Estrutura de um projeto
+
+Todo projeto Elixir sério nasce de um comando: `mix new`. O Mix é, ao mesmo tempo, a
+ferramenta de build, o gerenciador de dependências e o executor de tarefas da linguagem.
+Nesta lição vamos abrir um projeto recém-criado e entender **cada peça**: o que é o
+`mix.exs`, para que serve cada pasta e quais comandos você vai digitar todos os dias.
+
+## 🎯 O que você vai aprender
+
+- O que o comando `mix new` gera e por que cada arquivo está ali.
+- Como ler e configurar o **`mix.exs`**: as funções `project/0`, `application/0` e `deps/0`.
+- O papel de cada pasta: **`lib/`**, **`test/`**, **`config/`**, **`_build/`** e **`deps/`**.
+- Como criar atalhos de tarefas com **aliases**.
+- As tarefas Mix do dia a dia: `compile`, `run`, `test`, `format`, `deps.get` e `help`.
+
+## 📖 Criando o projeto com `mix new`
+
+Tudo começa aqui. No terminal, dentro da pasta onde você guarda seus projetos:
+
+```bash
+mix new meu_projeto_demo
+```
+
+O Mix imprime exatamente o que está criando:
+
+```bash
+* creating README.md
+* creating .formatter.exs
+* creating .gitignore
+* creating mix.exs
+* creating lib
+* creating lib/meu_projeto_demo.ex
+* creating test
+* creating test/test_helper.exs
+* creating test/meu_projeto_demo_test.exs
+
+Your Mix project was created successfully.
+You can use "mix" to compile it, test it, and more:
+
+    cd meu_projeto_demo
+    mix test
+
+Run "mix help" for more commands.
+```
+
+Repare numa convenção importante: você digitou `meu_projeto_demo` em **snake_case**, e o Mix
+usou exatamente esse nome para a pasta, para os arquivos e para o **átomo do app**
+(`:meu_projeto_demo`). Já o módulo principal virou `MeuProjetoDemo`, em **PascalCase**. Essa
+correspondência entre o nome do app (snake_case) e o nome do módulo (PascalCase) é uma
+regra que o ecossistema inteiro segue.
+
+## 📖 O coração: `mix.exs`
+
+O arquivo `mix.exs` é a **definição do seu projeto** — e, importante, ele é **código Elixir
+de verdade**, não um arquivo de configuração estático. Aqui está o `mix.exs` que o `mix new`
+gerou, sem nenhuma alteração:
+
+```elixir
+defmodule MeuProjetoDemo.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :meu_projeto_demo,
+      version: "0.1.0",
+      elixir: "~> 1.19",
+      start_permanent: Mix.env() == :prod,
+      deps: deps()
+    ]
+  end
+
+  # Run "mix help compile.app" to learn about applications.
+  def application do
+    [
+      extra_applications: [:logger]
+    ]
+  end
+
+  # Run "mix help deps" to learn about dependencies.
+  defp deps do
+    [
+      # {:dep_from_hexpm, "~> 0.3.0"},
+      # {:dep_from_git, git: "https://github.com/elixir-lang/my_dep.git", tag: "0.1.0"}
+    ]
+  end
+end
+```
+
+É só um módulo (`MeuProjetoDemo.MixProject`) que usa `Mix.Project` e expõe algumas funções
+que **devolvem listas de palavras-chave** (_keyword lists_). O Mix chama essas funções para
+descobrir como compilar, testar e empacotar o seu código. Vamos abrir cada uma.
+
+:::tip[Vindo de POO]
+Se você vem do mundo Java/C#/JS, o `mix.exs` ocupa o lugar do `pom.xml` (Maven), do
+`build.gradle` (Gradle) ou do `package.json` (Node). A grande diferença é que `pom.xml` e
+`package.json` são **dados estáticos** (XML, JSON), enquanto o `mix.exs` é **código Elixir
+executável**. Isso significa que você pode escrever lógica ali — `Mix.env() == :prod`,
+condicionais, funções auxiliares — sem precisar de plugins ou de uma DSL separada. O
+`build.gradle` (Groovy/Kotlin) tem essa mesma vantagem de ser código; o `mix.exs` leva a
+ideia adiante: é Elixir comum, a mesma linguagem do resto do projeto.
+:::
+
+### A função `project/0`
+
+É o cartão de identidade do projeto. Cada chave tem um papel:
+
+```elixir
+def project do
+  [
+    app: :meu_projeto_demo,            # o nome do app, como átomo
+    version: "0.1.0",                  # a versão (semântica), como string
+    elixir: "~> 1.19",                 # qual versão do Elixir o projeto exige
+    start_permanent: Mix.env() == :prod, # em :prod, derrubar o app derruba a VM
+    deps: deps()                       # a lista de dependências (vinda de deps/0)
+  ]
+end
+```
+
+- **`app:`** — o identificador do app no Erlang/OTP. É um átomo, sempre em snake_case.
+- **`version:`** — segue o [versionamento semântico](https://semver.org/lang/pt-BR/)
+  (`MAJOR.MINOR.PATCH`).
+- **`elixir:`** — a faixa de versões aceitas. `"~> 1.19"` quer dizer "1.19 ou superior dentro
+  da série 1.x". Se você rodar com uma versão incompatível, o Mix avisa.
+- **`start_permanent:`** — quando `true` (em produção), se a aplicação principal cair, a VM
+  inteira é encerrada. Em desenvolvimento fica `false`, para não derrubar tudo a cada erro.
+
+Existem várias outras chaves opcionais. Uma das mais comuns é **`elixirc_paths`**, que diz
+ao compilador **quais pastas** contêm código a compilar. Um caso clássico é compilar uma
+pasta extra de helpers só no ambiente de teste:
+
+```elixir
+def project do
+  [
+    app: :meu_projeto_demo,
+    version: "0.1.0",
+    elixir: "~> 1.19",
+    elixirc_paths: elixirc_paths(Mix.env()),
+    deps: deps()
+  ]
+end
+
+# Em :test, compila também a pasta test/support (helpers compartilhados).
+defp elixirc_paths(:test), do: ["lib", "test/support"]
+defp elixirc_paths(_), do: ["lib"]
+```
+
+Veja como `Mix.env()` deixa o `mix.exs` **adaptável**: a configuração muda conforme o
+ambiente, e isso é só uma função Elixir decidindo o que devolver.
+
+### A função `application/0`
+
+Enquanto `project/0` descreve como **construir** o projeto, `application/0` descreve como ele
+se comporta **em tempo de execução** como uma aplicação OTP.
+
+```elixir
+def application do
+  [
+    extra_applications: [:logger]
+  ]
+end
+```
+
+- **`extra_applications:`** — outras aplicações OTP que precisam estar **iniciadas** junto com
+  a sua. O `:logger` (sistema de logs do Elixir) quase sempre está aqui.
+
+Há uma chave especial que **não** aparece por padrão: **`mod:`**. Ela indica o módulo que
+deve ser **iniciado** quando o app sobe — tipicamente um módulo `Application` que liga a sua
+árvore de supervisão. Você ganha isso automaticamente ao criar o projeto com a flag `--sup`:
+
+```bash
+mix new meu_app --sup
+```
+
+Com `--sup`, o `application/0` passa a incluir o `mod:`:
+
+```elixir
+def application do
+  [
+    extra_applications: [:logger],
+    mod: {MeuApp.Application, []}
+  ]
+end
+```
+
+A tupla `{MeuApp.Application, []}` diz: "ao iniciar o app, chame `MeuApp.Application.start/2`
+passando `[]` como argumento". É esse módulo que arranca os processos do seu sistema
+(GenServers, supervisores e afins). Sem `--sup`, o projeto é uma simples biblioteca de
+funções, sem processos próprios rodando.
+
+### A função `deps/0`
+
+É aqui que moram as **dependências** — as bibliotecas de terceiros que seu projeto usa. Por
+ser uma função privada (`defp`), ela existe só para alimentar a chave `deps:` de `project/0`:
+
+```elixir
+defp deps do
+  [
+    # {:dep_from_hexpm, "~> 0.3.0"},
+    # {:dep_from_git, git: "https://github.com/elixir-lang/my_dep.git", tag: "0.1.0"}
+  ]
+end
+```
+
+Recém-criado, o projeto não tem nenhuma dependência — só comentários mostrando os dois
+formatos mais comuns (uma do **Hex**, o repositório oficial, e uma direto do **Git**). Vamos
+mergulhar fundo em dependências e no Hex na **próxima** lição; por ora, basta saber que cada
+dependência é uma tupla `{:nome, "requisito_de_versão"}`.
+
+## 📖 A estrutura de pastas
+
+Depois do `mix new`, esta é a árvore do projeto (ignorando arquivos ocultos como
+`.gitignore` e `.formatter.exs`):
+
+```bash
+meu_projeto_demo
+├── README.md
+├── mix.exs
+├── lib
+│   └── meu_projeto_demo.ex
+└── test
+    ├── meu_projeto_demo_test.exs
+    └── test_helper.exs
+```
+
+Cada item tem uma função bem definida:
+
+- **`lib/`** — o **código-fonte** do seu projeto. Tudo o que vai para produção mora aqui, em
+  arquivos `.ex` (compilados). O `mix new` já criou o módulo principal,
+  `lib/meu_projeto_demo.ex`.
+- **`test/`** — os **testes**, em arquivos `.exs` (scripts, não compilados para produção). O
+  `test/test_helper.exs` inicia o ExUnit; cada arquivo `*_test.exs` contém seus casos de
+  teste.
+- **`config/`** — **configuração** da aplicação e das dependências (por exemplo,
+  `config/config.exs`). Atenção: o `mix new` **não** cria essa pasta por padrão — você a
+  adiciona quando precisa configurar algo. Frameworks como o Phoenix já a geram para você.
+- **`_build/`** — onde o Mix grava os **artefatos compilados** (os `.beam`, o app gerado). É
+  totalmente **derivado**: pode apagar à vontade que o `mix compile` recria. Por isso já vem
+  no `.gitignore`.
+- **`deps/`** — onde o Mix **baixa o código-fonte das dependências** ao rodar `mix deps.get`.
+  Também é derivado e também está no `.gitignore`. Aparece só depois que você tem
+  dependências.
+
+A regra de ouro: **`lib/`, `test/` e `config/` são seus** (vão para o controle de versão);
+**`_build/` e `deps/` são gerados** (ficam fora do Git). O `.gitignore` que o `mix new`
+cria já reflete isso:
+
+```bash
+# A pasta onde o Mix grava os artefatos compilados.
+/_build/
+# A pasta onde o Mix baixa o código das dependências.
+/deps/
+```
+
+## 📖 Aliases: atalhos para tarefas
+
+Conforme o projeto cresce, você acaba rodando sempre a mesma sequência de comandos. Os
+**aliases** deixam você batizar uma sequência dessas com um nome próprio. Eles vão na chave
+`aliases:` de `project/0` e são definidos por uma função (normalmente `aliases/0`):
+
+```elixir
+def project do
+  [
+    app: :meu_projeto_demo,
+    version: "0.1.0",
+    elixir: "~> 1.19",
+    deps: deps(),
+    aliases: aliases()
+  ]
+end
+
+defp aliases do
+  [
+    setup: ["deps.get", "compile"]
+  ]
+end
+```
+
+Agora `mix setup` roda, em ordem, `mix deps.get` e depois `mix compile`:
+
+```bash
+$ mix setup
+All dependencies have been fetched
+Compiling 1 file (.ex)
+Generated meu_projeto_demo app
+```
+
+Cada alias é uma chave (o **nome** do atalho) apontando para uma **lista de tarefas** que o
+Mix executa na sequência. É o jeito idiomático de empacotar fluxos comuns — `setup`,
+`reset`, `ci` — em um único comando memorável. O `mix help` até mostra para o que um alias
+expande:
+
+```bash
+$ mix help setup
+mix setup
+
+Alias for
+
+    ["deps.get",
+     "compile"]
+
+Location: mix.exs
+```
+
+:::tip[Vindo de POO]
+Se você usa npm, os aliases são o equivalente direto dos **`scripts`** do `package.json`
+(`npm run setup`). No Maven/Gradle, lembram os _goals_ e _tasks_ customizados. A diferença é
+que aqui um alias é apenas uma lista de outras tarefas Mix — simples e composável.
+:::
+
+## 📖 As tarefas Mix do dia a dia
+
+O Mix é um executor de **tarefas** (_tasks_). Estas são as que você vai usar o tempo todo:
+
+- **`mix compile`** — compila o código de `lib/` (e as dependências, se preciso) para
+  `_build/`.
+- **`mix run`** — inicia a aplicação. Com `-e`, executa um trecho de código.
+- **`mix test`** — roda a suíte de testes com o ExUnit.
+- **`mix format`** — formata o código segundo o estilo oficial do Elixir.
+- **`mix deps.get`** — baixa as dependências declaradas em `deps/0` para a pasta `deps/`.
+- **`mix help`** — lista todas as tarefas disponíveis (ou explica uma, com `mix help TAREFA`).
+
+Você raramente chama `mix compile` na mão: tarefas como `mix run` e `mix test` **compilam
+automaticamente** antes de rodar. Por isso, ao executar `mix test` num projeto novo, você vê
+a compilação acontecendo primeiro:
+
+```bash
+$ mix test
+Compiling 1 file (.ex)
+Generated meu_projeto_demo app
+Running ExUnit with seed: 307121, max_cases: 22
+
+..
+Finished in 0.01 seconds (0.00s async, 0.01s sync)
+1 doctest, 1 test, 0 failures
+```
+
+E o `mix help` é o seu mapa quando esquecer um comando — ele lista dezenas de tarefas, cada
+uma com uma descrição de uma linha:
+
+```bash
+$ mix help
+mix                   # Runs the default task (current: "mix run")
+mix compile           # Compiles source files
+mix deps              # Lists dependencies and their status
+mix deps.get          # Fetches unavailable and out of date dependencies
+mix format            # Formats the given files/patterns
+mix help              # Prints help information for tasks, aliases, modules, and applications
+mix new               # Creates a new Elixir project
+mix run               # Runs the current application
+mix test              # Runs a project's tests
+...
+```
+
+## 🧪 Experimente no IEx
+
+Antes de mexer no IEx, crie e explore um projeto no **terminal**:
+
+```bash
+# 1. Crie um projeto novo
+$ mix new loja
+* creating mix.exs
+* creating lib/loja.ex
+...
+Your Mix project was created successfully.
+
+# 2. Entre na pasta e compile
+$ cd loja
+$ mix compile
+Compiling 1 file (.ex)
+Generated loja app
+
+# 3. Rode um trecho de código dentro do contexto do projeto
+$ mix run -e 'IO.puts("Olá do mix run")'
+Olá do mix run
+```
+
+Agora abra o IEx **já com o projeto carregado** usando `iex -S mix` — assim você tem o
+módulo do projeto e o ambiente Mix à mão:
+
+```elixir
+# Abra com:  iex -S mix
+iex> Mix.env()
+:dev
+
+iex> Mix.Project.config()[:app]
+:loja
+
+iex> Mix.Project.config()[:version]
+"0.1.0"
+
+# A função padrão que o mix new gerou no módulo principal:
+iex> Loja.hello()
+:world
+```
+
+A função `Mix.Project.config/0` devolve **exatamente** a keyword list que a sua `project/0`
+retornou no `mix.exs` — uma boa forma de confirmar que o Mix leu o que você espera.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Rodar `mix` fora da pasta do projeto.** As tarefas que dependem de um projeto (`compile`,
+`test`, `run`) precisam de um `mix.exs` no diretório atual. Se você estiver na pasta errada:
+
+```bash
+$ mix compile
+** (Mix) Could not find a Mix.Project, please ensure you are running Mix in a directory with a mix.exs file
+```
+
+A solução é simples: `cd` para a raiz do projeto (onde está o `mix.exs`) antes de rodar.
+:::
+
+Outros tropeços frequentes:
+
+- **Versionar `_build/` ou `deps/`.** São pastas **geradas**; não devem ir para o Git. O
+  `.gitignore` do `mix new` já as ignora — não remova essas linhas.
+- **Confundir `.ex` com `.exs`.** Arquivos `.ex` são **compilados** (vão em `lib/`, viram
+  `.beam`). Arquivos `.exs` são **scripts**, interpretados na hora (testes, `config/`,
+  experimentos). Código de produção mora em `.ex`.
+- **Editar o `_build/` na mão.** Nunca funciona como você espera: o `_build/` é totalmente
+  reconstruído pelo `mix compile`. Se algo estranho acontecer, `mix clean` (ou apagar
+  `_build/`) e recompilar costuma resolver.
+- **Esquecer que o nome do app é um átomo em snake_case.** `app: :meu_projeto`, não
+  `app: "MeuProjeto"`. O módulo é PascalCase; o app é snake_case.
+- **Achar que o `mix.exs` é "configuração estática".** Ele é código. Se você precisa de uma
+  função auxiliar (como `elixirc_paths/1`), basta criá-la dentro do módulo `MixProject`.
+
+## ✏️ Exercícios
+
+Faça cada um no **terminal** (e no IEx quando indicado) **antes** de abrir a solução.
+
+**1. 🟢** Crie um projeto chamado `agenda` com `mix new agenda`. Liste os arquivos gerados e
+identifique **dois** que vão para o controle de versão e **dois** que ficam de fora (mesmo
+que ainda não existam após a criação).
+
+**2. 🟢** Dentro do projeto `agenda`, abra o `iex -S mix` e descubra, usando funções do
+módulo `Mix`, **o ambiente atual** e o **nome do app**. Quais funções você usou?
+
+**3. 🟡** No `mix.exs` do `agenda`, adicione um alias chamado `qualidade` que rode, em
+sequência, `format` e depois `compile`. Em seguida, confirme com `mix help qualidade` para o
+que ele expande.
+
+**4. 🟡** Crie um segundo projeto **com supervisão** usando `mix new servico --sup`. Compare a
+função `application/0` desse projeto com a de um projeto criado **sem** `--sup`. Qual chave
+aparece a mais, e o que ela significa?
+
+**5. 🔴** Configure o `mix.exs` do `agenda` para que, **somente no ambiente de teste**, o
+compilador inclua a pasta `test/support` além de `lib`. Escreva o `project/0` e a função
+auxiliar necessária, e explique em uma frase por que isso é útil.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```bash
+$ mix new agenda
+* creating README.md
+* creating .formatter.exs
+* creating .gitignore
+* creating mix.exs
+* creating lib/agenda.ex
+* creating test/test_helper.exs
+* creating test/agenda_test.exs
+```
+
+Vão para o controle de versão: `mix.exs`, `lib/agenda.ex` (e também `README.md`, os testes,
+o `.gitignore`). Ficam **fora** do Git: `_build/` e `deps/` (gerados pelo Mix; já listados
+no `.gitignore`). Os dois últimos ainda nem existem logo após a criação — surgem quando você
+compila e baixa dependências.
+
+**2.**
+
+```elixir
+# Aberto com:  iex -S mix
+iex> Mix.env()
+:dev
+
+iex> Mix.Project.config()[:app]
+:agenda
+```
+
+Usamos `Mix.env/0` para o ambiente e `Mix.Project.config/0` (acessando a chave `:app`) para
+o nome do app.
+
+**3.**
+
+No `project/0`, acrescente `aliases: aliases()` e defina a função:
+
+```elixir
+defp aliases do
+  [
+    qualidade: ["format", "compile"]
+  ]
+end
+```
+
+```bash
+$ mix help qualidade
+mix qualidade
+
+Alias for
+
+    ["format",
+     "compile"]
+
+Location: mix.exs
+```
+
+**4.**
+
+```bash
+$ mix new servico --sup
+```
+
+A `application/0` do projeto com `--sup` tem uma chave a mais, `mod:`:
+
+```elixir
+# servico (com --sup)
+def application do
+  [
+    extra_applications: [:logger],
+    mod: {Servico.Application, []}
+  ]
+end
+
+# agenda (sem --sup)
+def application do
+  [
+    extra_applications: [:logger]
+  ]
+end
+```
+
+A chave **`mod:`** indica o módulo de aplicação que será **iniciado** quando o app subir
+(`Servico.Application.start/2`), responsável por ligar a árvore de supervisão. Sem `--sup`,
+o projeto não inicia processos próprios.
+
+**5.**
+
+```elixir
+def project do
+  [
+    app: :agenda,
+    version: "0.1.0",
+    elixir: "~> 1.19",
+    elixirc_paths: elixirc_paths(Mix.env()),
+    deps: deps()
+  ]
+end
+
+# Em :test, compila lib/ e também test/support; nos demais, só lib/.
+defp elixirc_paths(:test), do: ["lib", "test/support"]
+defp elixirc_paths(_), do: ["lib"]
+```
+
+É útil porque você consegue compilar **helpers e fixtures de teste** (que ficam em
+`test/support`) apenas quando roda os testes, sem que esse código auxiliar vá para o build
+de produção.
+
+</details>
+
+## 📎 Resumo
+
+- **`mix new nome`** gera o esqueleto do projeto: `mix.exs`, `lib/`, `test/`, mais
+  `.gitignore` e `.formatter.exs`.
+- O **`mix.exs`** é **código Elixir**, não config estática. Suas três funções-chave:
+  `project/0` (build: `app`, `version`, `elixir`, `deps`, `elixirc_paths`...),
+  `application/0` (runtime: `extra_applications`, `mod`) e `deps/0` (dependências).
+- Pastas: **`lib/`** (código `.ex`), **`test/`** (testes `.exs`), **`config/`**
+  (configuração) são suas; **`_build/`** (artefatos) e **`deps/`** (código baixado) são
+  **gerados** e ficam fora do Git.
+- **Aliases** (chave `aliases:`) batizam sequências de tarefas — como os `scripts` do
+  `package.json`.
+- Tarefas do dia a dia: `mix compile`, `mix run`, `mix test`, `mix format`, `mix deps.get` e
+  `mix help`. Muitas compilam automaticamente antes de rodar.
+
+## ➡️ Próximos passos
+
+Você já sabe onde as dependências são **declaradas** (a função `deps/0` do `mix.exs`). Falta
+ver como **encontrá-las, baixá-las e versioná-las** usando o Hex, o repositório oficial de
+pacotes do Elixir — incluindo o papel do arquivo `mix.lock`.
+
+👉 [Dependências e Hex](./dependencias-hex)

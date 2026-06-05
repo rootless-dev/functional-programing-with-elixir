@@ -1,0 +1,742 @@
+---
+sidebar_position: 5
+title: "Changesets"
+description: "Validar e transformar dados antes de tocar no banco: o coração da integridade no Ecto."
+---
+
+# Changesets
+
+Se o **schema** descreve a forma dos seus dados, o **changeset** descreve as **mudanças
+seguras** a esses dados. Esta é, de longe, a peça mais distintiva do Ecto — e a que mais
+estranha quem vem de um ORM clássico. Quando você entender o changeset, vai entender por que
+o Ecto é tão obstinado em deixar a validação **explícita** e **na sua frente**, em vez de
+escondê-la atrás de anotações.
+
+## 🎯 O que você vai aprender
+
+- O que é um `Ecto.Changeset` e por que ele é um **dado**, não um efeito colateral.
+- Como `cast/3` **filtra** e **converte** apenas os campos que você permite.
+- Como encadear validações: `validate_required`, `validate_format`, `validate_length`,
+  `validate_number`, `validate_inclusion` e `validate_confirmation`.
+- A alternativa moderna `Ecto.Enum` para campos com valores fixos (status, papel).
+- Como **transformar** dados no pipeline com `put_change` e `get_field` (ex.: gerar o hash de uma senha).
+- O **pipeline de changeset**: a função `changeset/2` no schema que compõe tudo com `|>`.
+- A diferença entre **validação** (na aplicação) e **constraint** (no banco) — e quando usar
+  `unique_constraint`, `foreign_key_constraint` e `assoc_constraint`.
+- Como inspecionar `changeset.valid?` e `changeset.errors`.
+
+## 📖 O que você precisa para acompanhar
+
+Esta lição usa apenas a biblioteca **`ecto`**. Um detalhe ótimo para aprender: o
+`Ecto.Changeset` valida dados **em memória** — você não precisa de banco rodando para
+brincar com `cast` e validações. As **constraints** (no fim da lição) são a única parte que
+exige um banco de verdade, porque elas dependem de regras criadas pelo PostgreSQL; trate
+esses trechos como ilustrativos se não tiver o banco a postos.
+
+No seu `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:ecto, "~> 3.12"},
+    # Para as constraints de verdade você também precisaria do driver e do Ecto.SQL:
+    {:ecto_sql, "~> 3.12"},
+    {:postgrex, "~> 0.19"}
+  ]
+end
+```
+
+Depois, o de sempre:
+
+```bash
+mix deps.get
+```
+
+Vamos usar este schema ao longo da lição (já visto na lição de _Schemas_):
+
+```elixir
+defmodule MeuApp.Usuario do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "usuarios" do
+    field :nome, :string
+    field :email, :string
+    field :idade, :integer
+    field :papel, :string
+
+    timestamps()
+  end
+end
+```
+
+O `import Ecto.Changeset` traz as funções `cast`, `validate_required` e companhia para dentro
+do módulo. Guarde esse `import` — é ele que dá acesso a todo o vocabulário de changeset.
+
+## 📖 O que é um changeset
+
+Um **changeset** é uma struct que carrega, ao mesmo tempo: os **dados originais**, as
+**mudanças** propostas, os **erros** encontrados e se o conjunto é **válido** ou não. Ele é,
+literalmente, um **valor** que você pode inspecionar, passar adiante e transformar — como
+qualquer outro dado em Elixir.
+
+Pense no fluxo típico de uma aplicação web: chega um mapa de parâmetros "crus" de um
+formulário (tudo string, possivelmente com campos a mais ou faltando), e você quer
+transformá-lo em algo **seguro de gravar**. O changeset é a etapa do meio:
+
+```elixir
+# Dados crus, vindos de fora (note: tudo string, e tem um campo "extra" malicioso)
+params = %{"nome" => "Ana", "email" => "ana@exemplo.com", "idade" => "30", "papel" => "admin"}
+
+changeset = MeuApp.Usuario.changeset(%MeuApp.Usuario{}, params)
+```
+
+O resultado não é um usuário pronto, nem um erro lançado: é um **changeset**, um dado que
+descreve "o que mudaria e se isso é válido". Quem decide gravar é o `Repo`, depois — o
+changeset apenas **prepara e julga** a mudança.
+
+## 📖 `cast/3`: filtrar e converter o que entra
+
+O ponto de partida de quase todo changeset é `cast/3`. Ele recebe três coisas:
+
+1. os **dados** ou um changeset existente (a base);
+2. os **parâmetros** crus (o mapa que veio de fora);
+3. a **lista de campos permitidos** (a _allowlist_).
+
+```elixir
+import Ecto.Changeset
+alias MeuApp.Usuario
+
+params = %{"nome" => "Ana", "email" => "ana@exemplo.com", "idade" => "30", "papel" => "admin"}
+
+changeset = cast(%Usuario{}, params, [:nome, :email, :idade])
+```
+
+O `cast/3` faz **três** coisas importantes aqui:
+
+- **Filtra**: só os campos na lista (`:nome`, `:email`, `:idade`) entram. O `"papel"` veio
+  nos parâmetros, mas **não** está na lista — então é simplesmente **descartado**. É assim que
+  o Ecto te protege de _mass assignment_: um campo só vira mudança se você o permitiu
+  explicitamente.
+- **Converte**: o `"30"` (string) vira o inteiro `30`, porque o schema diz que `:idade` é
+  `:integer`. O `cast` usa os tipos do schema para fazer a conversão.
+- **Acumula erros de tipo**: se `"idade"` viesse como `"trinta"`, o `cast` não explodiria —
+  ele registraria um erro no changeset e seguiria em frente.
+
+Veja o que ficou guardado:
+
+```elixir
+changeset.changes # => %{nome: "Ana", email: "ana@exemplo.com", idade: 30}
+# Repare: nenhum :papel aqui — foi filtrado. E :idade já é inteiro.
+```
+
+:::tip[Vindo de POO]
+Em frameworks com **Bean Validation** (Java) ou **DataAnnotations** (C#), você decora a
+classe com anotações como `@NotNull`, `@Email` ou `[Required]`, e um mecanismo "mágico" valida
+o objeto em algum momento do ciclo de vida. As regras ficam **grudadas no tipo**, iguais para
+todo mundo, e a validação acontece longe da sua vista.
+
+No Ecto é o oposto: o changeset é um **dado explícito e componível**. As regras são **funções**
+que você encadeia — e você pode ter **vários** changesets diferentes para o **mesmo** schema:
+um `changeset_de_cadastro/2` que exige senha, um `changeset_de_admin/2` que permite mudar o
+papel, um `changeset_de_perfil/2` que só deixa editar nome e foto. A validação não está presa
+ao tipo; ela é uma transformação que você escolhe aplicar. Mais código, sim — mas nada de
+mágica, e total controle.
+:::
+
+## 📖 Validações: as regras da aplicação
+
+Depois do `cast`, você encadeia **validações**. Cada uma recebe um changeset e devolve um
+changeset (possivelmente com mais erros) — por isso elas se compõem tão bem com o `|>`.
+
+### `validate_required`: campos obrigatórios
+
+```elixir
+changeset =
+  %Usuario{}
+  |> cast(params, [:nome, :email, :idade])
+  |> validate_required([:nome, :email])
+```
+
+Se `:nome` ou `:email` estiverem ausentes (ou em branco), o changeset fica **inválido** e
+ganha um erro naquele campo.
+
+### `validate_format`: bater com uma regex
+
+```elixir
+|> validate_format(:email, ~r/@/)
+```
+
+Garante que o `:email` contém um `@`. (Na vida real você usaria uma regex mais completa, mas
+o princípio é este.)
+
+### `validate_length`: tamanho de strings (ou listas)
+
+```elixir
+|> validate_length(:nome, min: 2, max: 100)
+```
+
+### `validate_number`: faixas numéricas
+
+```elixir
+|> validate_number(:idade, greater_than_or_equal_to: 18, less_than: 130)
+```
+
+### `validate_inclusion`: valor dentro de um conjunto
+
+```elixir
+|> validate_inclusion(:papel, ["leitor", "editor", "admin"])
+```
+
+Garante que `:papel` é um dos valores permitidos — ótimo para campos que funcionam como
+"enum" simples.
+
+:::tip[A forma moderna: `Ecto.Enum`]
+Quando um campo só pode assumir um **conjunto fixo** de valores (um papel, um status), há uma
+alternativa mais idiomática ao par "`field :papel, :string` + `validate_inclusion`": declarar o
+campo como **`Ecto.Enum`** direto no schema. Aí a própria conversão (cast) já rejeita valores
+fora da lista, e você trabalha com **átomos** no código Elixir:
+
+```elixir
+schema "usuarios" do
+  field :papel, Ecto.Enum, values: [:leitor, :editor, :admin], default: :leitor
+  # ...
+end
+```
+
+Com isso, `usuario.papel` é o átomo `:admin` (não a string `"admin"`), e um valor inválido vira
+erro de cast automaticamente — sem precisar do `validate_inclusion`. No banco, o Ecto guarda o
+valor como texto (a menos que você use um tipo `enum` nativo do Postgres). O _trade-off_ é
+**átomo vs string**: `Ecto.Enum` é mais seguro e expressivo, mas você passa a lidar com átomos
+(ótimo para `case`/pattern matching). É a abordagem que adotaremos no mini-projeto do módulo,
+com o `status` da tarefa: `field :status, Ecto.Enum, values: [:todo, :doing, :done], default:
+:todo`.
+:::
+
+## 📖 O pipeline de changeset
+
+Aqui está o coração da lição. A convenção do Ecto é colocar uma função `changeset/2` **dentro
+do próprio schema**, que recebe a struct e os parâmetros e **encadeia** `cast` com as
+validações usando o `|>`. Esse encadeamento é o "pipeline de changeset":
+
+```elixir
+defmodule MeuApp.Usuario do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "usuarios" do
+    field :nome, :string
+    field :email, :string
+    field :idade, :integer
+    field :papel, :string
+
+    timestamps()
+  end
+
+  def changeset(usuario, params) do
+    usuario
+    |> cast(params, [:nome, :email, :idade, :papel])
+    |> validate_required([:nome, :email])
+    |> validate_format(:email, ~r/@/)
+    |> validate_length(:nome, min: 2, max: 100)
+    |> validate_number(:idade, greater_than_or_equal_to: 18, less_than: 130)
+    |> validate_inclusion(:papel, ["leitor", "editor", "admin"])
+  end
+end
+```
+
+Leia o pipeline de cima para baixo: "pegue o usuário, **converta** estes campos, **exija**
+nome e email, **garanta** o formato do email, o tamanho do nome, a faixa da idade e o papel
+permitido". Cada linha é uma regra clara, e a ordem é a ordem em que você lê. Isso é, em
+essência, a **integridade dos seus dados escrita como uma receita**.
+
+Como o changeset é só um dado, inspecioná-lo é trivial:
+
+```elixir
+cs = MeuApp.Usuario.changeset(%MeuApp.Usuario{}, %{"nome" => "A", "email" => "sem-arroba"})
+
+cs.valid?  # => false
+cs.errors
+# => [
+#   nome: {"should be at least %{count} character(s)",
+#          [count: 2, validation: :length, kind: :min, type: :string]},
+#   email: {"has invalid format", [validation: :format]}
+# ]
+```
+
+O `errors` é uma **lista de tuplas** `{campo, {mensagem, metadados}}`. Numa aplicação Phoenix,
+é exatamente daqui que saem as mensagens de erro que aparecem ao lado de cada campo do
+formulário.
+
+## 📖 Transformar dados no pipeline: `put_change` e `get_field`
+
+Validar é só metade do trabalho — às vezes você precisa **transformar** um dado antes de gravar:
+normalizar um email para minúsculas, gerar um slug, ou converter uma senha em texto puro num
+_hash_. Para isso o `Ecto.Changeset` oferece duas funções básicas:
+
+- **`get_field(changeset, :campo)`** — lê o valor "efetivo" de um campo: se ele foi alterado, a
+  mudança; senão, o valor original do dado. É como você **lê** algo de dentro do changeset.
+- **`put_change(changeset, :campo, valor)`** — **escreve** uma mudança no changeset, sem passar
+  por `cast`. É como você injeta um valor calculado por você.
+
+Um exemplo simples, normalizando o email:
+
+```elixir
+def changeset(usuario, params) do
+  usuario
+  |> cast(params, [:nome, :email])
+  |> validate_required([:nome, :email])
+  |> normalizar_email()
+end
+
+defp normalizar_email(changeset) do
+  case get_field(changeset, :email) do
+    nil -> changeset
+    email -> put_change(changeset, :email, String.downcase(email))
+  end
+end
+```
+
+:::warning[`put_change` não converte tipos — você é responsável]
+Diferente do `cast`, o `put_change` **não** valida nem converte: ele coloca o valor exatamente
+como você passou. Use-o para valores que **você mesmo** já calculou e tem certeza do tipo. E
+prefira `put_change` apenas **depois** de ter validado a entrada com `cast`/`validate_*`.
+:::
+
+### O fluxo completo de senha (fechando o gancho do campo virtual)
+
+Lá em [Schemas](./schemas) prometemos o caso clássico do campo **virtual** `:password`: o
+usuário digita a senha em texto puro, você valida, gera o **hash** e grava **só** o hash. Agora
+temos as peças para mostrar esse fluxo inteiro. Além do que já vimos, ele usa
+**`validate_confirmation/2`**, que confere se `:password` bate com um campo `:password_confirmation`
+(também virtual):
+
+```elixir
+defmodule MeuApp.Accounts.User do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "users" do
+    field :email, :string
+    field :password_hash, :string                  # vai para o banco
+    field :password, :string, virtual: true        # NÃO vai para o banco
+    field :password_confirmation, :string, virtual: true
+    timestamps()
+  end
+
+  def registration_changeset(user, params) do
+    user
+    |> cast(params, [:email, :password, :password_confirmation])
+    |> validate_required([:email, :password])
+    |> validate_length(:password, min: 8, max: 72)
+    |> validate_confirmation(:password)
+    |> put_password_hash()
+  end
+
+  defp put_password_hash(changeset) do
+    case changeset do
+      %Ecto.Changeset{valid?: true, changes: %{password: senha}} ->
+        # Bcrypt.hash_pwd_salt/1 vem de uma lib de hashing (bcrypt_elixir).
+        # Em produção você adicionaria {:bcrypt_elixir, "~> 3.0"} às deps.
+        put_change(changeset, :password_hash, Bcrypt.hash_pwd_salt(senha))
+
+      _ ->
+        changeset
+    end
+  end
+end
+```
+
+O que cada peça faz:
+
+- `validate_length(:password, min: 8, max: 72)` exige uma senha mínima (e respeita o limite de 72
+  bytes do Bcrypt).
+- `validate_confirmation(:password)` exige um `:password_confirmation` **igual** — se não bater,
+  adiciona um erro em `:password_confirmation`. (Por padrão a confirmação é opcional; use
+  `validate_confirmation(:password, required: true)` para torná-la obrigatória.)
+- `put_password_hash/1` só age se o changeset estiver **válido e** tiver uma senha nas `changes`:
+  então calcula o hash com uma biblioteca (`Bcrypt`, do `bcrypt_elixir` — alternativas são
+  `Argon2` e `Pbkdf2`) e grava em `:password_hash` com `put_change`.
+
+O resultado: o `:password` em texto puro **nunca** chega ao banco (é virtual), só o
+`:password_hash`. Esse é o padrão real que o `mix phx.gen.auth` do Phoenix gera para você — e que
+veremos de novo no módulo de autenticação.
+
+## 📖 Validação não é constraint: o que mora na aplicação e o que mora no banco
+
+Esta distinção é uma das mais importantes do Ecto, e confunde muita gente vinda de ORM.
+
+Uma **validação** (`validate_*`) roda **na sua aplicação**, em memória, **antes** de ir ao
+banco. Ela é ótima para regras que você consegue checar sozinho: "o email tem formato
+válido?", "a idade está na faixa certa?". Mas há regras que **só o banco** consegue garantir
+com certeza — porque dependem do que **já está gravado** e de quem mais está escrevendo ao
+mesmo tempo.
+
+O exemplo clássico é **unicidade**. Suponha que dois cadastros com o mesmo email cheguem ao
+**mesmo tempo**. Cada um, isoladamente, consulta o banco, vê que o email "ainda não existe" e
+passa na validação. Os dois inserem. Resultado: email duplicado. Nenhuma validação em memória
+resolve isso de forma confiável — é uma corrida. Quem garante de verdade é um **índice único**
+no banco, criado numa migration:
+
+```elixir
+# Numa migration:
+create unique_index(:usuarios, [:email])
+```
+
+Com o índice no lugar, o banco **recusa** a segunda inserção. Mas, quando isso acontece, o
+PostgreSQL devolve um erro de baixo nível. Para que esse erro vire um **erro de changeset
+amigável** (em vez de explodir), você declara a **constraint** no pipeline:
+
+```elixir
+def changeset(usuario, params) do
+  usuario
+  |> cast(params, [:nome, :email, :idade, :papel])
+  |> validate_required([:nome, :email])
+  |> validate_format(:email, ~r/@/)
+  |> unique_constraint(:email)
+end
+```
+
+O `unique_constraint(:email)` **não** consulta o banco no momento do `cast`. Ele apenas
+**ensina** o changeset a reconhecer o erro de violação de índice **se** ele acontecer no
+`Repo.insert`. O fluxo fica assim:
+
+```elixir
+case MeuApp.Repo.insert(changeset) do
+  {:ok, usuario} ->
+    # gravou
+  {:error, changeset_com_erro} ->
+    # se foi email duplicado, changeset_com_erro.errors trará:
+    # [email: {"has already been taken", ...}]
+end
+```
+
+A mesma ideia vale para chaves estrangeiras com `foreign_key_constraint`. Se um `Post`
+referencia um `:usuario_id` que **não existe**, o banco recusa a inserção (graças à chave
+estrangeira definida na migration), e a constraint transforma esse erro num erro de changeset:
+
+```elixir
+def changeset(post, params) do
+  post
+  |> cast(params, [:titulo, :usuario_id])
+  |> validate_required([:titulo, :usuario_id])
+  |> foreign_key_constraint(:usuario_id)
+end
+```
+
+:::note[`foreign_key_constraint` e `assoc_constraint`: primos]
+Existe uma variante muito comum: **`assoc_constraint/2`**. As duas capturam a **mesma** violação
+de chave estrangeira, mas você as nomeia de forma diferente:
+
+- **`foreign_key_constraint(:usuario_id)`** — recebe o nome da **coluna** de FK (`:usuario_id`).
+- **`assoc_constraint(:usuario)`** — recebe o nome da **associação** declarada no schema
+  (`belongs_to :usuario, ...`).
+
+Na prática, quando o schema tem a associação declarada, costuma-se usar `assoc_constraint(:usuario)`
+(mais legível, "garanta que o usuário existe"). Você vai ver exatamente isso no mini-projeto do
+módulo. As duas geram um erro de campo amigável quando o banco recusa um `usuario_id` inexistente.
+:::
+
+Em resumo:
+
+- **Validação** = regra checada **na aplicação**, em memória, antes do banco. Rápida e clara,
+  mas não enxerga concorrência nem o que já está gravado.
+- **Constraint** = regra garantida **pelo banco** (índice único, chave estrangeira). É a
+  única defesa confiável contra corridas e duplicidade. A função `*_constraint` só **traduz**
+  o erro do banco para o changeset; a regra de verdade nasce na **migration**.
+
+:::note
+Uma constraint **só** vira erro de changeset quando você chama `Repo.insert`/`Repo.update` —
+porque é aí que o banco é tocado. Por isso `changeset.valid?` pode ser `true` e a inserção
+**ainda assim** falhar por uma constraint. Os dois mecanismos são complementares, não
+substitutos.
+:::
+
+## 🧪 Experimente no IEx
+
+Você **não** precisa de banco para esta parte: o changeset valida em memória. Defina um
+schema mínimo num arquivo `usuario.exs` (com o `ecto` instalado) e rode `iex usuario.exs`, ou
+cole o módulo direto no IEx.
+
+```elixir
+# 1. Um changeset válido
+iex> import Ecto.Changeset
+Ecto.Changeset
+
+iex> params = %{"nome" => "Ana", "email" => "ana@exemplo.com", "idade" => "30"}
+%{"email" => "ana@exemplo.com", "idade" => "30", "nome" => "Ana"}
+
+iex> cs = MeuApp.Usuario.changeset(%MeuApp.Usuario{}, params)
+#Ecto.Changeset<action: nil, changes: %{nome: "Ana", email: "ana@exemplo.com", idade: 30}, errors: [], data: #MeuApp.Usuario<>, valid?: true>
+
+iex> cs.valid?
+true
+
+iex> cs.changes
+%{nome: "Ana", email: "ana@exemplo.com", idade: 30}
+
+# 2. O cast filtra campos não permitidos
+iex> cs2 = cast(%MeuApp.Usuario{}, %{"nome" => "Bia", "papel" => "admin"}, [:nome])
+#Ecto.Changeset<...>
+iex> cs2.changes
+%{nome: "Bia"}
+# => o "papel" sumiu: não estava na lista de campos permitidos
+
+# 3. Um changeset inválido: veja os erros
+iex> ruim = MeuApp.Usuario.changeset(%MeuApp.Usuario{}, %{"nome" => "A", "email" => "errado", "idade" => "10"})
+#Ecto.Changeset<...valid?: false>
+iex> ruim.valid?
+false
+iex> ruim.errors
+[
+  idade: {"must be greater than or equal to %{number}",
+          [validation: :number, kind: :greater_than_or_equal_to, number: 18]},
+  nome: {"should be at least %{count} character(s)",
+         [count: 2, validation: :length, kind: :min, type: :string]},
+  email: {"has invalid format", [validation: :format]}
+]
+
+# 4. Conversão de tipo que falha vira erro, não exceção
+iex> tipo = cast(%MeuApp.Usuario{}, %{"idade" => "trinta"}, [:idade])
+#Ecto.Changeset<...valid?: false>
+iex> tipo.errors
+[idade: {"is invalid", [type: :integer, validation: :cast]}]
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer o `cast` (ou esquecer um campo na lista).** Esta é, de longe, a pegadinha número um.
+Se um campo **não** estiver na lista de campos permitidos do `cast`, ele **nunca** vira uma
+mudança — silenciosamente. Você valida, insere, e o campo simplesmente **não aparece** no
+banco, sem nenhum erro avisando:
+
+```elixir
+# BUG: :idade não está na lista do cast
+%Usuario{}
+|> cast(params, [:nome, :email])      # :idade ficou de fora!
+|> validate_required([:nome, :idade]) # validate_required nem "vê" a idade
+# resultado: idade some, e o erro fica confuso
+```
+
+Quando um campo "não está sendo salvo" e nada explica, **confira a lista do `cast` primeiro**.
+:::
+
+Outros tropeços frequentes:
+
+- **Confundir validação com constraint.** Validar unicidade com um `validate_*` que consulta
+  o banco **não** protege contra inserções simultâneas — é uma corrida. Unicidade e chaves
+  estrangeiras pedem **constraint** (índice/FK na migration) + a função `*_constraint` no
+  changeset.
+- **Achar que `unique_constraint` consulta o banco no `cast`.** Não consulta. Ela só
+  **traduz** o erro do banco **quando** o `Repo.insert`/`Repo.update` acontece. Antes disso,
+  `valid?` pode ser `true` mesmo com um email duplicado.
+- **Esquecer a migration por trás da constraint.** `unique_constraint(:email)` sem um
+  `unique_index(:usuarios, [:email])` na migration **não faz nada** — não há regra no banco
+  para o erro acontecer. A constraint no changeset é só a "tradução" de uma regra que precisa
+  existir no banco.
+- **Validar antes de converter.** Sempre comece o pipeline pelo `cast`. As validações operam
+  sobre as **mudanças** que o `cast` produziu; sem ele, não há o que validar.
+
+## ✏️ Exercícios
+
+Você pode resolver tudo em memória, sem banco. Use o schema `MeuApp.Usuario` desta lição como
+base e tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Escreva uma chamada de `cast/3` que receba os parâmetros
+`%{"nome" => "Léo", "email" => "leo@x.com", "senha" => "123"}` e permita **apenas** os campos
+`:nome` e `:email`. Confirme, olhando `changeset.changes`, que o campo `"senha"` foi filtrado.
+
+**2. 🟢** A partir de um `cast` em `:nome` e `:email`, encadeie `validate_required` para exigir
+**os dois** campos. Mostre o valor de `changeset.valid?` quando os parâmetros forem
+`%{"nome" => "Ana"}` (sem email).
+
+**3. 🟡** Escreva uma função `changeset/2` para um schema `Produto` com os campos `:nome`
+(string) e `:preco` (integer, em centavos). Ela deve: converter os dois campos, exigir os
+dois, garantir que `:nome` tem entre 2 e 80 caracteres e que `:preco` é **maior que zero**.
+Mostre os erros para `%{"nome" => "X", "preco" => "0"}`.
+
+**4. 🟡** Adicione ao `Produto` do exercício 3 um campo `:categoria` (string) que só aceite
+`"livro"`, `"eletronico"` ou `"alimento"`. Use a validação adequada e mostre o erro para
+`%{"nome" => "Café", "preco" => "1500", "categoria" => "bebida"}`.
+
+**5. 🔴** Explique, em um parágrafo curto, por que `validate_format(:email, ~r/@/)` **não** é
+suficiente para garantir que cada email seja único no sistema, e descreva os **dois** passos
+necessários para garantir a unicidade de verdade (cite o nome da função de changeset e o que
+precisa existir na migration).
+
+**6. 🔴** Escreva um `registration_changeset/2` para um schema `Conta` com `email` (`:string`),
+`password_hash` (`:string`) e os campos **virtuais** `password` e `password_confirmation`. Ele
+deve: converter os três campos de entrada, exigir email e senha, garantir que a senha tem no
+mínimo 8 caracteres, conferir a **confirmação** da senha e, **se o changeset estiver válido**,
+gravar o hash em `:password_hash` com `put_change` (use uma função fictícia `gerar_hash/1` no
+lugar da lib de hashing). Por que checamos `valid?: true` antes de gerar o hash?
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+import Ecto.Changeset
+alias MeuApp.Usuario
+
+params = %{"nome" => "Léo", "email" => "leo@x.com", "senha" => "123"}
+cs = cast(%Usuario{}, params, [:nome, :email])
+
+cs.changes # => %{nome: "Léo", email: "leo@x.com"}
+# "senha" não está nas changes: foi filtrado por não estar na lista permitida.
+```
+
+**2.**
+
+```elixir
+cs =
+  %Usuario{}
+  |> cast(%{"nome" => "Ana"}, [:nome, :email])
+  |> validate_required([:nome, :email])
+
+cs.valid?  # => false
+cs.errors  # => [email: {"can't be blank", [validation: :required]}]
+```
+
+**3.**
+
+```elixir
+defmodule Produto do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "produtos" do
+    field :nome, :string
+    field :preco, :integer
+  end
+
+  def changeset(produto, params) do
+    produto
+    |> cast(params, [:nome, :preco])
+    |> validate_required([:nome, :preco])
+    |> validate_length(:nome, min: 2, max: 80)
+    |> validate_number(:preco, greater_than: 0)
+  end
+end
+
+cs = Produto.changeset(%Produto{}, %{"nome" => "X", "preco" => "0"})
+
+cs.valid?  # => false
+cs.errors
+# => [
+#   preco: {"must be greater than %{number}",
+#           [validation: :number, kind: :greater_than, number: 0]},
+#   nome:  {"should be at least %{count} character(s)",
+#           [count: 2, validation: :length, kind: :min, type: :string]}
+# ]
+```
+
+**4.**
+
+```elixir
+def changeset(produto, params) do
+  produto
+  |> cast(params, [:nome, :preco, :categoria])
+  |> validate_required([:nome, :preco])
+  |> validate_length(:nome, min: 2, max: 80)
+  |> validate_number(:preco, greater_than: 0)
+  |> validate_inclusion(:categoria, ["livro", "eletronico", "alimento"])
+end
+
+cs = Produto.changeset(%Produto{}, %{"nome" => "Café", "preco" => "1500", "categoria" => "bebida"})
+
+cs.valid?  # => false
+cs.errors
+# => [categoria: {"is invalid", [validation: :inclusion, enum: ["livro", "eletronico", "alimento"]]}]
+```
+
+(Lembre de incluir `field :categoria, :string` no schema do `Produto`.)
+
+**5.**
+
+`validate_format(:email, ~r/@/)` apenas verifica o **formato** do texto em memória — ele não
+sabe nada sobre o que já está gravado, e duas inserções simultâneas podem passar pela
+validação ao mesmo tempo e gravar o mesmo email (é uma **corrida**). Para garantir unicidade
+de verdade são necessários **dois passos**: (1) criar um **índice único** na migration, com
+`create unique_index(:usuarios, [:email])`, que faz o **banco** recusar duplicatas; e (2)
+adicionar `unique_constraint(:email)` no pipeline do changeset, que **traduz** o erro do banco
+para um erro de changeset amigável quando o `Repo.insert` falhar. A validação fica na
+aplicação; a garantia real fica no banco.
+
+**6.**
+
+```elixir
+defmodule Conta do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "contas" do
+    field :email, :string
+    field :password_hash, :string
+    field :password, :string, virtual: true
+    field :password_confirmation, :string, virtual: true
+    timestamps()
+  end
+
+  def registration_changeset(conta, params) do
+    conta
+    |> cast(params, [:email, :password, :password_confirmation])
+    |> validate_required([:email, :password])
+    |> validate_length(:password, min: 8)
+    |> validate_confirmation(:password)
+    |> maybe_put_hash()
+  end
+
+  defp maybe_put_hash(%Ecto.Changeset{valid?: true, changes: %{password: senha}} = changeset) do
+    put_change(changeset, :password_hash, gerar_hash(senha))
+  end
+
+  defp maybe_put_hash(changeset), do: changeset
+
+  # No mundo real: Bcrypt.hash_pwd_salt(senha) (lib bcrypt_elixir).
+  defp gerar_hash(senha), do: "hash:" <> senha
+end
+```
+
+Checamos `valid?: true` (e a presença de `:password` nas `changes`) **antes** de gerar o hash por
+dois motivos: (1) não faz sentido gastar processamento com o hash de uma senha que vai ser
+rejeitada de qualquer jeito; e (2) se a senha **não** veio nas mudanças (por exemplo, um update
+que não mexe na senha), não queremos sobrescrever o `password_hash` existente. O hash só é
+calculado quando há uma senha válida para transformar — e o `:password` em texto puro, por ser
+virtual, **nunca** chega ao banco.
+
+</details>
+
+## 📎 Resumo
+
+- Um **changeset** é um **dado** que carrega os valores originais, as **mudanças** propostas,
+  os **erros** e o `valid?` — você pode inspecioná-lo e compô-lo como qualquer valor.
+- **`cast/3`** filtra os campos para apenas os **permitidos** (protege contra _mass
+  assignment_) e **converte** os tipos conforme o schema.
+- As **validações** (`validate_required`, `validate_format`, `validate_length`,
+  `validate_number`, `validate_inclusion`, `validate_confirmation`) são funções que se
+  **encadeiam com `|>`** num **pipeline de changeset**, geralmente numa função `changeset/2`
+  dentro do schema. Para campos com valores fixos, `Ecto.Enum` é a alternativa moderna ao par
+  `:string` + `validate_inclusion`.
+- Para **transformar** dados no pipeline, use **`get_field`** (lê o valor efetivo) e
+  **`put_change`** (escreve uma mudança calculada por você) — é assim que se gera, por exemplo, o
+  **hash** de uma senha a partir de um campo **virtual**.
+- **Validação ≠ constraint**: validação roda **na aplicação**, em memória; **constraint** é
+  garantida pelo **banco** (índice único, chave estrangeira) e é a única defesa confiável
+  contra concorrência e duplicidade. `unique_constraint`, `foreign_key_constraint` e
+  `assoc_constraint` apenas **traduzem** o erro do banco em erro de changeset.
+- `unique_constraint` e `foreign_key_constraint` **não** consultam o banco no `cast` — elas
+  **traduzem** o erro do banco em erro de changeset **quando** `Repo.insert`/`Repo.update`
+  acontece. A regra de verdade nasce na **migration**.
+- Inspecione `changeset.valid?` e `changeset.errors` para entender o que passou e o que falhou.
+
+## ➡️ Próximos passos
+
+Já sabemos **descrever** e **validar** os dados que vão para o banco. Falta a outra metade:
+**buscá-los de volta** de forma expressiva e composável. Na próxima lição vamos montar
+consultas com a DSL de _queries_ do Ecto — filtrando, ordenando e selecionando exatamente o
+que precisamos.
+
+👉 [Queries](./queries)

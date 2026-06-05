@@ -1,0 +1,76 @@
+---
+sidebar_position: 1
+title: "Deploy & produção"
+description: "Visão geral: releases, configuração em runtime, Docker, migrations em produção e clustering."
+---
+
+# Deploy & produção
+
+Você já construiu a aplicação, escreveu testes, modelou os dados. Agora vem a pergunta que
+muda tudo: **como colocar isso de pé num servidor de produção, de forma segura e repetível?**
+Este módulo é sobre essa travessia — do `mix phx.server` rodando na sua máquina até uma
+aplicação empacotada, configurada por variáveis de ambiente, dentro de um contêiner, com
+o banco migrado e nós conversando entre si.
+
+A boa notícia é que o ecossistema Elixir/Phoenix tem um caminho bem trilhado para isso. Não
+precisa de um servidor de aplicação externo, nem de um interpretador instalado no servidor:
+um **release** já carrega tudo o que a aplicação precisa para rodar, a própria máquina
+virtual incluída.
+
+## 🎯 O que você vai aprender
+
+- O que é um **release** e por que ele é a forma idiomática de empacotar uma app Elixir para produção.
+- Como mover a configuração para **tempo de execução** (_runtime_) e lidar com **segredos** sem vazá-los.
+- Como **conteinerizar** a aplicação com Docker usando um build multi-estágio enxuto.
+- Como rodar **migrations em produção** com segurança, fora do ciclo de _request_.
+- Noções de **clustering**, _health checks_ e _deploy_ com **zero-downtime**.
+
+## 📖 Por que produção é diferente
+
+Na sua máquina, o Phoenix roda em modo de desenvolvimento: recompila a cada arquivo salvo,
+mostra erros detalhados na tela, recarrega o navegador sozinho. Tudo isso é ótimo para
+desenvolver — e **inadequado** para produção, onde você quer o oposto: código já compilado,
+arranque rápido, erros que vão para os logs (não para o usuário) e configuração que vem do
+ambiente, não de um arquivo versionado no repositório.
+
+Levar uma app para produção, na prática, é responder a um punhado de perguntas:
+
+- **Como empacotar** a aplicação para que ela rode sem depender da sua máquina? → _releases_.
+- **De onde vêm** a URL do banco, as chaves de API, o segredo de sessão? → _configuração em runtime e segredos_.
+- **Como entregar** esse pacote de forma reproduzível em qualquer servidor? → _Docker_.
+- **Quem aplica** as mudanças de esquema no banco, e quando? → _migrations em produção_.
+- **Como** a app se mantém de pé, conversa entre instâncias e sobe sem derrubar o serviço? → _clustering e saúde_.
+
+:::tip[Vindo de POO]
+Se você vem do mundo Java, um **release** é o parente mais próximo de um `.jar`/`.war`
+auto-contido — só que, em vez de exigir uma JVM instalada no servidor, ele **embute a
+própria máquina virtual** (a BEAM). No mundo Node, é como empacotar a aplicação **junto**
+com o runtime, em vez de pedir que o servidor tenha a versão certa do interpretador. O
+resultado é o mesmo objetivo: um artefato único, versionado, que roda igual em qualquer
+lugar.
+:::
+
+## 📖 O roteiro do módulo
+
+Cada lição cobre uma etapa dessa travessia, na ordem em que você as encontra na vida real:
+
+- **[Releases](./releases)** — empacotar a aplicação e a BEAM num artefato único com `mix release`, e os comandos de operação (`start`, `stop`, `remote`, `eval`).
+- **[Configuração em runtime e segredos](./config-runtime-segredos)** — `config/runtime.exs`, variáveis de ambiente e como nunca commitar uma senha por acidente.
+- **[Docker](./docker)** — um `Dockerfile` multi-estágio para gerar uma imagem pequena e segura, pronta para qualquer orquestrador.
+- **[Migrations em produção](./migrations-em-producao)** — aplicar mudanças de esquema com segurança, usando um módulo de release em vez de `mix ecto.migrate`.
+- **[Clustering e saúde](./clustering-e-saude)** — conectar nós com `libcluster`, expor _health checks_ e entender _deploy_ com zero-downtime.
+- **[Mini-projeto](./mini-projeto)** — juntar tudo: empacotar, conteinerizar e subir uma app de ponta a ponta.
+
+## 📌 Resumo
+
+- Produção exige o **oposto** do modo de desenvolvimento: código compilado, arranque rápido e configuração vinda do **ambiente**.
+- Um **release** empacota a aplicação **junto com a BEAM** num artefato auto-contido, sem dependências externas no servidor.
+- Os pilares deste módulo são **releases**, **configuração em runtime/segredos**, **Docker**, **migrations em produção** e **clustering/saúde**.
+- A ordem das lições segue o caminho real de um _deploy_: empacotar → configurar → conteinerizar → migrar → manter de pé.
+
+## ➡️ Próximos passos
+
+Vamos começar pela base de tudo: transformar o seu projeto Phoenix num artefato auto-contido,
+pronto para rodar em qualquer servidor sem depender da sua máquina.
+
+👉 [Releases](./releases)

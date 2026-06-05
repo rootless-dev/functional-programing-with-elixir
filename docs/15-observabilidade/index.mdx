@@ -1,0 +1,160 @@
+---
+sidebar_position: 1
+title: "Observabilidade"
+description: "Visão geral: logs, métricas e traces para enxergar o que acontece dentro do seu sistema em produção."
+---
+
+# Observabilidade
+
+Sua aplicação está rodando em produção, atendendo usuários de verdade. De repente alguém
+reclama que "o sistema está lento" — ou pior, que "deu erro". E agora? Sem as ferramentas
+certas, você fica no escuro, dando palpites. **Observabilidade** é justamente o conjunto de
+práticas que acende a luz: ela te permite enxergar o que está acontecendo **dentro** do seu
+sistema a partir do que ele emite para fora — e, com isso, **entender**, **depurar** e até
+**prever** problemas antes que o usuário os sinta.
+
+Este módulo monta essa caixa de ferramentas no contexto do Elixir e do Phoenix, do conceito
+até um mini-projeto que instrumenta uma aplicação de ponta a ponta. A boa notícia: a BEAM e
+o Phoenix já nascem profundamente instrumentados, então boa parte do caminho é **conectar**
+o que já existe, não construir do zero.
+
+## 🎯 O que você vai aprender
+
+- O que é **observabilidade** e por que ela é essencial em **produção** — não um luxo, mas a
+  diferença entre depurar com dados e adivinhar no escuro.
+- Os **três pilares** que sustentam tudo: **logs**, **métricas** e **traces** — o que cada um
+  responde e quando alcançar cada um.
+- O **leque de ferramentas** do ecossistema: o **Logger**, o **`:telemetry`** com o
+  **Telemetry.Metrics**, **Prometheus/Grafana**, o **Phoenix.LiveDashboard** e o
+  **OpenTelemetry**.
+- O **roteiro** do módulo, da primeira linha de log até tracing distribuído e um mini-projeto
+  que junta tudo.
+
+## 📖 Os três pilares: logs, métricas e traces
+
+Observabilidade costuma ser descrita por três tipos de sinal, cada um respondendo a uma
+pergunta diferente. Vale fixar essa distinção desde já, porque ela orienta o módulo inteiro.
+
+- **Logs** respondem **"o que aconteceu, e quando?"**. São registros textuais de eventos
+  discretos: uma requisição chegou, um job falhou, um usuário fez login. São o sinal mais
+  antigo e mais granular — ótimos para reconstruir a história de um caso específico, mas
+  difíceis de agregar para enxergar tendências.
+
+- **Métricas** respondem **"quanto, com que frequência, quão rápido?"**. São números agregados
+  ao longo do tempo: requisições por segundo, latência no percentil 95, uso de memória, tamanho
+  da fila. São baratas de armazenar e perfeitas para **dashboards** e **alertas** — mas, por
+  serem agregadas, perdem o detalhe de cada caso individual.
+
+- **Traces** respondem **"por onde passou e onde demorou?"**. Um trace acompanha uma única
+  requisição na sua jornada completa pelo sistema — pelo controller, pelo contexto, pelo banco,
+  por uma chamada HTTP a outro serviço — medindo quanto tempo cada etapa levou. É o sinal que
+  brilha em **sistemas distribuídos**, onde uma requisição atravessa vários serviços.
+
+Os três se complementam: a **métrica** te avisa que a latência subiu, o **trace** mostra
+**qual etapa** ficou lenta, e o **log** revela **o detalhe** do que deu errado naquela etapa.
+
+:::tip[Vindo de POO]
+Se você vem do mundo Java/.NET, provavelmente já cruzou com várias dessas peças, só que
+espalhadas em bibliotecas e SDKs separados: Logback ou Serilog para logs, Micrometer ou
+prometheus-client para métricas, e um agente de APM (New Relic, Datadog, Jaeger) para traces.
+
+No Elixir a base é mais unificada. Há uma biblioteca central de instrumentação — o
+**`:telemetry`** — sobre a qual quase todo o ecossistema (Phoenix, Ecto, Oban, Broadway)
+publica eventos no **mesmo formato**. Em vez de aprender o SDK de cada framework, você aprende
+**um** modelo de eventos e o conecta a vários destinos: um dashboard, o Prometheus, o
+OpenTelemetry. A instrumentação que em outras stacks exige _agents_ e configuração pesada,
+aqui costuma ser código Elixir explícito que você lê e controla.
+:::
+
+## 📖 Por que isso importa em produção
+
+Em desenvolvimento, quando algo quebra, você abre o depurador, coloca um `IO.inspect/1` e
+reproduz o problema. Em produção isso não funciona: você não controla o tráfego, não consegue
+"pausar" o sistema, e o bug muitas vezes só aparece sob carga real ou com dados que você não
+previu. Observabilidade é o que substitui o depurador nesse cenário — e ela serve a três
+propósitos que crescem em ambição:
+
+- **Entender** — ter uma visão clara do comportamento normal do sistema: quantas requisições
+  ele atende, quanto tempo levam, onde está o gargalo. Sem essa linha de base, você nem sabe
+  o que é "anormal".
+- **Depurar** — quando algo dá errado, conseguir ir do sintoma ("está lento") à causa ("aquela
+  query sem índice na rota de busca") **sem** precisar reproduzir o problema localmente.
+- **Prever** — perceber tendências antes que virem incidentes: a fila que cresce devagar, a
+  memória que sobe a cada deploy, a latência que piora com o número de usuários. Bons alertas
+  transformam um plantão de madrugada numa tarefa tranquila de horário comercial.
+
+## 📖 O leque de ferramentas
+
+Cada pilar tem uma ou mais ferramentas no ecossistema Elixir, e elas se encaixam em camadas —
+da emissão do sinal até a visualização e o alerta.
+
+- **Logger** — o módulo de **logging** que vem na biblioteca padrão do Elixir. É a porta de
+  entrada da observabilidade: estruturar bem seus logs, com **metadados** e níveis adequados,
+  é o primeiro passo e o de melhor custo-benefício. Cuida do pilar de **logs**.
+
+- **`:telemetry` + Telemetry.Metrics** — a fundação da instrumentação na BEAM. O **`:telemetry`**
+  é a biblioteca onde os frameworks **publicam eventos** (uma requisição terminou, uma query
+  rodou) e onde você **se inscreve** para reagir a eles. O **Telemetry.Metrics** usa esses
+  eventos para definir **métricas** de forma declarativa — sem acoplar seu código a um destino
+  específico.
+
+- **Prometheus / Grafana** — o par clássico para **métricas** em produção. O **Prometheus**
+  coleta e armazena séries temporais; o **Grafana** as transforma em **dashboards** e
+  **alertas**. No Elixir, a ponte costuma ser o `PromEx` ou o `TelemetryMetricsPrometheus`,
+  que expõem suas métricas Telemetry num formato que o Prometheus lê.
+
+- **Phoenix.LiveDashboard** — um **painel em tempo real**, embutido na sua app Phoenix, que
+  mostra processos, uso de memória, métricas Telemetry e consultas Ecto **sem** depender de
+  nenhuma infraestrutura externa. É a forma mais rápida de "ver" sua aplicação — perfeito para
+  desenvolvimento e para um diagnóstico rápido em produção.
+
+- **OpenTelemetry** — o padrão **aberto e neutro** para **traces** (e também métricas e logs).
+  Instrumentar com OpenTelemetry permite enviar seus traces para qualquer backend compatível
+  (Jaeger, Tempo, Datadog, Honeycomb) sem reescrever a instrumentação. É a peça que dá
+  **tracing distribuído** quando sua requisição cruza as fronteiras de vários serviços.
+
+A regra prática que vai se repetir: comece pelos **logs** bem feitos, ligue **métricas** via
+`:telemetry` e visualize no **LiveDashboard** ou no **Grafana**, e alcance o **OpenTelemetry**
+quando precisar seguir uma requisição através de sistemas distribuídos.
+
+## 🗺️ Roteiro do módulo
+
+Vamos do mais simples e imediato ao mais sofisticado: primeiro logs bem estruturados, depois a
+fundação de eventos com `:telemetry`, em seguida métricas exportadas e visualizadas, e por fim
+tracing distribuído — fechando com um mini-projeto que instrumenta uma aplicação inteira.
+
+- **[Logger](./logger)** — logging estruturado em Elixir: níveis, metadados, formatação e como
+  tirar o máximo do pilar de logs.
+- **[Telemetry](./telemetry)** — a biblioteca `:telemetry` como fundação: eventos, handlers e
+  spans, e como Phoenix, Ecto e Oban já a usam.
+- **[Métricas com Prometheus](./metricas-prometheus)** — definindo métricas com Telemetry.Metrics
+  e expondo-as para o Prometheus e o Grafana em dashboards e alertas.
+- **[Phoenix LiveDashboard](./live-dashboard)** — o painel em tempo real embutido na app para
+  enxergar processos, memória e métricas sem infraestrutura externa.
+- **[Tracing com OpenTelemetry](./tracing-opentelemetry)** — tracing distribuído com o padrão
+  aberto, seguindo uma requisição através de serviços.
+- **[Mini-projeto](./mini-projeto)** — juntando logs, métricas e traces para observar uma
+  aplicação Phoenix de ponta a ponta.
+
+## 📎 Resumo
+
+- **Observabilidade** é enxergar o que acontece **dentro** do sistema a partir do que ele emite
+  — para **entender**, **depurar** e **prever** problemas em produção.
+- Ela se apoia em **três pilares**: **logs** (o que aconteceu), **métricas** (quanto e quão
+  rápido) e **traces** (por onde passou e onde demorou) — que se complementam.
+- Em **produção** a observabilidade substitui o depurador: você não consegue pausar nem
+  reproduzir o sistema sob carga real, então depende dos sinais que ele emite.
+- O ecossistema oferece um leque em camadas: **Logger** (logs), **`:telemetry` +
+  Telemetry.Metrics** (a fundação de eventos e métricas), **Prometheus/Grafana** (métricas e
+  dashboards), **Phoenix.LiveDashboard** (painel em tempo real embutido) e **OpenTelemetry**
+  (tracing distribuído).
+- A BEAM e o Phoenix já vêm instrumentados via `:telemetry` — boa parte do trabalho é
+  **conectar** o que já existe, não construir do zero.
+
+## ➡️ Próximos passos
+
+Com o mapa do território em mãos, vamos começar pelo sinal mais fundamental e de melhor
+custo-benefício: os **logs**. Você vai ver como o Logger do Elixir transforma mensagens soltas
+em registros estruturados, com níveis e metadados, que de fato ajudam a depurar em produção.
+
+👉 [Logger](./logger)

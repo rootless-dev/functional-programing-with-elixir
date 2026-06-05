@@ -1,0 +1,262 @@
+---
+sidebar_position: 8
+title: "Segurança web (hardening)"
+description: "Além da autenticação: rate limiting, CORS, headers de segurança/CSP, defesa de mass-assignment e HTTPS."
+---
+
+# Segurança web (hardening)
+
+Autenticar e autorizar resolve "quem é você" e "o que você pode". Mas uma aplicação em
+produção precisa de uma camada a mais de defesas — contra abuso, requisições maliciosas e
+configurações inseguras. Esta lição reúne o **endurecimento** (_hardening_) essencial da
+camada web, com o que já vem no Phoenix e o que você adiciona com bibliotecas.
+
+## 🎯 O que você vai aprender
+
+- Limitar a taxa de requisições (**rate limiting**) para conter força bruta e abuso.
+- Configurar **CORS** quando sua API é consumida por outro domínio.
+- Aplicar **headers de segurança** e uma **Content-Security-Policy (CSP)**.
+- Por que `cast/3` é sua defesa contra **mass-assignment**.
+- Forçar **HTTPS/HSTS** em produção.
+
+## 📖 Rate limiting: conter abuso e força bruta
+
+Sem limite, um atacante pode tentar milhares de senhas por minuto na sua rota de login, ou
+sobrecarregar um endpoint caro. **Rate limiting** corta isso na raiz, recusando requisições
+acima de um teto por janela de tempo. Bibliotecas comuns: [`Hammer`](https://hexdocs.pm/hammer)
+e `PlugAttack`.
+
+Com Hammer, você define um _backend_ e checa o limite num plug:
+
+```elixir
+# mix.exs
+{:hammer, "~> 7.0"}
+```
+
+```elixir
+defmodule MeuAppWeb.Plugs.RateLimit do
+  import Plug.Conn
+  import Phoenix.Controller, only: [json: 2]
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    # chave por IP + rota; 5 tentativas a cada 60s
+    chave = "login:#{:inet.ntoa(conn.remote_ip)}"
+
+    case MeuApp.RateLimit.hit(chave, 60_000, 5) do
+      {:allow, _count} -> conn
+      {:deny, _limit} ->
+        conn
+        |> put_status(:too_many_requests)
+        |> json(%{error: "Muitas tentativas. Tente novamente em instantes."})
+        |> halt()
+    end
+  end
+end
+```
+
+Depois é só aplicar o plug **só onde importa** (login, recuperação de senha, endpoints
+caros), no pipeline ou direto no `scope` do router.
+
+:::tip[Vindo de POO]
+É o mesmo papel de um filtro/interceptor de _throttling_ (como `bucket4j` no Spring ou um
+_middleware_ de rate limit no Express). A diferença é que, na BEAM, o contador costuma viver
+em **ETS** (memória compartilhada e rápida) ou num processo dedicado — sem precisar de Redis
+para começar.
+:::
+
+## 📖 CORS: liberar (com cuidado) outros domínios
+
+O navegador bloqueia, por padrão, que um site em `app.exemplo.com` chame sua API em
+`api.exemplo.com` — a política de **mesma origem**. Se a sua API REST/GraphQL é consumida por
+um front-end em outro domínio, você precisa habilitar **CORS** explicitamente, com a lib
+[`corsica`](https://hexdocs.pm/corsica):
+
+```elixir
+# mix.exs
+{:corsica, "~> 2.1"}
+```
+
+```elixir
+# no endpoint, antes do router
+plug Corsica,
+  origins: ["https://app.exemplo.com"],
+  allow_headers: ["authorization", "content-type"],
+  allow_credentials: true
+```
+
+:::warning[Não use `origins: "*"` com credenciais]
+Liberar **qualquer** origem (`"*"`) é cômodo em testes, mas perigoso em produção — ainda mais
+junto de `allow_credentials: true` (que envia cookies/tokens). Liste apenas os domínios que
+você controla.
+:::
+
+## 📖 Headers de segurança e CSP
+
+Alguns cabeçalhos HTTP instruem o navegador a se proteger. O Phoenix já adiciona um conjunto
+básico no pipeline `:browser` com `plug :put_secure_browser_headers` (inclui
+`x-content-type-options`, `x-frame-options` contra _clickjacking_, etc.).
+
+O cabeçalho mais poderoso é a **Content-Security-Policy (CSP)**: ela diz de onde o navegador
+pode carregar scripts, estilos e imagens, neutralizando boa parte dos ataques de **XSS**. Você
+pode passá-la como argumento do próprio `put_secure_browser_headers`:
+
+```elixir
+# no pipeline :browser do router
+plug :put_secure_browser_headers, %{
+  "content-security-policy" =>
+    "default-src 'self'; img-src 'self' data:; style-src 'self'"
+}
+```
+
+Comece restritivo (`'self'`) e libere só o que a aplicação realmente usa. Uma CSP boa é a
+segunda linha de defesa contra XSS — a primeira é o **escape automático do HEEx**, que você
+viu no módulo de [views](/docs/phoenix-fundamentos).
+
+## 📖 Mass-assignment: `cast/3` é a sua whitelist
+
+Um erro clássico é construir um changeset com **todos** os params que vieram do cliente. Se um
+usuário mal-intencionado mandar `role=admin` ou `user_id=1` num formulário, e você não filtrar,
+ele pode **escalar privilégios** ou editar dados de outra pessoa. Isso é o ataque de
+**mass-assignment**.
+
+A defesa é o `cast/3` do Ecto: ele só aceita os campos que você **listar explicitamente**.
+
+```elixir
+def changeset(projeto, attrs) do
+  projeto
+  # SÓ estes campos são aceitos do cliente; role, user_id e cia ficam de fora.
+  |> cast(attrs, [:title, :description])
+  |> validate_required([:title])
+end
+```
+
+A regra de ouro: **nunca** confie em campos sensíveis (papel, dono, status de pagamento)
+vindos da requisição. Defina-os no servidor, a partir do `current_user` ou da lógica do
+contexto — não do `params`.
+
+:::tip[Vindo de POO]
+É exatamente o problema que frameworks OO resolvem com "strong parameters" (Rails) ou DTOs de
+entrada explícitos (Java/C#). Em Elixir, o `cast/3` é essa whitelist — e, como tudo é
+explícito, é difícil "esquecer" e expor um campo sem querer.
+:::
+
+## 📖 HTTPS e HSTS em produção
+
+Em produção, todo tráfego deve ser **HTTPS**. Além de servir por TLS, force o redirecionamento
+e ative o **HSTS** (que instrui o navegador a só usar HTTPS para o seu domínio) com
+`force_ssl` na config do endpoint:
+
+```elixir
+# config/runtime.exs (produção)
+config :meu_app, MeuAppWeb.Endpoint,
+  force_ssl: [hsts: true]
+```
+
+Combine com o terminador TLS da sua infra (load balancer, proxy) e nunca trafegue tokens/senhas
+em conexões não cifradas.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Rate limit no app todo, não nos pontos críticos.** Limitar o login e a recuperação de
+  senha é essencial; limitar tudo de forma agressiva atrapalha usuários legítimos. Aplique o
+  plug **onde** o risco está.
+- **`origins: "*"` em produção.** Veja o aviso acima — liste domínios explícitos.
+- **Confiar no front-end.** Validação no JavaScript melhora a experiência, mas **não é
+  segurança** — o servidor sempre revalida (`cast` + validações do changeset).
+- **CSP que quebra a página e é desligada.** Em vez de remover a CSP quando algo para de
+  carregar, ajuste-a para liberar **só** a origem específica que faltou.
+:::
+
+## ✏️ Exercícios
+
+**1. 🟢** Escreva um changeset de `User` que aceite do cliente apenas `:name` e `:email`,
+**rejeitando** qualquer tentativa de enviar `:role`. Mostre por que `cast/3` resolve isso.
+
+**2. 🟡** Esboce um plug `RateLimit` que permita **10** requisições por **minuto** por IP e
+devolva status `429` (`:too_many_requests`) quando estourar. Aplique-o apenas ao `scope` de
+login no router.
+
+**3. 🔴** Monte uma `Content-Security-Policy` para uma app que carrega scripts e estilos
+**apenas do próprio domínio**, imagens do próprio domínio **e** de `data:` (para ícones
+embutidos), e nada de `<iframe>`. Explique cada diretiva.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+def changeset(user, attrs) do
+  user
+  |> cast(attrs, [:name, :email]) # :role NÃO está na lista → é ignorado
+  |> validate_required([:name, :email])
+  |> unique_constraint(:email)
+end
+```
+
+Mesmo que o cliente envie `%{"name" => "Ana", "role" => "admin"}`, o `cast/3` só copia
+`:name` e `:email` para o changeset; `role` é descartado. O papel deve ser definido no
+servidor (ex.: `Ecto.Changeset.put_change(changeset, :role, :member)`), nunca pelo `params`.
+
+**2.**
+
+```elixir
+defmodule MeuAppWeb.Plugs.RateLimit do
+  import Plug.Conn
+  import Phoenix.Controller, only: [json: 2]
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    chave = "req:#{:inet.ntoa(conn.remote_ip)}"
+
+    case MeuApp.RateLimit.hit(chave, 60_000, 10) do
+      {:allow, _} -> conn
+      {:deny, _} ->
+        conn |> put_status(:too_many_requests) |> json(%{error: "rate limited"}) |> halt()
+    end
+  end
+end
+```
+
+```elixir
+# router.ex
+scope "/users", MeuAppWeb do
+  pipe_through [:browser, MeuAppWeb.Plugs.RateLimit]
+  post "/log-in", UserSessionController, :create
+end
+```
+
+**3.**
+
+```elixir
+plug :put_secure_browser_headers, %{
+  "content-security-policy" =>
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+}
+```
+
+- `default-src 'self'` — padrão para tudo que não for especificado: só o próprio domínio.
+- `script-src 'self'` / `style-src 'self'` — scripts e estilos só da própria origem (corta XSS via script externo).
+- `img-src 'self' data:` — imagens do domínio **e** URIs `data:` (ícones embutidos).
+- `frame-ancestors 'none'` — ninguém pode embutir sua página num `<iframe>` (anti-clickjacking).
+
+</details>
+
+## 📌 Resumo
+
+- **Rate limiting** (Hammer/PlugAttack) contém força bruta e abuso — aplique nos pontos críticos.
+- **CORS** (corsica) libera outros domínios de forma explícita; nunca `"*"` com credenciais em produção.
+- **Headers de segurança** vêm do `put_secure_browser_headers`; a **CSP** é sua segunda linha contra XSS.
+- **`cast/3`** é a whitelist que barra **mass-assignment** — campos sensíveis se definem no servidor.
+- Em produção, **`force_ssl`** com **HSTS** garante HTTPS de ponta a ponta.
+
+## ➡️ Próximos passos
+
+Com a segurança endurecida, é hora de juntar autenticação, autorização e proteção num app real,
+ponta a ponta.
+
+👉 [Mini-projeto: autenticação no TaskFlow](./mini-projeto)

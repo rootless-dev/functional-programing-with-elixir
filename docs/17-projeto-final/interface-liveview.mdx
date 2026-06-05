@@ -1,0 +1,535 @@
+---
+sidebar_position: 7
+title: "Interface LiveView"
+description: "O quadro interativo do TaskFlow: criar, mover e concluir tarefas em tempo real, sem JavaScript."
+---
+
+# Interface LiveView
+
+Até aqui o TaskFlow já tem domínio, banco, autenticação e uma API. Agora vamos construir a
+peça que o usuário de fato **toca**: o **quadro** (board) de um projeto, em
+`/projects/:id/board`. Um quadro estilo Kanban com três colunas — **A fazer**, **Fazendo**
+e **Feito** — onde dá para adicionar uma tarefa com validação ao vivo e movê-la de coluna
+com um clique. E o melhor: quando **outra** pessoa (ou a API, ou o GraphQL) mexe no projeto,
+a tela atualiza sozinha, sem ninguém apertar F5.
+
+Nada de teoria nova de LiveView aqui — o ciclo `mount`/`render`/`handle_event`,
+`assign`, streams e PubSub você já viu no módulo de [Phoenix LiveView](/docs/phoenix-liveview).
+Este capítulo **integra** tudo numa fatia real do TaskFlow.
+
+## 🎯 O que vamos construir
+
+- Um LiveView em `/projects/:id/board` que **lista as tarefas** do projeto agrupadas por
+  status (`:todo`, `:doing`, `:done`).
+- Um **formulário** para criar tarefa com **validação em tempo real** (`to_form` + changeset +
+  `phx-change`/`phx-submit`).
+- **Mudança de status** de uma tarefa com um clique (`phx-click`), respeitando as colunas.
+- **Streams** para renderizar e atualizar as listas sem segurar tudo na memória do socket.
+- Assinatura do tópico **PubSub** `"project:ID"` no `mount/3`, e **broadcast** nas operações,
+  para que mudanças feitas por **qualquer** porta de entrada apareçam ao vivo.
+
+```
+   API REST / GraphQL / outro usuário no board
+                    │  (cria ou move uma tarefa)
+                    ▼
+        TaskFlow.Projects  ──>  broadcast em "project:ID"
+                    │
+                    ▼
+        TaskFlow.PubSub  ──>  handle_info no BoardLive de TODO mundo conectado
+                    │
+                    ▼
+        stream_insert ──>  a coluna se atualiza na tela, sem reload
+```
+
+## 📖 Preparando o contexto para o tempo real
+
+O LiveView vai conversar **só** com o contexto `TaskFlow.Projects` — ele nunca toca no `Repo`
+direto, exatamente como no [mini-projeto do módulo 09](/docs/phoenix-fundamentos). A diferença
+é que agora as funções de escrita também **anunciam** a mudança no PubSub, para que toda tela
+aberta naquele projeto saiba.
+
+Primeiro, garanta que o `TaskFlow.PubSub` está na árvore de supervisão (o `mix phx.new` já o
+coloca em `application.ex`):
+
+```elixir
+# lib/task_flow/application.ex (trecho gerado pelo Phoenix)
+children = [
+  TaskFlowWeb.Telemetry,
+  TaskFlow.Repo,
+  {DNSCluster, query: Application.get_env(:task_flow, :dns_cluster_query) || :ignore},
+  {Phoenix.PubSub, name: TaskFlow.PubSub},
+  TaskFlowWeb.Endpoint
+  # ...
+]
+```
+
+Agora as funções do contexto. Vamos centralizar o **nome do tópico** e o **broadcast** em
+funções privadas, e fazer cada operação de escrita publicar um evento depois de salvar:
+
+```elixir
+# lib/task_flow/projects.ex (trecho)
+defmodule TaskFlow.Projects do
+  import Ecto.Query, warn: false
+
+  alias TaskFlow.Repo
+  alias TaskFlow.Projects.{Project, Task}
+
+  @doc "Lista as tarefas de um projeto, ordenadas por posição."
+  def list_tasks(%Project{} = project) do
+    Task
+    |> where(project_id: ^project.id)
+    |> order_by(asc: :position, asc: :id)
+    |> Repo.all()
+  end
+
+  @doc "Changeset em branco para o formulário de nova tarefa."
+  def change_task(%Task{} = task, attrs \\ %{}) do
+    Task.changeset(task, attrs)
+  end
+
+  @doc "Cria uma tarefa dentro de um projeto e anuncia no PubSub."
+  def create_task(%Project{} = project, attrs) do
+    %Task{}
+    |> Task.changeset(attrs)
+    |> Ecto.Changeset.put_assoc(:project, project)
+    |> Repo.insert()
+    |> broadcast(project.id, :task_created)
+  end
+
+  @doc "Atualiza o status de uma tarefa (:todo, :doing, :done) e anuncia no PubSub."
+  def update_task_status(%Task{} = task, status) do
+    task
+    |> Task.status_changeset(status)
+    |> Repo.update()
+    |> broadcast(task.project_id, :task_updated)
+  end
+
+  # --- PubSub ---
+
+  @doc "Inscreve o processo atual nas mudanças de um projeto."
+  def subscribe(project_id) do
+    Phoenix.PubSub.subscribe(TaskFlow.PubSub, topic(project_id))
+  end
+
+  defp topic(project_id), do: "project:#{project_id}"
+
+  # Recebe o resultado de Repo.insert/update e, em caso de sucesso, publica o evento.
+  # Repassa a tupla intacta para quem chamou (inclusive o {:error, changeset}).
+  defp broadcast({:ok, %Task{} = task} = result, project_id, event) do
+    Phoenix.PubSub.broadcast(TaskFlow.PubSub, topic(project_id), {event, task})
+    result
+  end
+
+  defp broadcast({:error, _changeset} = result, _project_id, _event), do: result
+end
+```
+
+Repare em três decisões importantes:
+
+- A função `broadcast/3` faz **pattern matching** no resultado de `Repo.insert/update`. No
+  `{:ok, task}` ela publica e devolve a tupla; no `{:error, changeset}` ela não publica nada e
+  só repassa o erro. É o velho `{:ok, _}` / `{:error, _}` de
+  [pattern matching](/docs/fundamentos-elixir) trabalhando a nosso favor — quem chama nem percebe
+  que houve um broadcast no meio.
+- O broadcast vai **depois** de gravar no banco. Só anunciamos o que de fato persistiu.
+- O **mesmo** broadcast acontece se a tarefa for criada pela API REST ou por uma mutation do
+  GraphQL — porque todas passam por `create_task/2`. É isso que faz o quadro reagir a mudanças
+  vindas de qualquer porta.
+
+:::note
+Esta `create_task/2` adiciona o **broadcast**. Nos próximos capítulos ela vai ganhar mais efeitos
+(enfileirar um job no [Oban](./jobs-e-notificacoes) e emitir [telemetria](./observabilidade)). A
+**versão final consolidada**, com todos os efeitos juntos, está no
+[capítulo de observabilidade](./observabilidade) — não misture cópias parciais de capítulos
+diferentes.
+:::
+
+:::tip[Vindo de POO]
+Em uma stack OO clássica você provavelmente publicaria o evento com um _event bus_ (um
+`ApplicationEventPublisher` no Spring, por exemplo) e um _listener_ anotado do outro lado. A
+ideia é a mesma: desacoplar quem causa a mudança de quem reage a ela. A diferença é que aqui o
+"barramento" é o `Phoenix.PubSub`, o "evento" é uma **tupla** comum (`{:task_created, task}`) e
+o "listener" é um processo (o LiveView) que vai receber a tupla na sua _mailbox_. Sem
+anotações, sem registro mágico: você assina um tópico e recebe mensagens.
+:::
+
+## 📖 A rota do board
+
+O quadro é um LiveView, então ele entra no router com `live/3`, dentro de um escopo
+**autenticado** (a sessão do `phx.gen.auth` precisa estar disponível para sabermos quem é o
+`current_user`). Abra o `router.ex`:
+
+```elixir
+# lib/task_flow_web/router.ex (trecho)
+scope "/", TaskFlowWeb do
+  pipe_through [:browser, :require_authenticated_user]
+
+  live_session :require_authenticated_user,
+    on_mount: [{TaskFlowWeb.UserAuth, :ensure_authenticated}] do
+    live "/projects", ProjectLive.Index, :index
+    live "/projects/:id/board", BoardLive, :show
+  end
+end
+```
+
+O `live_session` com `on_mount` garante que o `current_user` é carregado **antes** do `mount`
+do LiveView — então dentro do `BoardLive` podemos confiar em `socket.assigns.current_user`. O
+gerador `mix phx.gen.auth` já criou esse `on_mount` em `TaskFlowWeb.UserAuth`.
+
+## 📖 O LiveView do board: `mount`
+
+Vamos ao coração do capítulo. Crie `lib/task_flow_web/live/board_live.ex`. Começamos pelo
+`mount/3`, que precisa de quatro coisas: carregar o projeto **escopado pelo usuário**, assinar
+o PubSub (só quando o socket estiver conectado), preparar o formulário de nova tarefa e jogar
+as tarefas em **streams** separados por status.
+
+```elixir
+# lib/task_flow_web/live/board_live.ex
+defmodule TaskFlowWeb.BoardLive do
+  use TaskFlowWeb, :live_view
+
+  alias TaskFlow.Projects
+  alias TaskFlow.Projects.Task
+
+  @statuses [:todo, :doing, :done]
+
+  @impl true
+  def mount(%{"id" => id}, _session, socket) do
+    project = Projects.get_project!(socket.assigns.current_user, id)
+
+    if connected?(socket), do: Projects.subscribe(project.id)
+
+    tasks = Projects.list_tasks(project)
+
+    socket =
+      socket
+      |> assign(:project, project)
+      |> assign(:page_title, project.title)
+      |> assign(:form, to_form(Projects.change_task(%Task{})))
+      |> stream_tasks(tasks)
+
+    {:ok, socket}
+  end
+
+  # Cria um stream por status e insere cada tarefa no stream da sua coluna.
+  defp stream_tasks(socket, tasks) do
+    socket =
+      Enum.reduce(@statuses, socket, fn status, acc ->
+        stream(acc, stream_name(status), [])
+      end)
+
+    Enum.reduce(tasks, socket, fn task, acc ->
+      stream_insert(acc, stream_name(task.status), task)
+    end)
+  end
+
+  defp stream_name(status), do: :"tasks_#{status}"
+```
+
+Três pontos merecem atenção:
+
+- `Projects.get_project!(current_user, id)` é **escopado por usuário**: se o projeto não for do
+  usuário logado, ele levanta `Ecto.NoResultsError` (que vira 404). Ninguém abre o board de um
+  projeto alheio só trocando o id na URL.
+- `if connected?(socket), do: Projects.subscribe(project.id)` — o `mount` roda **duas vezes**:
+  uma no _render_ HTTP inicial (estático, `connected?` é `false`) e outra quando o WebSocket
+  conecta (`connected?` é `true`). Só assinamos no segundo, evitando uma assinatura órfã. Esse
+  detalhe você viu em [Phoenix LiveView](/docs/phoenix-liveview).
+- Temos **um stream por coluna** (`tasks_todo`, `tasks_doing`, `tasks_done`). Streams mantêm a
+  lista no DOM sem guardar todas as tarefas na memória do socket — ideal para listas que crescem.
+
+## 📖 O formulário com validação em tempo real
+
+Queremos que, ao digitar, o usuário veja na hora se o título está válido. Isso é o
+`phx-change`: a cada mudança no form, o LiveView recebe um evento, roda o changeset e devolve o
+form com (ou sem) erros. Adicione os dois handlers ao `BoardLive`:
+
+```elixir
+# lib/task_flow_web/live/board_live.ex (continua)
+
+  @impl true
+  def handle_event("validate", %{"task" => params}, socket) do
+    changeset =
+      %Task{}
+      |> Projects.change_task(params)
+      |> Map.put(:action, :validate)
+
+    {:noreply, assign(socket, :form, to_form(changeset))}
+  end
+
+  @impl true
+  def handle_event("save", %{"task" => params}, socket) do
+    case Projects.create_task(socket.assigns.project, params) do
+      {:ok, _task} ->
+        # Não inserimos no stream aqui: o broadcast volta via handle_info
+        # e a inserção acontece lá — para nós e para todo mundo, igual.
+        {:noreply, assign(socket, :form, to_form(Projects.change_task(%Task{})))}
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        {:noreply, assign(socket, :form, to_form(changeset))}
+    end
+  end
+```
+
+O detalhe fino do `"validate"` é o `Map.put(:action, :validate)`: sem uma `action`, o changeset
+não exibe erros (igual ao formulário clássico, que só mostra erro depois do submit). Marcando a
+`action` como `:validate`, forçamos o `<.input>` a renderizar as mensagens já durante a digitação.
+
+E repare no `"save"`: no sucesso, **não** chamamos `stream_insert` ali. Por quê? Porque
+`create_task/2` faz o broadcast, e nós mesmos estamos inscritos no tópico — então a inserção no
+stream vai acontecer no `handle_info`, do mesmo jeito que aconteceria para outro usuário. Um
+caminho só para todo mundo, sem código duplicado e sem o risco de inserir a tarefa **duas vezes**.
+
+:::tip[Vindo de POO]
+Esse "deixe o evento te avisar, mesmo da sua própria ação" costuma parecer estranho para quem
+vem de UIs imperativas, onde você atualiza a tela **logo após** a chamada que deu certo. Aqui a
+fonte da verdade é o **fluxo de eventos**: o board reage ao fato `{:task_created, task}`,
+independentemente de quem causou. O resultado é que a sua tela e a tela do colega seguem
+**exatamente** o mesmo caminho — menos casos especiais, menos bugs de "na minha máquina aparece,
+na dele não".
+:::
+
+## 📖 Mudar o status com um clique
+
+Cada tarefa terá botões para movê-la entre colunas. Um clique dispara `phx-click="move"` com o
+id da tarefa e o status de destino. O handler busca a tarefa, valida o destino e chama o
+contexto — que, de novo, faz o broadcast:
+
+```elixir
+# lib/task_flow_web/live/board_live.ex (continua)
+
+  @impl true
+  def handle_event("move", %{"id" => id, "status" => status}, socket)
+      when status in ~w(todo doing done) do
+    task = Projects.get_task!(socket.assigns.current_user, id)
+    {:ok, _task} = Projects.update_task_status(task, String.to_existing_atom(status))
+    {:noreply, socket}
+  end
+```
+
+Dois cuidados de borda:
+
+- A _guard_ `when status in ~w(todo doing done)` só deixa passar os três status válidos. Como o
+  valor vem do navegador, nunca confie nele cru — barre o que não reconhece.
+- `String.to_existing_atom/1` converte `"doing"` no átomo `:doing` **sem** criar átomos novos.
+  Usar `String.to_atom/1` com entrada do usuário é um risco de esgotar a tabela de átomos da VM;
+  `to_existing_atom` só funciona para átomos que já existem (e os nossos existem, porque o
+  `Ecto.Enum` do schema já os declarou).
+
+Note que `update_task_status/2` muda o `status` da tarefa, então no `handle_info` vamos
+**reinserir** a tarefa: o stream a remove da coluna antiga e a coloca na nova. Para isso
+funcionar, cada item do stream precisa de um **DOM id estável** — e é justamente o que o stream
+faz por padrão, usando o id do registro.
+
+## 📖 Recebendo os eventos do PubSub
+
+Agora o outro lado: o `handle_info`. Toda vez que **qualquer** processo publica em `"project:ID"`
+(o nosso save, o move, a API, o GraphQL), o `BoardLive` recebe a tupla na _mailbox_ e atualiza o
+stream certo. É aqui que a "mágica" do tempo real acontece — e é só pattern matching:
+
+```elixir
+# lib/task_flow_web/live/board_live.ex (continua)
+
+  @impl true
+  def handle_info({:task_created, task}, socket) do
+    {:noreply, stream_insert(socket, stream_name(task.status), task, at: 0)}
+  end
+
+  @impl true
+  def handle_info({:task_updated, task}, socket) do
+    # Remove a tarefa de TODAS as colunas e a reinsere na coluna do novo status.
+    socket =
+      Enum.reduce(@statuses, socket, fn status, acc ->
+        stream_delete_by_dom_id(acc, stream_name(status), "#{stream_name(status)}-#{task.id}")
+      end)
+
+    {:noreply, stream_insert(socket, stream_name(task.status), task)}
+  end
+end
+```
+
+- No `:task_created`, inserimos no topo (`at: 0`) da coluna correspondente. Como **nós** também
+  recebemos esse evento depois do nosso próprio `save`, a tarefa nova aparece para quem criou
+  **e** para todo mundo que está no board — pelo mesmo caminho.
+- No `:task_updated`, o status pode ter mudado de coluna. Como não sabemos a coluna antiga aqui,
+  removemos a tarefa de **todas** as colunas por `dom_id` e a reinserimos na coluna do status
+  atual. O `dom_id` padrão de um stream chamado `tasks_todo` com a tarefa de id `7` é
+  `tasks_todo-7` — o prefixo é o **nome completo do stream** seguido de hífen e o id. Como temos
+  um stream por coluna, montamos o `dom_id` com `"#{stream_name(status)}-#{task.id}"`, não
+  `"tasks-#{task.id}"`.
+
+:::tip[Vindo de POO]
+Aqui fica claro o modelo de atores do BEAM: o LiveView **é um processo** com uma _mailbox_, e
+`handle_info` é o tratador de mensagens dessa caixa. É bem o padrão de um `onMessage` de um ator
+(pense em Akka), mas embutido na própria framework de UI. Você não gerencia threads nem locks: o
+processo trata uma mensagem por vez, em ordem, e o estado (os assigns) é só dele. Concorrência
+sem dor de cabeça com sincronização.
+:::
+
+## 📖 O template HEEx do quadro
+
+Falta desenhar o quadro. Crie `lib/task_flow_web/live/board_live.html.heex`. Ele tem o
+formulário no topo e as três colunas lado a lado, cada uma ligada ao seu stream:
+
+```heex
+<.header>
+  {@project.title}
+  <:subtitle>Quadro de tarefas — atualiza em tempo real</:subtitle>
+</.header>
+
+<.form for={@form} id="task-form" phx-change="validate" phx-submit="save" class="mt-6 flex gap-2">
+  <div class="flex-1">
+    <.input field={@form[:title]} type="text" placeholder="Nova tarefa..." />
+  </div>
+  <.button phx-disable-with="Salvando...">Adicionar</.button>
+</.form>
+
+<div class="mt-8 grid grid-cols-1 gap-4 md:grid-cols-3">
+  <.column status={:todo} title="A fazer" stream={@streams.tasks_todo} />
+  <.column status={:doing} title="Fazendo" stream={@streams.tasks_doing} />
+  <.column status={:done} title="Feito" stream={@streams.tasks_done} />
+</div>
+```
+
+O `phx-change="validate"` dispara o handler a cada tecla; o `phx-submit="save"` ao enviar. O
+`phx-disable-with` desabilita o botão durante o salvamento — feedback grátis, sem JavaScript.
+
+Para não repetir o HTML das três colunas, vamos extrair um **function component** `column/1`,
+no próprio módulo do LiveView. Ele recebe o status, o título e o stream da coluna:
+
+```elixir
+# lib/task_flow_web/live/board_live.ex (adicione ao módulo, antes do mount)
+
+  attr :status, :atom, required: true
+  attr :title, :string, required: true
+  attr :stream, :any, required: true
+
+  def column(assigns) do
+    ~H"""
+    <section class="rounded-lg border border-zinc-200 bg-zinc-50 p-4">
+      <h2 class="mb-4 font-semibold text-zinc-700">{@title}</h2>
+
+      <div id={"col-#{@status}"} phx-update="stream" class="space-y-2">
+        <div
+          :for={{dom_id, task} <- @stream}
+          id={dom_id}
+          class="rounded-md border border-zinc-200 bg-white p-3 shadow-sm"
+        >
+          <p class="font-medium text-zinc-800">{task.title}</p>
+
+          <div class="mt-2 flex gap-2 text-xs">
+            <button
+              :if={@status != :todo}
+              phx-click="move"
+              phx-value-id={task.id}
+              phx-value-status="todo"
+              class="text-zinc-500 hover:text-zinc-800"
+            >
+              ◀ A fazer
+            </button>
+            <button
+              :if={@status != :doing}
+              phx-click="move"
+              phx-value-id={task.id}
+              phx-value-status="doing"
+              class="text-zinc-500 hover:text-zinc-800"
+            >
+              Fazendo
+            </button>
+            <button
+              :if={@status != :done}
+              phx-click="move"
+              phx-value-id={task.id}
+              phx-value-status="done"
+              class="text-green-600 hover:text-green-800"
+            >
+              Feito ▶
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+    """
+  end
+```
+
+O que faz esse template funcionar com streams:
+
+- O contêiner das tarefas tem `id={"col-#{@status}"}` **e** `phx-update="stream"`. Esse par é
+  obrigatório: o `phx-update="stream"` diz ao LiveView para aplicar `stream_insert`/`stream_delete`
+  só nos itens que mudaram, em vez de re-renderizar a lista inteira.
+- `:for={{dom_id, task} <- @stream}` desestrutura cada item do stream na tupla `{dom_id, task}`.
+  O `id={dom_id}` no elemento é o que permite o LiveView casar inserções e remoções com o nó
+  certo do DOM. Mais [pattern matching](/docs/fundamentos-elixir), agora no HEEx.
+- Cada botão usa `phx-click="move"` com `phx-value-id` e `phx-value-status` — esses viram as
+  chaves `"id"` e `"status"` no mapa que chega no `handle_event("move", ...)`. O `:if` esconde o
+  botão da coluna em que a tarefa já está.
+
+## ⚠️ Armadilhas
+
+:::warning
+**Esquecer o par `id` + `phx-update="stream"`.** Sem o `phx-update="stream"` no contêiner (ou
+sem um `id` único nele), os `stream_insert` simplesmente não aparecem na tela. E cada **item**
+do stream precisa do seu `id={dom_id}` — sem isso, o LiveView não sabe qual nó atualizar.
+:::
+
+Outros tropeços frequentes:
+
+- **Assinar o PubSub fora do `connected?`.** Se você chamar `Projects.subscribe/1` sem o
+  `if connected?(socket)`, o `mount` estático (HTTP) também assina — e esse processo morre logo
+  depois, deixando assinaturas e mensagens sem dono. Assine **só** quando conectado.
+- **Inserir no stream no `handle_event` _e_ no `handle_info`.** Como o contexto faz broadcast e
+  você está inscrito, fazer `stream_insert` nos dois lugares insere a tarefa **duas vezes** para
+  quem a criou. Escolha um caminho — neste capítulo, deixamos a inserção **só** no `handle_info`.
+- **Usar `String.to_atom/1` com o status vindo do clique.** Entrada do usuário virando átomo novo
+  é um vetor de _DoS_ (a tabela de átomos não é coletada pelo GC). Use `String.to_existing_atom/1`
+  e ainda assim valide com a _guard_ `when status in ~w(todo doing done)`.
+- **Esquecer o `Map.put(:action, :validate)` no `"validate"`.** Sem `action`, o changeset não
+  exibe erros, e o usuário digita sem nunca ver o aviso de "obrigatório". Marque a `action` para
+  ligar a validação ao vivo.
+- **Não escopar `get_project!` por usuário.** `get_project!(id)` (sem o `current_user`) deixaria
+  qualquer um abrir o board de qualquer projeto trocando o id na URL. Sempre escope a leitura
+  pelo dono.
+
+## 🧩 Desafios
+
+Estenda o quadro do TaskFlow com estas ideias — cada uma toca uma peça que você já tem:
+
+**1. 🟢 Contador por coluna.** Mostre, ao lado do título de cada coluna, quantas tarefas ela tem
+(ex.: "Fazendo (3)"). Dica: streams não sabem o tamanho da lista, então mantenha um contador por
+status nos assigns e atualize-o no `handle_info` de criação e de movimentação.
+
+**2. 🟡 Prazo e destaque de atraso.** A `Task` já tem `due_date`. Exiba a data no card e, quando
+ela for anterior a hoje e o status não for `:done`, pinte o card de vermelho. Dica: compare com
+`Date.utc_today/0` direto no HEEx, dentro de uma função auxiliar.
+
+**3. 🟡 Apagar tarefa.** Adicione um botão de excluir com `phx-click="delete"` e uma função
+`delete_task/1` no contexto que também faça broadcast (ex.: `{:task_deleted, task}`). No
+`handle_info` correspondente, use `stream_delete` para sumir o card em todas as telas abertas.
+
+**4. 🔴 Reordenar com posição.** A `Task` tem o campo `position`. Permita reordenar as tarefas
+dentro de uma coluna (por enquanto, com botões "subir/descer" — _drag and drop_ exige um _hook_
+de JS, assunto de um capítulo à parte). Atualize `position` no contexto e re-renderize a coluna
+ordenada por `position` no `handle_info`.
+
+## 📎 Resumo
+
+- Construímos o **board** do TaskFlow em `/projects/:id/board`: um LiveView que lista as tarefas
+  agrupadas por status em **três streams** (`:todo`, `:doing`, `:done`).
+- O **formulário** de nova tarefa usa `to_form` + changeset com `phx-change="validate"` (e
+  `Map.put(:action, :validate)`) para **validação em tempo real**, e `phx-submit="save"`.
+- Mover uma tarefa é um `phx-click="move"` com `phx-value-*`, protegido por _guard_ e
+  `String.to_existing_atom/1` — nunca confie no valor cru do navegador.
+- O **contexto** `TaskFlow.Projects` faz `broadcast` no tópico **`"project:ID"`** após cada
+  escrita; o LiveView **assina** esse tópico no `mount` (só com `connected?`) e reage no
+  `handle_info` com `stream_insert`/`stream_delete_by_dom_id`.
+- Como toda escrita passa pelo contexto, o board reage igual a mudanças vindas do **próprio
+  usuário, de outro usuário, da API REST ou do GraphQL** — um caminho só, sem duplicar inserções.
+
+## ➡️ Próximos passos
+
+O quadro já vive em tempo real para tarefas. O próximo passo é levar essa mesma reatividade para
+a **colaboração**: comentários por tarefa, saber **quem está olhando** o board agora (Presence) e
+amarrar de vez o Channel e o PubSub do projeto. Vamos abrir a conversa.
+
+👉 [Tempo real e comentários](./tempo-real-comentarios)

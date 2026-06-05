@@ -1,0 +1,459 @@
+---
+sidebar_position: 2
+title: "Introdução ao GraphQL e Absinthe"
+description: "GraphQL vs REST, e como configurar o Absinthe num projeto Phoenix com GraphiQL."
+---
+
+# Introdução ao GraphQL e Absinthe
+
+Até agora, quando expusemos dados pela web, pensamos em **rotas**: cada URL devolve um
+recurso, num formato fixo. O GraphQL vira essa ideia do avesso. Em vez de o **servidor**
+decidir o que cada endpoint retorna, é o **cliente** quem descreve exatamente os campos que
+quer — e recebe só isso, nada a mais, nada a menos. Nesta lição vamos entender o porquê e
+deixar um projeto Phoenix servindo GraphQL com a biblioteca **Absinthe**.
+
+## 🎯 O que você vai aprender
+
+- O que é **GraphQL** e qual problema ele resolve (**over-fetching** e **under-fetching**).
+- Como o GraphQL se compara ao **REST**: um endpoint, um **schema fortemente tipado**.
+- Como adicionar o **Absinthe** e o **Absinthe.Plug** ao seu projeto Phoenix.
+- Como **expor** o endpoint GraphQL no `router.ex` com `forward`.
+- Como habilitar a interface **GraphiQL** para explorar a API no navegador.
+
+## 📖 O problema: over-fetching e under-fetching
+
+Imagine uma tela de perfil que precisa apenas do **nome** e do **avatar** de um usuário.
+Numa API REST típica, você chama `GET /api/users/42` e recebe o objeto **inteiro**: nome,
+avatar, e-mail, telefone, data de cadastro, preferências... Você baixou dez campos para usar
+dois. Isso é **over-fetching**: trafegar dados que ninguém vai usar.
+
+O outro lado da moeda: a mesma tela quer mostrar os **três últimos posts** do usuário. Com
+REST, `GET /api/users/42` provavelmente **não** traz os posts, então você faz uma segunda
+chamada a `GET /api/users/42/posts`. Faltou dado na primeira resposta e você precisou de
+**outra** viagem ao servidor. Isso é **under-fetching**: a resposta veio incompleta para o
+que a tela precisa, gerando várias idas e voltas.
+
+O **GraphQL** ataca os dois de uma vez. Existe **um único endpoint** (geralmente
+`/api/graphql`), e o cliente manda uma **query** descrevendo a forma exata do dado que quer:
+
+```graphql
+query {
+  user(id: 42) {
+    name
+    avatarUrl
+    posts(last: 3) {
+      title
+    }
+  }
+}
+```
+
+A resposta tem **precisamente** esse formato — os campos que você pediu, aninhados como você
+pediu, em uma só requisição:
+
+```json
+{
+  "data": {
+    "user": {
+      "name": "Ana",
+      "avatarUrl": "https://...",
+      "posts": [
+        { "title": "Aprendendo Elixir" },
+        { "title": "Phoenix na prática" },
+        { "title": "GraphQL com Absinthe" }
+      ]
+    }
+  }
+}
+```
+
+Nada de campos sobrando, nada de segunda chamada. O cliente pediu, o servidor entregou
+exatamente aquilo.
+
+## 📖 GraphQL vs REST: um endpoint e um schema tipado
+
+Vale fixar as duas diferenças centrais:
+
+1. **Um endpoint, não muitos.** Em REST, cada recurso tem sua URL (`/users`, `/users/:id`,
+   `/users/:id/posts`...) e o **verbo HTTP** (GET, POST, PUT, DELETE) carrega a intenção. Em
+   GraphQL, há **um** endpoint e a intenção vive **dentro** da query: você lê com `query` e
+   altera com `mutation`.
+
+2. **Schema fortemente tipado.** Toda API GraphQL é descrita por um **schema**: quais tipos
+   existem (`User`, `Post`), quais campos cada tipo tem e de que tipo é cada campo
+   (`String`, `Int`, `Boolean`, listas, outros tipos...). Esse schema é a **fonte da
+   verdade**. O servidor **valida** cada query contra ele antes de executar: pedir um campo
+   que não existe, ou passar um argumento do tipo errado, é rejeitado na hora, com uma
+   mensagem clara. É como ter um contrato verificado automaticamente entre cliente e
+   servidor.
+
+:::tip[Vindo de POO]
+Se você vem de **Spring (Java)** ou **Rails (Ruby)**, está acostumado a controllers REST:
+uma classe por recurso, um método por rota (`show`, `index`, `create`), cada um devolvendo
+um JSON com a forma que **o servidor** decidiu. O cliente aceita o que vier.
+
+No mundo GraphQL existem equivalentes em quase toda stack — **graphql-java** /
+**Spring for GraphQL** no Java, **graphql-ruby** no Rails, **Apollo Server** no Node, e no
+front-end **Apollo Client** / **urql** com React. O **Absinthe** é o equivalente desse
+ecossistema **em Elixir**: a biblioteca que define o schema, valida as queries e resolve os
+campos. A grande virada mental é que o **schema** (não os controllers) passa a ser o centro:
+você descreve **tipos e campos**, e o cliente monta as consultas que precisar sobre eles.
+:::
+
+## 📖 Passo 1 — Adicionar as dependências
+
+GraphQL com Absinthe **pressupõe um projeto Phoenix**. Se você ainda não tem um, crie:
+
+```bash
+mix phx.new minha_api
+cd minha_api
+```
+
+:::note
+Para uma API "pura" (sem HTML/assets), você pode gerar com `mix phx.new minha_api --no-html
+--no-assets`. Para esta lição, qualquer projeto Phoenix 1.7+ serve — só vamos **acrescentar**
+um endpoint GraphQL ao lado do que já existe.
+:::
+
+Abra o `mix.exs` e acrescente o **Absinthe** (o núcleo, que define o schema) e o
+**Absinthe.Plug** (a ponte que conecta o schema ao Phoenix via um plug HTTP) na lista de
+`deps`:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:phoenix, "~> 1.7"},
+    {:phoenix_ecto, "~> 4.4"},
+    {:ecto_sql, "~> 3.10"},
+    {:postgrex, ">= 0.0.0"},
+    # ... demais deps do projeto ...
+
+    # GraphQL:
+    {:absinthe, "~> 1.7"},
+    {:absinthe_plug, "~> 1.5"}
+  ]
+end
+```
+
+Em seguida, baixe as dependências:
+
+```bash
+mix deps.get
+```
+
+:::note[Sobre a versão do Phoenix]
+A constraint `{:phoenix, "~> 1.7"}` aceita **qualquer** versão a partir de `1.7` e abaixo de
+`2.0` — ou seja, ela **já cobre o Phoenix 1.8**, que este curso também mira. Não é preciso
+trocar para `"~> 1.8"`: o operador `~>` em `~> 1.7` casa com `1.7.x`, `1.8.x` e seguintes.
+Rode `mix deps.update phoenix` para subir até a versão mais recente compatível quando quiser.
+:::
+
+O **Absinthe** é quem entende o DSL do schema e executa as queries; o **Absinthe.Plug** é
+quem recebe a requisição HTTP, extrai a query do corpo e devolve o JSON. Você precisa dos
+**dois** — guarde isso, porque esquecer o `absinthe_plug` é o erro de configuração mais
+comum (voltaremos a ele).
+
+## 📖 Passo 2 — Criar um schema mínimo
+
+O Absinthe usa um **DSL em Elixir** para descrever o schema. Vamos criar o arquivo
+`lib/minha_api_web/schema.ex` com um único campo de leitura, só para o servidor responder a
+**alguma** coisa:
+
+```elixir
+# lib/minha_api_web/schema.ex
+defmodule MinhaApiWeb.Schema do
+  use Absinthe.Schema
+
+  # O bloco `query` reúne os campos que o cliente pode LER.
+  query do
+    @desc "Uma saudação simples, para testar a API."
+    field :hello, :string do
+      resolve fn _parent, _args, _resolution ->
+        {:ok, "Olá, mundo GraphQL!"}
+      end
+    end
+  end
+end
+```
+
+Alguns pontos importantes desse arquivo:
+
+- `use Absinthe.Schema` traz o DSL (`query`, `field`, `resolve`, ...) e marca este módulo
+  como **o** schema da aplicação.
+- O bloco `query do ... end` declara o **tipo raiz de leitura**. Tudo que o cliente pode
+  consultar começa por aqui.
+- `field :hello, :string` diz: "existe um campo chamado `hello` que devolve uma `String`".
+  Esse tipo faz parte do **schema fortemente tipado** — o Absinthe vai cobrar que o resolver
+  realmente devolva uma string.
+- A função passada a `resolve` é o **resolver**: ela é chamada quando o campo é pedido e deve
+  devolver `{:ok, valor}` (ou `{:error, motivo}`). Repare no padrão `{:ok, _}` que você já
+  conhece de toda a linguagem.
+
+Detalharemos tipos, objetos, argumentos e resolvers na próxima lição. Por ora, este `hello`
+basta para colocar a API de pé.
+
+## 📖 Passo 3 — Expor o endpoint no router
+
+Agora conectamos o schema ao Phoenix. No `router.ex`, usamos `forward` para mandar **todo**
+o tráfego de um caminho (`/api/graphql`) para o plug do Absinthe, dizendo a ele **qual**
+schema usar:
+
+```elixir
+# lib/minha_api_web/router.ex
+defmodule MinhaApiWeb.Router do
+  use MinhaApiWeb, :router
+
+  pipeline :api do
+    plug :accepts, ["json"]
+  end
+
+  scope "/api" do
+    pipe_through :api
+
+    # O endpoint GraphQL em si:
+    forward "/graphql", Absinthe.Plug, schema: MinhaApiWeb.Schema
+
+    # A interface gráfica para explorar a API (só em desenvolvimento):
+    forward "/graphiql", Absinthe.Plug.GraphiQL,
+      schema: MinhaApiWeb.Schema,
+      interface: :playground
+  end
+end
+```
+
+O que está acontecendo aqui:
+
+- `forward "/graphql", Absinthe.Plug, schema: MinhaApiWeb.Schema` entrega **qualquer**
+  requisição em `/api/graphql` ao `Absinthe.Plug`, que lê a query do corpo, valida contra o
+  `MinhaApiWeb.Schema` e responde JSON. Diferente de uma rota REST, **não** há uma rota por
+  recurso: é **um** ponto de entrada para tudo.
+- O segundo `forward` monta o **GraphiQL** em `/api/graphiql`. É uma página web interativa
+  onde você escreve queries, navega pela documentação do schema e vê as respostas — perfeita
+  para explorar a API enquanto desenvolve. A opção `interface: :playground` usa a variante
+  mais moderna; você também pode usar `:simple` ou `:advanced`.
+
+:::tip[Vindo de POO]
+Se você já usou o **Swagger UI** (Spring) ou ferramentas como **Postman/Insomnia** para
+bater em endpoints REST, o **GraphiQL** cumpre um papel parecido — mas com um superpoder:
+como o schema é tipado e autodescrito, o GraphiQL oferece **autocompletar** e a
+**documentação do schema embutida**. Você descobre os campos disponíveis enquanto digita,
+sem precisar de uma documentação separada. O schema **é** a documentação.
+:::
+
+## 📖 Na prática: subir o servidor e rodar a primeira query
+
+Com tudo no lugar, suba o servidor:
+
+```bash
+mix phx.server
+```
+
+Abra o navegador em `http://localhost:4000/api/graphiql`. Na página do GraphiQL, escreva a
+query abaixo no painel da esquerda e execute (botão de play, ou `Ctrl+Enter`):
+
+```graphql
+query {
+  hello
+}
+```
+
+Você deve ver, no painel da direita:
+
+```json
+{
+  "data": {
+    "hello": "Olá, mundo GraphQL!"
+  }
+}
+```
+
+Se preferir testar pela linha de comando, o mesmo endpoint responde a um `POST` com a query
+no corpo JSON:
+
+```bash
+curl -X POST http://localhost:4000/api/graphql \
+  -H "Content-Type: application/json" \
+  -d '{"query": "{ hello }"}'
+```
+
+```json
+{"data":{"hello":"Olá, mundo GraphQL!"}}
+```
+
+Pronto: você tem um endpoint GraphQL único, tipado e explorável. A partir daqui é só
+**crescer o schema**.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer o `absinthe_plug`.** Adicionar só `{:absinthe, "~> 1.7"}` define o schema, mas
+**não** dá ao Phoenix como receber requisições HTTP de GraphQL. Sem o `absinthe_plug`, o
+`forward` para `Absinthe.Plug` quebra com algo como:
+
+```bash
+** (UndefinedFunctionError) function Absinthe.Plug.init/1 is undefined
+(module Absinthe.Plug is not available)
+```
+
+Acrescente `{:absinthe_plug, "~> 1.5"}` às `deps`, rode `mix deps.get` e reinicie o servidor.
+:::
+
+Outros tropeços frequentes:
+
+- **Schema não referenciado (ou nome errado).** O `forward` precisa apontar para o **módulo
+  exato** do schema. Se você escreve `schema: MinhaApiWeb.Schema` mas o módulo se chama
+  `MinhaApiWeb.GraphqlSchema`, o Phoenix levanta um erro de módulo indefinido. Confira que o
+  nome no `router.ex` casa **exatamente** com o `defmodule` do arquivo de schema.
+- **`query` vazio.** Todo schema Absinthe precisa de pelo menos **um** `field` dentro do
+  bloco `query`. Um `query do end` vazio faz o schema falhar na compilação. Comece sempre com
+  um campo simples, como o `hello`, para validar a configuração antes de modelar tipos de
+  verdade.
+- **Pôr o GraphiQL em produção sem querer.** A interface gráfica é ótima em
+  desenvolvimento, mas expor todo o schema publicamente nem sempre é desejável. Você pode
+  montar o `forward "/graphiql", ...` apenas em ambiente de dev (por exemplo, dentro de um
+  `if Application.compile_env(:minha_api, :dev_routes) do ... end` no router).
+- **Confundir `/api/graphql` com `/api/graphiql`.** Uma letra de diferença: `graphql` é o
+  endpoint que o **código cliente** consome; `graphiql` é a **página web** para você
+  explorar. Errar a URL costuma resultar em 404.
+
+## ✏️ Exercícios
+
+Estes exercícios são **conceituais e de setup** — você consolida a ideia e a configuração.
+
+**1. 🟢** Explique, em uma ou duas frases, a diferença entre **over-fetching** e
+**under-fetching**, e diga como o GraphQL resolve **cada** um.
+
+**2. 🟢** No `router.ex`, qual é a diferença de papel entre os dois `forward` abaixo? Por que
+você usaria os dois?
+
+```elixir
+forward "/graphql", Absinthe.Plug, schema: MinhaApiWeb.Schema
+forward "/graphiql", Absinthe.Plug.GraphiQL, schema: MinhaApiWeb.Schema, interface: :playground
+```
+
+**3. 🟡** Liste as **duas** dependências necessárias para usar Absinthe num projeto Phoenix e
+explique, com suas palavras, a função de **cada uma**. O que acontece se você adicionar
+apenas a primeira?
+
+**4. 🟡** Escreva um schema mínimo com **dois** campos de leitura: `ping`, que devolve a
+string `"pong"`, e `answer`, que devolve o inteiro `42`. (Dica: o tipo inteiro no Absinthe é
+`:integer`.)
+
+**5. 🔴** Em uma API REST, montar a tela de perfil descrita no início desta lição (nome +
+avatar + 3 últimos posts) costuma exigir **duas** requisições (`GET /users/42` e
+`GET /users/42/posts`). Escreva a **query GraphQL** que traria exatamente esses dados em
+**uma única** requisição, e explique por que, do ponto de vista do servidor, ele entrega
+**só** os campos pedidos.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** **Over-fetching** é quando a resposta traz **mais** dados do que a tela precisa (você
+baixa um objeto inteiro para usar dois campos). **Under-fetching** é quando a resposta traz
+**menos** do que a tela precisa, forçando **outra** requisição (faltou um dado relacionado).
+O GraphQL resolve o over-fetching deixando o **cliente listar exatamente os campos** que
+quer; e resolve o under-fetching permitindo **pedir dados aninhados** (relacionamentos) na
+**mesma** query, eliminando idas extras ao servidor.
+
+**2.** O primeiro `forward` monta o **endpoint GraphQL de verdade** em `/api/graphql`: é o
+que o **código cliente** consome para enviar queries e mutations e receber JSON. O segundo
+monta a **interface GraphiQL** em `/api/graphiql`: uma página web interativa para **você**
+explorar o schema, escrever queries com autocompletar e ler a documentação. Você usa os dois
+porque eles servem públicos diferentes — máquinas (clientes) no primeiro, humanos
+(desenvolvedores) no segundo.
+
+**3.** As dependências são `{:absinthe, "~> 1.7"}` e `{:absinthe_plug, "~> 1.5"}`. O
+**`absinthe`** é o núcleo: fornece o DSL do schema (`query`, `field`, `resolve`...), valida
+as queries contra o schema tipado e as executa. O **`absinthe_plug`** é a ponte HTTP: um plug
+que recebe a requisição no Phoenix, extrai a query do corpo e devolve a resposta JSON. Se
+você adicionar **apenas** o `absinthe`, o schema existe, mas não há como recebê-lo via HTTP —
+o `forward "/graphql", Absinthe.Plug, ...` quebra porque o módulo `Absinthe.Plug` não está
+disponível.
+
+**4.**
+
+```elixir
+defmodule MinhaApiWeb.Schema do
+  use Absinthe.Schema
+
+  query do
+    field :ping, :string do
+      resolve fn _parent, _args, _resolution ->
+        {:ok, "pong"}
+      end
+    end
+
+    field :answer, :integer do
+      resolve fn _parent, _args, _resolution ->
+        {:ok, 42}
+      end
+    end
+  end
+end
+```
+
+Testando no GraphiQL:
+
+```graphql
+query {
+  ping
+  answer
+}
+```
+
+```json
+{
+  "data": {
+    "ping": "pong",
+    "answer": 42
+  }
+}
+```
+
+**5.** A query traz tudo de uma vez, aninhando os posts dentro do usuário:
+
+```graphql
+query {
+  user(id: 42) {
+    name
+    avatarUrl
+    posts(last: 3) {
+      title
+    }
+  }
+}
+```
+
+O servidor entrega **só** esses campos porque o GraphQL é **dirigido pela query**: o resolver
+de cada campo (`name`, `avatarUrl`, `posts`, `title`) só é executado se aquele campo
+**aparecer** na consulta. Campos que o cliente não pediu (e-mail, telefone, etc.) não são nem
+resolvidos nem incluídos na resposta. E como `posts` é um campo aninhado do tipo `User`, os
+dados relacionados vêm na **mesma** requisição — sem a segunda viagem que o REST exigiria.
+
+</details>
+
+## 📎 Resumo
+
+- **GraphQL** expõe **um único endpoint** onde o **cliente** descreve a forma exata do dado
+  que quer e recebe **só** isso — combatendo **over-fetching** e **under-fetching**.
+- Diferente do REST (uma URL por recurso, verbo HTTP carregando a intenção), o GraphQL tem um
+  **schema fortemente tipado** como fonte da verdade, e cada query é **validada** contra ele.
+- O **Absinthe** é a biblioteca de GraphQL do Elixir; o **Absinthe.Plug** é a ponte HTTP que
+  o liga ao Phoenix. Você precisa das **duas** deps: `{:absinthe, ...}` e
+  `{:absinthe_plug, ...}`.
+- O schema vive num módulo com `use Absinthe.Schema`, dentro de um bloco `query do ... end`,
+  e cada `field` tem um **resolver** que devolve `{:ok, valor}`.
+- No `router.ex`, `forward "/api/graphql", Absinthe.Plug, schema: ...` expõe o endpoint, e
+  `forward "/api/graphiql", Absinthe.Plug.GraphiQL, ...` habilita a interface **GraphiQL**
+  para explorar a API.
+- Erros clássicos de setup: **esquecer o `absinthe_plug`** e **referenciar o schema com nome
+  errado**.
+
+## ➡️ Próximos passos
+
+Já temos a API de pé respondendo a uma query simples. Agora vamos modelar dados de verdade:
+**objetos**, **campos com argumentos**, **listas** e os **tipos escalares** do Absinthe — a
+base de qualquer schema sério.
+
+👉 [Schema e tipos](./schema-e-tipos)

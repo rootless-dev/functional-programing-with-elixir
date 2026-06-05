@@ -1,0 +1,554 @@
+---
+sidebar_position: 6
+title: "Clustering e saúde"
+description: "Conectar vários nós da BEAM, fazer health checks e mirar deploys com zero downtime."
+---
+
+# Clustering e saúde
+
+Até aqui a sua aplicação rodava como **um** nó, sozinho, numa máquina. Mas produção raramente
+é assim: você quer **várias** instâncias rodando ao mesmo tempo — para aguentar mais tráfego e
+para sobreviver à queda de uma delas. Esta lição é sobre como esses nós **se enxergam** (clustering),
+como o orquestrador sabe se cada um está **vivo e pronto** (_health checks_), e como trocar a versão
+da app **sem derrubar** o serviço (_zero-downtime_).
+
+Esta é uma lição mais **conceitual** e ilustrativa: o foco é entender as ideias e ver os trechos
+de configuração no lugar certo. Rodar de verdade exige uma infraestrutura (Kubernetes, ou várias
+VMs) que está fora do escopo aqui.
+
+## 🎯 O que você vai aprender
+
+- O que é o **clustering da BEAM** (a _Erlang distribution_) e por que ele é diferente de "vários processos isolados".
+- Como a lib **`libcluster`** automatiza a formação do cluster, com estratégias **Gossip**, **Kubernetes** e **DNS**.
+- O que o clustering **habilita**: PubSub distribuído, `Phoenix.Presence` e processos globais com **Horde**.
+- Como expor **health checks** (_liveness_ e _readiness_) para o orquestrador.
+- Noções de **zero-downtime** (_rolling deploys_) e **graceful shutdown**.
+
+## 📖 O que é clustering na BEAM
+
+Cada instância da sua aplicação roda numa **máquina virtual** — a BEAM. Quando você dá um nome
+a essa VM e a conecta a outras, elas formam um **cluster**: um conjunto de **nós** (_nodes_) que
+conseguem **conversar entre si** como se fossem um sistema só. Um processo num nó pode mandar
+mensagem para um processo em **outro** nó usando a mesma sintaxe de sempre — a BEAM cuida da rede
+por baixo.
+
+Para um nó participar de um cluster, ele precisa de **duas** coisas: um **nome** e um **cookie**
+(um segredo compartilhado que autoriza a conexão).
+
+```bash
+# Sobe duas BEAMs nomeadas, no mesmo cookie, em terminais diferentes:
+iex --sname no_a --cookie segredo_do_cluster
+iex --sname no_b --cookie segredo_do_cluster
+```
+
+Com as duas no ar, dá para conectá-las **à mão** e provar que elas se enxergam:
+
+```elixir
+# No terminal do no_a:
+Node.connect(:"no_b@seu-hostname")  # => true
+Node.list()                          # => [:"no_b@seu-hostname"]
+
+# A partir do no_a, executar uma função LÁ no no_b:
+Node.spawn(:"no_b@seu-hostname", fn -> IO.puts("Olá do #{Node.self()}!") end)
+# A saída "Olá do no_b@..." aparece no terminal do no_b.
+```
+
+Repare no detalhe importante: você **não** abriu socket, não serializou JSON, não montou um
+endpoint HTTP. Mandar trabalho para outro nó é tão simples quanto `spawn` local. **É isso** que
+torna a BEAM especial para sistemas distribuídos.
+
+:::tip[Vindo de POO]
+Num stack tradicional (Java, Node, .NET), "escalar horizontalmente" costuma significar subir
+instâncias **completamente isoladas** que só se falam através de algo **externo**: um Redis para
+cache compartilhado, um RabbitMQ/Kafka para mensagens, um balanceador na frente. Cada instância é
+uma ilha; a coordenação mora **fora** do processo.
+
+Na BEAM, os nós formam **um tecido** distribuído nativamente: enviar mensagem entre máquinas usa o
+mesmo `send`/`spawn` de sempre. Você ainda usa banco e fila para o que **precisa** ser durável, mas
+muita coordenação efêmera (quem está online, broadcast de eventos, registro de processos) acontece
+**dentro** da própria plataforma, sem infraestrutura extra.
+:::
+
+## 📖 `libcluster`: formar o cluster automaticamente
+
+Conectar nós **na mão** com `Node.connect/1` não escala: em produção, instâncias sobem e descem o
+tempo todo, e os endereços mudam. A lib **`libcluster`** resolve isso descobrindo os nós e mantendo
+o cluster formado **sozinha**, segundo uma **estratégia** que você escolhe conforme o ambiente.
+
+Primeiro, a dependência no `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    # ... suas outras dependências
+    {:libcluster, "~> 3.5"}
+  ]
+end
+```
+
+Depois, você configura a **topologia** e sobe o supervisor do `libcluster` na árvore de supervisão
+da aplicação. A topologia descreve **como** os nós se encontram.
+
+### Estratégia Gossip (rede local / desenvolvimento)
+
+A estratégia **Gossip** usa _multicast_ UDP: cada nó "grita" na rede local e escuta os outros. É
+ótima para experimentar localmente ou em redes pequenas e planas, mas **não** funciona na maioria
+das nuvens (que bloqueiam multicast).
+
+```elixir
+# config/runtime.exs
+config :libcluster,
+  topologies: [
+    local: [
+      strategy: Cluster.Strategy.Gossip
+    ]
+  ]
+```
+
+### Estratégia Kubernetes (produção em K8s)
+
+Em Kubernetes, os nós são descobertos consultando a **API do cluster**: o `libcluster` pergunta
+"quais _pods_ desta aplicação existem?" e conecta a BEAM a cada um. A forma mais robusta usa um
+**Headless Service** e DNS interno.
+
+```elixir
+# config/runtime.exs
+config :libcluster,
+  topologies: [
+    k8s: [
+      strategy: Cluster.Strategy.Kubernetes,
+      config: [
+        mode: :dns,
+        kubernetes_service_name: "taskflow-headless",
+        kubernetes_selector: "app=taskflow",
+        kubernetes_node_basename: "taskflow",
+        polling_interval: 10_000
+      ]
+    ]
+  ]
+```
+
+### Estratégia DNS (plataformas como Fly.io, ou fora do K8s)
+
+A estratégia **DNS** resolve um nome para uma lista de IPs e conecta a todos. É a base de como
+plataformas como Fly.io formam o cluster.
+
+```elixir
+# config/runtime.exs
+config :libcluster,
+  topologies: [
+    dns: [
+      strategy: Cluster.Strategy.DNSPoll,
+      config: [
+        query: "taskflow.internal",
+        node_basename: "taskflow",
+        polling_interval: 5_000
+      ]
+    ]
+  ]
+```
+
+:::note[`dns_cluster` x `libcluster`: qual usar?]
+Se você abriu o `config/runtime.exs` de um projeto Phoenix novo (1.7.7+ ou 1.8), pode ter visto uma
+linha como `config :minha_app, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")`. Ela **não**
+é do `libcluster` — vem da lib **`dns_cluster`**, que o gerador do Phoenix já inclui por padrão.
+
+São **duas formas** de fazer a mesma coisa (formar o cluster), não duas que você precisa combinar:
+
+- **`dns_cluster`** é o caminho **mínimo**: uma única estratégia (clustering por **DNS**), zero
+  configuração além da variável `DNS_CLUSTER_QUERY`. Se essa variável não vier, ele simplesmente
+  **não faz nada** — por isso a linha pode ficar lá sem efeito até você definir o valor no deploy.
+- **`libcluster`** é o caminho **completo**: várias estratégias (Gossip, Kubernetes, DNS, etc.) e
+  mais opções de ajuste.
+
+A regra prática: se o seu deploy expõe os nós por um **nome DNS** que resolve para vários IPs (como
+Fly.io ou um _headless service_ no K8s), o `dns_cluster` que já vem no projeto **basta** — é só
+definir `DNS_CLUSTER_QUERY`. Você só troca para o `libcluster` quando precisa de outra estratégia
+(Gossip local, descoberta via API do Kubernetes) ou de um controle mais fino. **Não** use os dois ao
+mesmo tempo para a mesma topologia.
+:::
+
+### Plugando na árvore de supervisão
+
+Independente da estratégia, você lê a topologia da config e adiciona o supervisor do `libcluster`
+no `application.ex`:
+
+```elixir
+# lib/taskflow/application.ex
+defmodule Taskflow.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    topologies = Application.get_env(:libcluster, :topologies, [])
+
+    children = [
+      # Cluster.Supervisor cuida de formar e manter o cluster.
+      {Cluster.Supervisor, [topologies, [name: Taskflow.ClusterSupervisor]]},
+      Taskflow.Repo,
+      TaskflowWeb.Endpoint
+      # ... o resto da sua árvore
+    ]
+
+    opts = [strategy: :one_for_one, name: Taskflow.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Com isso pronto, basta subir várias instâncias do **release** (cada uma com nome e cookie corretos)
+que elas se encontram e formam o cluster sozinhas. Mas **de onde** saem, na prática, esse nome e
+esse cookie num deploy conteinerizado?
+
+#### De onde vêm o nome e o cookie do nó
+
+Num release, duas variáveis de ambiente controlam isso:
+
+- **`RELEASE_NODE`** — o **nome** do nó (o que aparece em `Node.self()`). Precisa ser **único** por
+  instância e **resolver na rede** para os outros nós encontrarem este. Em contêineres, o truque
+  comum é montá-lo a partir do IP do próprio contêiner.
+- **`RELEASE_COOKIE`** — o **cookie** (segredo compartilhado). Tem que ser **idêntico** em todos os
+  nós que vão formar o mesmo cluster.
+
+O lugar idiomático de defini-las é o `rel/env.sh.eex` — um script gerado por `mix release.init` (ou
+pelo `mix phx.gen.release`) que o release executa **antes** de subir a BEAM. Você descomenta e ajusta
+as linhas relevantes:
+
+```bash
+# rel/env.sh.eex — executado no arranque do release, ANTES da BEAM subir.
+# O nome do nó usa o IP do contêiner; o cookie vem do ambiente (um segredo, como os outros).
+export RELEASE_DISTRIBUTION="name"
+export RELEASE_NODE="taskflow@$(hostname -i)"
+export RELEASE_COOKIE="${RELEASE_COOKIE}"
+```
+
+Aqui `hostname -i` devolve o IP do contêiner, então cada réplica ganha um nome distinto e roteável
+(`taskflow@10.0.1.7`, `taskflow@10.0.1.8`...). O `RELEASE_COOKIE` é apenas repassado do ambiente —
+você o injeta como **segredo** no deploy, exatamente como faz com `SECRET_KEY_BASE` (veja
+[Configuração em runtime e segredos](./config-runtime-segredos)):
+
+```bash
+# No deploy (Docker/Kubernetes), o cookie entra como variável de ambiente — nunca no código:
+docker run -e RELEASE_COOKIE="$(mix phx.gen.secret)" ... taskflow:latest
+```
+
+Sem definir nada, o release usa o nome padrão da app e **gera um cookie aleatório por máquina** —
+o que faz cada nó ter um cookie diferente e o cluster **nunca** se formar. Por isso o `RELEASE_COOKIE`
+explícito (e igual em toda a frota) é obrigatório para clustering.
+
+## 📖 O que o clustering habilita
+
+Formar o cluster não é o fim — é o **começo**. Com os nós conversando, várias peças do ecossistema
+Phoenix passam a funcionar **entre máquinas**:
+
+### `Phoenix.PubSub` distribuído
+
+O `Phoenix.PubSub` (que sustenta os _channels_ e o LiveView) usa o cluster para **propagar
+mensagens entre nós**. Quando um usuário conectado ao **nó A** publica um evento, quem está conectado
+ao **nó B** também recebe — sem você escrever uma linha de código de rede.
+
+```elixir
+# Publicar em qualquer nó:
+Phoenix.PubSub.broadcast(Taskflow.PubSub, "tarefas:42", {:atualizada, tarefa})
+
+# Quem assinou "tarefas:42" recebe, ESTEJA EM QUAL NÓ ESTIVER.
+```
+
+Por padrão, o adaptador `Phoenix.PubSub.PG2` faz esse broadcast distribuído automaticamente quando
+há cluster. Sem cluster, ele simplesmente entrega só localmente.
+
+### `Phoenix.Presence`
+
+`Phoenix.Presence` resolve "quem está online agora?" — e a resposta tem que valer para o cluster
+**inteiro**, não só para o nó local. Ele usa um **CRDT** (uma estrutura de dados que se reconcilia
+sozinha) para que cada nó tenha a **mesma** lista de presença, mesmo com pessoas espalhadas por
+instâncias diferentes. Sem clustering, cada nó só saberia dos seus próprios usuários — uma visão
+parcial e errada.
+
+### Processos globais com `Horde`
+
+Às vezes você quer **exatamente um** processo no cluster inteiro — por exemplo, um `GenServer` que
+coordena um job que **não** pode rodar em duplicata. A lib **`Horde`** oferece um `Registry` e um
+`DynamicSupervisor` **distribuídos**: ela garante o processo único e, se o nó que o hospedava cair,
+**reinicia o processo em outro nó** automaticamente.
+
+```elixir
+defp deps do
+  [
+    {:horde, "~> 0.10"}
+  ]
+end
+```
+
+A ideia: em vez de registrar o processo num `Registry` local (que só o nó atual conhece), você o
+registra num `Horde.Registry`, visível por **todo** o cluster. É o equivalente distribuído do
+"singleton" — só que com _failover_ embutido.
+
+## 📖 Health checks: liveness e readiness
+
+Quando um orquestrador (como o Kubernetes) gerencia suas instâncias, ele precisa **perguntar** a
+cada uma se está bem. Para isso, você expõe **endpoints HTTP de saúde**, e o orquestrador os consulta
+periodicamente (as _probes_). Há **dois** tipos, com perguntas diferentes:
+
+- **Liveness** ("está **vivo**?"): se falhar, o orquestrador **reinicia** o nó. Deve ser barato e
+  responder "sim" se o processo está de pé. **Não** verifique o banco aqui — uma queda momentânea do
+  banco **não** deveria reiniciar a sua app.
+- **Readiness** ("está **pronto** para receber tráfego?"): se falhar, o orquestrador **para de enviar
+  requisições** para o nó (mas **não** o reinicia). Aqui **sim** você checa dependências: o banco
+  responde? As migrations rodaram? A app terminou de aquecer?
+
+A diferença entre as duas é a parte que mais confunde — e a que mais causa _outages_ quando trocada.
+Guarde a regra: _liveness_ decide **reiniciar**; _readiness_ decide **mandar ou não tráfego**.
+
+Em Phoenix, a forma idiomática é um **plug** simples, montado antes do router, que responde nos
+dois caminhos:
+
+```elixir
+# lib/taskflow_web/plugs/health.ex
+defmodule TaskflowWeb.Plugs.Health do
+  @moduledoc "Endpoints de liveness e readiness para o orquestrador."
+  import Plug.Conn
+
+  def init(opts), do: opts
+
+  # Liveness: o processo está de pé? Responde já, sem tocar em dependências.
+  def call(%Plug.Conn{request_path: "/healthz/live"} = conn, _opts) do
+    conn
+    |> send_resp(200, "ok")
+    |> halt()
+  end
+
+  # Readiness: dá para atender tráfego? Aqui checamos o banco.
+  def call(%Plug.Conn{request_path: "/healthz/ready"} = conn, _opts) do
+    case banco_ok?() do
+      true ->
+        conn |> send_resp(200, "ready") |> halt()
+
+      false ->
+        conn |> send_resp(503, "not ready") |> halt()
+    end
+  end
+
+  # Qualquer outro caminho: deixa o plug seguinte (o router) cuidar.
+  def call(conn, _opts), do: conn
+
+  defp banco_ok? do
+    case Ecto.Adapters.SQL.query(Taskflow.Repo, "SELECT 1", []) do
+      {:ok, _} -> true
+      _ -> false
+    end
+  end
+end
+```
+
+E montamos esse plug **no topo** do `Endpoint`, antes do router, para que ele responda rápido sem
+passar por toda a pilha de plugs da aplicação:
+
+```elixir
+# lib/taskflow_web/endpoint.ex
+defmodule TaskflowWeb.Endpoint do
+  use Phoenix.Endpoint, otp_app: :taskflow
+
+  # ... plugs de static, code_reloader etc.
+
+  plug TaskflowWeb.Plugs.Health
+  plug TaskflowWeb.Router
+end
+```
+
+No Kubernetes, as _probes_ apontam para esses caminhos:
+
+```yaml
+# trecho do Deployment
+livenessProbe:
+  httpGet:
+    path: /healthz/live
+    port: 4000
+  initialDelaySeconds: 10
+  periodSeconds: 10
+readinessProbe:
+  httpGet:
+    path: /healthz/ready
+    port: 4000
+  initialDelaySeconds: 5
+  periodSeconds: 5
+```
+
+## 📖 Zero-downtime: rolling deploys e graceful shutdown
+
+**Zero-downtime** quer dizer trocar a versão da app **sem** que o usuário veja uma página de erro.
+A técnica mais comum é o **rolling deploy**: o orquestrador sobe instâncias da **nova** versão, espera
+cada uma ficar **ready**, e só então **desliga** as instâncias da versão antiga — uma de cada vez.
+Em nenhum instante o serviço fica sem nós prontos.
+
+Para isso funcionar, dois lados precisam colaborar:
+
+1. **A readiness precisa ser honesta.** Se o nó responder "ready" **antes** de realmente estar pronto
+   (banco conectado, migrations aplicadas), o balanceador manda tráfego cedo demais e o usuário recebe
+   erro. É por isso que a _readiness probe_ existe — e por que ela tem que checar as dependências de
+   verdade.
+
+2. **O desligamento precisa ser gracioso (_graceful shutdown_).** Quando o orquestrador vai parar um
+   nó antigo, ele manda um sinal (`SIGTERM`). A app **não** deve morrer na hora: ela deve **parar de
+   aceitar** novas conexões, **terminar** as requisições em andamento e **só então** sair. A BEAM
+   ajuda muito aqui — supervisores desligam os processos de forma ordenada — mas, dependendo do
+   adapter HTTP, você pode dar uma folga de drenagem.
+
+A opção `drainer` do `Endpoint` **só** se aplica ao adapter **Cowboy** (`Phoenix.Endpoint.Cowboy2Adapter`,
+que aceita `:shutdown` e `:check_interval`). Ela deixa de aceitar novas requisições mas dá um prazo
+para as que já estão rodando terminarem:
+
+```elixir
+# config/runtime.exs — APENAS com o adapter Cowboy
+# Tempo (ms) que a BEAM espera, no shutdown, antes de forçar o encerramento.
+config :taskflow, TaskflowWeb.Endpoint,
+  drainer: [shutdown: 10_000]
+```
+
+Desde o **Phoenix 1.7.10+** o adapter padrão é o **Bandit**, que já traz a drenagem de conexões
+**embutida** — nele esse bloco `drainer` do `Endpoint` **não tem efeito** e você não precisa
+configurá-lo. (Vale não confundir com o drainer de _sockets_ — _channels_ e LiveView —, que é
+configurado em `socket/3` com opções como `:batch_size`, `:batch_interval` e `:shutdown`.)
+
+Combinada com a _readiness probe_ (que faz o balanceador parar de enviar tráfego para o nó que está
+saindo), a drenagem de HTTP fecha o ciclo do zero-downtime.
+
+:::tip[Vindo de POO]
+_Liveness_ e _readiness probes_ não são exclusividade da BEAM — Kubernetes as aplica a qualquer
+contêiner (uma app Spring Boot, um servidor Node, etc.), e o conceito de _rolling deploy_ existe em
+qualquer orquestrador. Se você já configurou _health checks_ num `application.yml` do Spring Actuator
+ou num `Dockerfile` com `HEALTHCHECK`, a ideia é **a mesma**.
+
+A diferença está no _graceful shutdown_: em muitas plataformas você precisa escrever, na mão, a lógica
+de "pare de aceitar conexões, espere as em andamento, depois saia". Na BEAM, a **árvore de supervisão**
+já desliga os processos em ordem, e o drainer do Phoenix cuida da drenagem do HTTP — você ganha boa
+parte desse comportamento **de graça**.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Assumir estado local quando há vários nós.** Este é o erro número um de quem vem de uma única
+instância. Se você guarda algo num `GenServer` em memória, num cache `:ets` local ou numa variável de
+módulo, esse estado vive **só naquele nó**. Com três réplicas atrás de um balanceador, cada
+requisição pode cair num nó diferente — e o usuário verá dados inconsistentes (a sessão "some", o
+contador "volta no tempo"). Para estado que precisa ser compartilhado, use o que é distribuído:
+banco, `Phoenix.PubSub`, `Phoenix.Presence`, `Horde`. Para estado durável, sempre o **banco**.
+:::
+
+Outros tropeços frequentes:
+
+- **App recebendo tráfego antes da hora (sem readiness).** Se você não configurar a _readiness probe_
+  — ou se ela mentir respondendo 200 cedo demais — o balanceador envia requisições enquanto o nó ainda
+  está subindo (banco desconectado, migrations não aplicadas). O resultado são erros 500 logo no
+  começo de cada deploy. Sempre tenha uma _readiness_ que cheque as dependências reais.
+- **Checar o banco na liveness probe.** Se a _liveness_ depende do banco e o banco pisca por um
+  segundo, o orquestrador **reinicia** todos os seus nós ao mesmo tempo — transformando uma falha
+  pequena num apagão. _Liveness_ deve ser barata e independente de dependências externas.
+- **Cookie ou nome de nó errados.** Se os nós têm **cookies diferentes** (ou nomes que não resolvem na
+  rede), eles **nunca** formam cluster — e tudo que depende disso (PubSub distribuído, Presence) passa
+  a funcionar "pela metade", de um jeito difícil de diagnosticar. Confira `Node.list()` num nó: se
+  vier `[]`, o cluster não se formou.
+- **Esquecer o graceful shutdown.** Sem drenagem, ao desligar um nó antigo no rolling deploy você
+  **corta** as requisições que estavam no meio do caminho — o usuário leva um erro bem na hora do
+  deploy, justamente quando você queria "zero downtime".
+
+## ✏️ Exercícios
+
+Estes exercícios são **conceituais** — pense na resposta **antes** de abrir a solução.
+
+**1. 🟢** Explique, com suas palavras, a diferença entre uma _liveness probe_ e uma _readiness probe_.
+Para cada uma, diga o que o orquestrador faz quando ela **falha**.
+
+**2. 🟢** Você tem 3 réplicas da app atrás de um balanceador. Um usuário faz login no **nó A**, e a
+sessão dele é guardada num `GenServer` em memória **nesse** nó. A requisição seguinte cai no **nó B**.
+O que acontece? Como consertar?
+
+**3. 🟡** Para cada cenário abaixo, escolha a estratégia de `libcluster` mais adequada (**Gossip**,
+**Kubernetes** ou **DNS**) e justifique em uma frase:
+   - (a) Você está testando clustering na sua máquina, com dois nós na mesma rede local.
+   - (b) Sua app roda em _pods_ num cluster Kubernetes.
+   - (c) Você faz deploy numa plataforma que expõe os nós via um nome DNS interno que resolve para vários IPs.
+
+**4. 🟡** Por que **não** se deve checar o banco de dados dentro da _liveness probe_? Descreva o que
+poderia dar errado se você fizesse isso e o banco ficasse indisponível por alguns segundos.
+
+**5. 🔴** Descreva, passo a passo, o que precisa acontecer para um **rolling deploy** ser realmente
+_zero-downtime_. Cite o papel da _readiness probe_ e o do _graceful shutdown_ em pontos diferentes do
+processo.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+A _liveness probe_ pergunta **"o processo está vivo?"**. Se ela falhar, o orquestrador conclui que o
+nó travou e **reinicia** o contêiner. A _readiness probe_ pergunta **"o nó está pronto para receber
+tráfego?"**. Se ela falhar, o orquestrador **para de enviar requisições** para aquele nó — mas **não**
+o reinicia, pois o nó pode estar apenas aquecendo ou com uma dependência temporariamente fora.
+
+**2.**
+
+A sessão **não** estará no nó B, porque o `GenServer` em memória vive **só** no nó A. O usuário vai
+parecer "deslogado" (ou perder o estado) em parte das requisições, conforme o balanceador as distribui
+entre os nós. O conserto é **não** guardar esse estado localmente: coloque a sessão em algo
+compartilhado por todo o cluster — um cookie de sessão assinado, o banco de dados, ou um armazenamento
+acessível por todos os nós. Estado que precisa sobreviver entre requisições **não** pode morar na
+memória de um único nó.
+
+**3.**
+
+- (a) **Gossip** — usa multicast UDP na rede local, perfeito para experimentar localmente sem
+  infraestrutura.
+- (b) **Kubernetes** — descobre os _pods_ consultando a API do cluster (ou via DNS de um headless
+  service), que é o ambiente nativo dela.
+- (c) **DNS** (`DNSPoll`) — resolve o nome interno para a lista de IPs e conecta a todos, exatamente o
+  cenário descrito.
+
+**4.**
+
+A _liveness probe_ decide se o nó deve ser **reiniciado**. Se ela depende do banco e o banco fica
+indisponível por alguns segundos, **todos** os nós vão falhar a probe **ao mesmo tempo** e o
+orquestrador vai **reiniciar todos** simultaneamente — transformando uma indisponibilidade curta e
+recuperável do banco num **apagão total** da aplicação (e os reinícios em massa podem até piorar a
+situação do banco). A queda do banco deve afetar a **readiness** (parar de receber tráfego até
+voltar), não a liveness.
+
+**5.**
+
+1. O orquestrador sobe uma (ou poucas) instância(s) da **nova** versão, em paralelo às antigas.
+2. Cada nova instância só passa a receber tráfego quando sua **readiness probe** responde 200 — ou
+   seja, quando o banco está conectado, as migrations aplicadas e a app aquecida. Isso evita mandar
+   requisições para um nó que ainda não está pronto.
+3. Quando os novos nós estão prontos, o orquestrador começa a **desligar** os antigos, **um de cada
+   vez**, enviando `SIGTERM`.
+4. Ao receber o sinal, cada nó antigo faz **graceful shutdown**: a _readiness_ passa a falhar (o
+   balanceador para de mandar tráfego para ele), o drenador deixa de aceitar **novas** conexões mas
+   **termina** as requisições em andamento, e só então o nó sai.
+5. O processo se repete até toda a frota estar na versão nova. Em **nenhum** momento o serviço ficou
+   sem nós prontos, nem cortou uma requisição no meio — daí o "zero downtime".
+
+</details>
+
+## 📌 Resumo
+
+- A **BEAM** conecta vários **nós** num cluster, e processos em máquinas diferentes conversam com o
+  mesmo `send`/`spawn` de sempre — coordenação distribuída **nativa**, sem infraestrutura externa.
+- **`libcluster`** forma e mantém o cluster automaticamente, com estratégias **Gossip** (rede local),
+  **Kubernetes** (_pods_ via API/DNS) e **DNS** (`DNSPoll`).
+- O cluster habilita **`Phoenix.PubSub`** distribuído, **`Phoenix.Presence`** (quem está online no
+  cluster inteiro) e processos únicos com **`Horde`** (com _failover_).
+- **Health checks** têm dois papéis: **liveness** decide **reiniciar** o nó (deve ser barata);
+  **readiness** decide **mandar tráfego** (deve checar dependências reais).
+- **Zero-downtime** combina **rolling deploy** + **readiness honesta** + **graceful shutdown** — e a
+  BEAM, com supervisão e o drainer do `Endpoint`, entrega boa parte disso de graça.
+- O erro clássico ao escalar é **assumir estado local**: em vários nós, use banco, PubSub, Presence ou
+  Horde para o que precisa ser compartilhado.
+
+## ➡️ Próximos passos
+
+Você já tem todas as peças do módulo: releases, configuração em runtime, Docker, migrations em produção
+e, agora, clustering e saúde. Na última lição vamos **juntar tudo** num projeto de ponta a ponta —
+empacotar, conteinerizar e subir a TaskFlow pronta para produção.
+
+👉 [Mini-projeto: TaskFlow pronto para produção](./mini-projeto)

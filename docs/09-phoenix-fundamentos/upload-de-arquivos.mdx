@@ -1,0 +1,436 @@
+---
+sidebar_position: 10
+title: "Upload de arquivos"
+description: "Receber arquivos via formulário multipart com Plug.Upload: validar tipo e tamanho no servidor, armazenar com segurança e servir os arquivos."
+---
+
+# Upload de arquivos
+
+Cedo ou tarde todo app real precisa receber um **arquivo** do usuário: a foto de perfil, o
+anexo de uma tarefa, um PDF de comprovante. Diferente dos campos de texto que você já viu, um
+arquivo não cabe no esquema normal de um formulário — ele exige uma codificação especial na
+requisição, um cuidado redobrado com **segurança** e uma decisão de **onde guardar os bytes**.
+
+Nesta lição você vai aprender o caminho **clássico** de upload por HTTP: o formulário
+_multipart_, a struct `Plug.Upload` que o Phoenix entrega no controller, e como validar,
+armazenar e servir o arquivo sem abrir buracos de segurança.
+
+:::note[Upload por HTTP **vs.** upload do LiveView]
+Esta lição trata do upload **clássico via HTTP** — um formulário que dispara um `POST` e
+recebe a resposta numa nova página. É o que você usa em páginas renderizadas no servidor e em
+APIs. O **LiveView** tem um mecanismo próprio de upload (`allow_upload`, `<.live_file_input>`,
+progresso em tempo real, _drag and drop_), que você verá no [módulo de
+LiveView](/docs/phoenix-liveview). Os dois compartilham os mesmos princípios de validação e
+armazenamento que vamos estudar aqui.
+:::
+
+## 🎯 O que você vai aprender
+
+- Por que um upload precisa de um formulário **`multipart`** e o que muda na requisição.
+- O que é a struct **`Plug.Upload`** (`path`, `filename`, `content_type`) que chega no controller.
+- Como **validar** tipo e tamanho do arquivo **no servidor** (nunca confie no cliente).
+- Como **armazenar** o arquivo em disco (`priv/static/uploads`) e a ideia de guardá-lo num
+  serviço externo (S3) conceitualmente.
+- Como **servir** o arquivo de volta com segurança.
+- As armadilhas de segurança: **_path traversal_**, tipo forjado e tamanho ilimitado.
+
+## 📖 O formulário multipart
+
+Um formulário HTML comum manda os campos como `application/x-www-form-urlencoded` —
+pares `chave=valor` no corpo. Isso funciona para texto, mas **não** para os bytes crus de uma
+imagem ou de um PDF. Para enviar arquivos, o navegador usa outra codificação:
+**`multipart/form-data`**, que separa o corpo em "partes", cada uma com seus próprios cabeçalhos
+(nome do campo, nome do arquivo, tipo).
+
+Você liga isso no `<.form>` com `multipart={true}` e usa um `<.input type="file">`:
+
+```heex
+<.form for={@form} action={~p"/uploads"} multipart={true}>
+  <.input field={@form[:titulo]} label="Título" />
+  <.input field={@form[:arquivo]} type="file" label="Arquivo" />
+  <.button>Enviar</.button>
+</.form>
+```
+
+Sem o `multipart={true}`, o navegador manda **só o nome** do arquivo (uma string), e não o
+conteúdo — um erro silencioso clássico de quem está começando.
+
+:::tip[Vindo de POO]
+O `multipart/form-data` não é uma invenção do Phoenix: é o mesmo `enctype="multipart/form-data"`
+que você põe num `<form>` HTML puro, o mesmo que o `MultipartFile` do **Spring** (`@RequestParam
+MultipartFile file`), o `IFormFile` do **ASP.NET** ou o `params[:arquivo]` com `ActionDispatch::Http::UploadedFile`
+do **Rails** recebem. A struct `Plug.Upload`, que veremos a seguir, é o equivalente Elixir desses
+objetos "arquivo enviado".
+:::
+
+## 📖 O que chega no controller: `Plug.Upload`
+
+Quando o pipeline `:browser` processa um corpo `multipart`, o `Plug.Parsers` salva cada arquivo
+num **arquivo temporário** no disco do servidor e entrega ao controller uma struct
+**`Plug.Upload`** no lugar do campo. Ela tem três campos que importam:
+
+- **`path`** — o caminho do arquivo **temporário** onde os bytes já foram gravados. É de lá que
+  você vai **copiar** o arquivo para o destino final. (O arquivo temporário é apagado
+  automaticamente quando a requisição termina, então copie antes disso.)
+- **`filename`** — o nome **original** que veio do computador do usuário (ex.: `"foto férias.png"`).
+  É **dado do cliente**: trate como suspeito.
+- **`content_type`** — o tipo MIME que o **navegador** informou (ex.: `"image/png"`). Também é
+  dado do cliente — fácil de forjar.
+
+A action recebe a struct dentro dos `params`, como qualquer outro campo:
+
+```elixir
+def create(conn, %{"upload" => %{"arquivo" => %Plug.Upload{} = upload}}) do
+  # upload.path     -> "/tmp/plug-1718-xyz/multipart-..."
+  # upload.filename -> "foto.png"
+  # upload.content_type -> "image/png"
+  # ...
+end
+```
+
+:::note[Recap rápido: por que `path` e não os bytes?]
+O Phoenix **não** carrega o arquivo inteiro na memória — ele o grava num arquivo temporário e
+te dá o **caminho**. Assim, um upload de 50 MB não infla a RAM do processo: você lê/copia direto
+do disco. É a mesma razão pela qual `Plug.Upload` te dá um `path`, não um binário gigante.
+:::
+
+## 📖 Validar **no servidor**: tipo e tamanho
+
+A regra de ouro do upload: **nunca confie no cliente**. O `content_type` que o navegador mandou
+pode ser mentira, e o `accept="image/*"` do `<input>` é só uma dica de UX — qualquer um pode
+mandar um `.exe` renomeado para `.png`. A validação que **vale** é a do servidor.
+
+### Tamanho
+
+O `Plug.Parsers` já tem um limite global de corpo (o `:length`, configurado no Endpoint), mas é
+saudável checar o tamanho do arquivo específico. O tamanho real está no disco:
+
+```elixir
+defp tamanho_ok?(%Plug.Upload{path: path}, max_bytes) do
+  case File.stat(path) do
+    {:ok, %File.Stat{size: size}} -> size <= max_bytes
+    _ -> false
+  end
+end
+```
+
+### Tipo
+
+Para o **tipo**, há duas camadas. A barata é olhar a **extensão** do nome — útil, mas
+falsificável. A robusta é inspecionar os **primeiros bytes** do arquivo (os _magic numbers_),
+porque o conteúdo real não mente como a extensão. Uma versão simples, por extensão permitida:
+
+```elixir
+@extensoes_permitidas ~w(.png .jpg .jpeg .pdf)
+
+defp extensao_ok?(%Plug.Upload{filename: filename}) do
+  ext = filename |> Path.extname() |> String.downcase()
+  ext in @extensoes_permitidas
+end
+```
+
+Juntando tudo num único `with`, que para no primeiro erro:
+
+```elixir
+@max_bytes 5 * 1024 * 1024  # 5 MB
+
+def create(conn, %{"upload" => %{"arquivo" => %Plug.Upload{} = upload}}) do
+  with :ok <- validar_extensao(upload),
+       :ok <- validar_tamanho(upload, @max_bytes),
+       {:ok, caminho} <- armazenar(upload) do
+    conn
+    |> put_flash(:info, "Arquivo enviado!")
+    |> redirect(to: ~p"/uploads/#{Path.basename(caminho)}")
+  else
+    {:error, :extensao} -> erro(conn, "Tipo de arquivo não permitido.")
+    {:error, :tamanho}  -> erro(conn, "Arquivo grande demais (máx. 5 MB).")
+    {:error, _outro}    -> erro(conn, "Não foi possível salvar o arquivo.")
+  end
+end
+```
+
+:::tip[Vindo de POO]
+Esse `with` encadeando validações é a tradução funcional do que, em **Java/Spring**, você faria
+com uma cadeia de `if`/`throw` ou um `@Valid` no DTO, e em **Rails** com validações no model. Em
+vez de exceções, cada passo devolve `:ok` ou `{:error, motivo}`, e o `else` do `with` casa o
+motivo — o mesmo padrão de **trilhos felizes** que você já viu nos changesets e nos contextos.
+:::
+
+## 📖 Armazenar o arquivo
+
+Validado o upload, é hora de mover os bytes do arquivo **temporário** para um lugar **permanente**.
+Há duas estratégias comuns.
+
+### Em disco, dentro de `priv/static/uploads`
+
+A forma mais simples (boa para estudo e apps pequenos) é copiar para uma pasta servida como
+estático. O Endpoint já serve `priv/static` via `Plug.Static`; basta liberar a pasta `uploads`:
+
+```elixir
+# lib/meu_app_web/endpoint.ex
+plug Plug.Static,
+  at: "/",
+  from: :meu_app,
+  gzip: false,
+  only: MeuAppWeb.static_paths()  # inclua "uploads" na lista de static_paths/0
+```
+
+A função de armazenamento gera um **nome novo e seguro** (mais sobre isso na seção de segurança)
+e usa `File.cp/2` para copiar do `path` temporário:
+
+```elixir
+@dir Path.join(["priv", "static", "uploads"])
+
+defp armazenar(%Plug.Upload{path: tmp, filename: original}) do
+  File.mkdir_p!(@dir)
+  ext = original |> Path.extname() |> String.downcase()
+  nome = "#{Ecto.UUID.generate()}#{ext}"  # nome aleatório, extensão validada
+  destino = Path.join(@dir, nome)
+
+  case File.cp(tmp, destino) do
+    :ok -> {:ok, destino}
+    erro -> erro
+  end
+end
+```
+
+Use **`File.cp/2`** (copiar), não `File.rename/2` (mover): o arquivo temporário pode estar num
+disco/partição diferente, e mover entre partições falha. Copiar é seguro.
+
+### Conceitualmente: num serviço externo (S3)
+
+Em produção, gravar no disco da máquina que serve a aplicação tem problemas: o disco enche, e se
+você tiver **várias** instâncias, cada uma vê só os seus arquivos. A solução padrão é guardar os
+bytes num **armazenamento de objetos** como o **Amazon S3** (ou compatível), e guardar no banco
+apenas a **URL/chave** do arquivo.
+
+No ecossistema Elixir isso costuma usar a biblioteca **`ex_aws`** + **`ex_aws_s3`**. A ideia, em
+alto nível, é a mesma — você só troca o destino do `File.cp` por uma chamada de upload ao S3:
+
+```elixir
+# Conceitual — depende de :ex_aws e :ex_aws_s3 nas deps e config de credenciais.
+defp armazenar_s3(%Plug.Upload{path: tmp, filename: original}) do
+  ext = original |> Path.extname() |> String.downcase()
+  chave = "uploads/#{Ecto.UUID.generate()}#{ext}"
+
+  tmp
+  |> ExAws.S3.Upload.stream_file()
+  |> ExAws.S3.upload("meu-bucket", chave)
+  |> ExAws.request()
+  # devolve {:ok, _} | {:error, _}; guarde a `chave` no banco
+end
+```
+
+Não vamos nos aprofundar no S3 aqui (é tema de infraestrutura), mas guarde a ideia: **a lógica
+de validação não muda**; muda só **onde** os bytes pousam.
+
+## 📖 Servir o arquivo de volta
+
+Se você gravou em `priv/static/uploads`, o `Plug.Static` já serve o arquivo por uma URL pública
+(ex.: `/uploads/<nome>.png`) — basta apontar um `<img src={~p"/uploads/#{nome}"} />` ou um link.
+Simples, mas note: **qualquer pessoa com a URL acessa o arquivo**. Para arquivos públicos
+(avatares, capas), é o que você quer.
+
+Quando o arquivo é **privado** (um comprovante, um documento de outro usuário), não o coloque em
+`priv/static`. Guarde-o **fora** da pasta estática e sirva-o por uma **action** que checa permissão
+antes de devolver os bytes com `send_download/3`:
+
+```elixir
+def download(conn, %{"id" => id}) do
+  arquivo = Uploads.get_arquivo!(conn.assigns.current_user, id)  # escopado: só os seus
+
+  conn
+  |> send_download({:file, arquivo.caminho}, filename: arquivo.nome_original)
+end
+```
+
+Assim a autorização roda **antes** de o arquivo sair — o `Plug.Static` não tem como aplicar
+regra de quem pode ver o quê.
+
+## ⚠️ Segurança: as três armadilhas
+
+Upload é um dos pontos mais explorados por atacantes. Três cuidados são obrigatórios.
+
+### 1. _Path traversal_ — nunca use o nome do cliente no caminho
+
+O `upload.filename` é **dado do cliente**. Se você fizer
+`Path.join(@dir, upload.filename)`, um nome malicioso como `../../config/secrets.exs` pode fazer
+o arquivo escapar da pasta de uploads e **sobrescrever** algo crítico. A defesa é **não** usar o
+nome original no caminho: gere um nome **aleatório** (UUID) e, no máximo, preserve só a extensão
+**validada**:
+
+```elixir
+# ✅ nome controlado por você; o do cliente vira, no máximo, metadado no banco
+nome = "#{Ecto.UUID.generate()}#{Path.extname(upload.filename)}"
+
+# ❌ NUNCA: deixa o cliente decidir o caminho no disco
+destino = Path.join(@dir, upload.filename)
+```
+
+Se precisar exibir o nome original para o usuário, **guarde-o no banco** como metadado — nunca o
+use para montar caminhos de arquivo.
+
+### 2. Tipo forjado — valide o conteúdo, não só a extensão
+
+Como vimos, `content_type` e extensão são falsificáveis. Para conteúdo sensível (algo que será
+executado, exibido como HTML, ou interpretado), inspecione os **primeiros bytes** (_magic
+numbers_) ou use uma biblioteca de detecção. No mínimo, **restrinja a uma whitelist** de
+extensões e **nunca** sirva uploads de uma pasta onde possam ser executados como código.
+
+### 3. Tamanho ilimitado — sempre imponha um teto
+
+Sem limite, um único upload gigante pode encher o disco ou estourar a memória (negação de
+serviço). Combine **dois** limites: o global no Endpoint (`Plug.Parsers`, opção `:length`) e a
+validação por arquivo que você viu acima. Rejeite **cedo**, antes de copiar os bytes.
+
+:::warning
+Resumo das três regras: **(1)** o nome do arquivo no disco é **seu**, nunca do cliente;
+**(2)** valide o **tipo de verdade**, não a extensão de fachada; **(3)** imponha um **teto de
+tamanho**. As três falhas — _path traversal_, tipo forjado e tamanho ilimitado — são clássicas
+de prova de segurança e de auditoria real.
+:::
+
+## ⚠️ Erros comuns
+
+- **Esquecer o `multipart={true}`** no `<.form>`. Sem ele, o arquivo **não** chega como
+  `Plug.Upload` — vem só o nome como string, e o `match` no controller falha.
+- **Usar `File.rename/2` para mover o temporário.** Falha quando o `/tmp` está em outra partição
+  (`:exdev`). Use **`File.cp/2`**.
+- **Confiar no `content_type` do navegador.** Ele é informado pelo cliente; um atacante manda
+  `image/png` num executável. Valide o conteúdo no servidor.
+- **Montar o caminho com `upload.filename`.** Abre _path traversal_. Gere um nome aleatório.
+- **Servir arquivos privados pelo `Plug.Static`.** O estático não checa permissão. Para arquivos
+  com dono, guarde fora de `priv/static` e sirva por uma action com `send_download/3`.
+- **Não copiar o arquivo a tempo.** O temporário é apagado **ao fim da requisição**. Se você
+  guardar só o `upload.path` e tentar lê-lo depois (num job, por exemplo), o arquivo já sumiu —
+  copie-o **dentro** da action.
+
+## ✏️ Exercícios
+
+Pense em cada um **antes** de abrir a solução. Assuma um projeto Phoenix com pipeline `:browser`.
+
+**1. 🟢** Um aluno reclama que "o upload não funciona: chega só o nome do arquivo, não o conteúdo".
+Olhando o template abaixo, o que está faltando?
+
+```heex
+<.form for={@form} action={~p"/uploads"}>
+  <.input field={@form[:arquivo]} type="file" label="Arquivo" />
+  <.button>Enviar</.button>
+</.form>
+```
+
+**2. 🟢** Escreva uma função `validar_extensao/1` que receba um `%Plug.Upload{}` e devolva `:ok`
+se a extensão do `filename` (em minúsculas) estiver em `~w(.png .jpg .jpeg)`, ou
+`{:error, :extensao}` caso contrário.
+
+**3. 🟡** Por que **não** se deve usar `Path.join(@dir, upload.filename)` para montar o destino
+do arquivo no disco? Que ataque isso permite e qual é a defesa idiomática?
+
+**4. 🟡** Escreva uma função `armazenar/1` que receba um `%Plug.Upload{}`, gere um nome de arquivo
+**aleatório** preservando a extensão original, garanta que a pasta `priv/static/uploads` exista e
+copie o arquivo temporário para lá, devolvendo `{:ok, destino}` ou `{:error, motivo}`.
+
+**5. 🔴** Você precisa servir comprovantes que são **privados** (cada um pertence a um usuário).
+Explique, em 3–4 linhas, **por que** não basta colocá-los em `priv/static/uploads`, e esboce a
+action que serve o arquivo **só** para o dono, usando `send_download/3` e o
+`conn.assigns.current_user`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Falta o `multipart={true}` no `<.form>`. Sem essa codificação `multipart/form-data`, o
+navegador envia apenas o **nome** do arquivo (uma string), não os bytes — então o controller
+nunca recebe um `%Plug.Upload{}`. O conserto:
+
+```heex
+<.form for={@form} action={~p"/uploads"} multipart={true}>
+  <.input field={@form[:arquivo]} type="file" label="Arquivo" />
+  <.button>Enviar</.button>
+</.form>
+```
+
+**2.**
+
+```elixir
+@permitidas ~w(.png .jpg .jpeg)
+
+def validar_extensao(%Plug.Upload{filename: filename}) do
+  ext = filename |> Path.extname() |> String.downcase()
+  if ext in @permitidas, do: :ok, else: {:error, :extensao}
+end
+```
+
+`Path.extname/1` extrai a extensão (com o ponto); `String.downcase/1` normaliza para que
+`.PNG` também passe.
+
+**3.** O `upload.filename` vem do **cliente** e pode conter `../`. Com
+`Path.join(@dir, upload.filename)`, um nome como `../../config/secrets.exs` faz o arquivo
+**escapar** da pasta de uploads — é o ataque de **_path traversal_**, que pode sobrescrever
+arquivos críticos. A defesa idiomática é **não** usar o nome do cliente no caminho: gere um nome
+**aleatório** (UUID) e preserve, no máximo, a extensão **já validada**. O nome original, se
+precisar, vai para o banco como metadado.
+
+**4.**
+
+```elixir
+@dir Path.join(["priv", "static", "uploads"])
+
+def armazenar(%Plug.Upload{path: tmp, filename: original}) do
+  File.mkdir_p!(@dir)
+  ext = original |> Path.extname() |> String.downcase()
+  destino = Path.join(@dir, "#{Ecto.UUID.generate()}#{ext}")
+
+  case File.cp(tmp, destino) do
+    :ok -> {:ok, destino}
+    {:error, motivo} -> {:error, motivo}
+  end
+end
+```
+
+O nome no disco é controlado por você (UUID); usamos `File.cp/2` (e não `rename`) porque o
+temporário pode estar em outra partição.
+
+**5.** O `Plug.Static` serve **qualquer** arquivo de `priv/static` por URL pública, **sem** checar
+quem está pedindo — então qualquer um com a URL veria o comprovante de outro usuário. Para
+arquivos privados, guarde-os **fora** de `priv/static` e sirva-os por uma action que **autoriza**
+antes de devolver os bytes:
+
+```elixir
+def download(conn, %{"id" => id}) do
+  # get_comprovante!/2 é escopado: só retorna se for do current_user (senão, 404)
+  comprovante = Uploads.get_comprovante!(conn.assigns.current_user, id)
+
+  conn
+  |> send_download({:file, comprovante.caminho}, filename: comprovante.nome_original)
+end
+```
+
+A autorização (via `get_comprovante!/2` escopado por `current_user`) roda **antes** do
+`send_download/3` — o arquivo só sai para o dono.
+
+</details>
+
+## 📌 Resumo
+
+- Para enviar arquivos, o formulário precisa ser **`multipart`** (`<.form multipart={true}>` com
+  um `<.input type="file">`); sem isso, chega só o nome, não os bytes.
+- O Phoenix grava cada arquivo num **temporário** e entrega um **`%Plug.Upload{}`** com `path`,
+  `filename` e `content_type` — sendo `filename` e `content_type` **dados do cliente** (suspeitos).
+- **Valide no servidor**: tamanho (via `File.stat`) e tipo (whitelist de extensão e, idealmente,
+  os _magic numbers_). Nunca confie no `content_type` do navegador.
+- **Armazene** copiando com **`File.cp/2`** (não `rename`) para `priv/static/uploads`, com um nome
+  **aleatório** (UUID); ou, em produção, mande os bytes para um **S3** (via `ex_aws`) e guarde só a
+  chave no banco.
+- **Sirva** arquivos públicos pelo `Plug.Static`; os **privados**, por uma action que autoriza e
+  usa `send_download/3`.
+- As três armadilhas de segurança: **_path traversal_** (nome do cliente no caminho), **tipo
+  forjado** (validar só a extensão) e **tamanho ilimitado** (sem teto).
+
+## ➡️ Próximos passos
+
+Você já tem o módulo inteiro de fundamentos do Phoenix na mão: requisição, router, controllers,
+contextos, views HEEx, componentes, forms, i18n e upload. Está na hora de **juntar tudo** num
+projeto: vamos construir a cara web do **TaskFlow** — uma API REST JSON e páginas HTML — usando
+exatamente o que você aprendeu aqui.
+
+👉 [Mini-projeto: API e páginas do TaskFlow](./mini-projeto)

@@ -1,0 +1,499 @@
+---
+sidebar_position: 4
+title: "Broadway"
+description: "Pipelines de ingestão de dados de alto volume com concorrência, lotes e tolerância a falhas."
+---
+
+# Broadway
+
+Você já tem o Oban para rodar **jobs** que nascem dentro da sua aplicação. Mas e quando os
+dados vêm **de fora**, num fluxo contínuo de milhares de mensagens por segundo — de uma fila
+SQS, de um tópico Kafka, de um RabbitMQ? Para esse cenário existe o **Broadway**: uma
+biblioteca feita sob medida para **pipelines de ingestão** de alto volume, com concorrência,
+agrupamento em lotes e tolerância a falhas já embutidos. Vamos entender como ela funciona e
+quando ela é a ferramenta certa.
+
+## 🎯 O que você vai aprender
+
+- O que é um **pipeline Broadway** e as três peças que o formam: **producers**,
+  **processors** e **batchers**.
+- Como escrever `handle_message/3` (processamento concorrente, **uma mensagem por vez**) e
+  `handle_batch/4` (escrita em **lote**).
+- Como configurar **concorrência**, **acknowledgement** e tolerância a falhas.
+- **Quando** o Broadway é melhor que o Oban — fluxo contínuo de alto volume vs. jobs
+  discretos.
+- Como esboçar e testar um pipeline localmente com `Broadway.DummyProducer`.
+
+## 📖 O problema: ingestão contínua de alto volume
+
+Imagine que sua plataforma recebe eventos de pagamento por uma fila do **Amazon SQS**: a cada
+segundo chegam centenas (ou milhares) de mensagens, e cada uma precisa ser validada,
+transformada e gravada no banco. Você poderia, para cada mensagem, criar um job no Oban — mas
+isso significaria milhares de inserções de jobs por segundo, um job table gigante e muito
+overhead para algo que é, na essência, um **fluxo** e não uma fila de tarefas pontuais.
+
+O **Broadway** ataca exatamente esse problema. Ele te dá um **pipeline** de processamento de
+mensagens com três responsabilidades bem separadas:
+
+- **Producer** — de onde as mensagens **vêm**. É o adaptador que conversa com a fonte (SQS,
+  RabbitMQ, Kafka, Google Cloud Pub/Sub...) e puxa mensagens conforme o pipeline tem
+  capacidade.
+- **Processor** — **processa cada mensagem**, de forma concorrente. Você implementa
+  `handle_message/3` e o Broadway roda várias cópias dessa função em paralelo.
+- **Batcher** — **agrupa** mensagens já processadas para uma operação em **lote** (por
+  exemplo, um único `INSERT` com várias linhas). Você implementa `handle_batch/4`.
+
+A grande sacada é que o Broadway cuida da parte difícil: **demanda** (puxa só o que consegue
+processar, evitando estourar a memória), **concorrência configurável**, **acknowledgement**
+(confirmar para a fonte que a mensagem foi processada) e **tolerância a falhas** — se uma
+mensagem explode, ela é marcada como falha sem derrubar as outras.
+
+```elixir
+# A forma do pipeline, em alto nível:
+#
+#   [ Fonte: SQS / RabbitMQ / Kafka ]
+#              │
+#         (Producer)         <- puxa mensagens conforme a demanda
+#              │
+#         (Processors)       <- handle_message/3, concorrente, 1 msg por vez
+#              │
+#         (Batchers)         <- handle_batch/4, agrupa para escrita em lote
+#              │
+#       ack (confirma para a fonte)
+```
+
+:::tip[Vindo de POO]
+Se você já usou **Kafka Streams** ou **Spring Cloud Stream** no mundo Java, o Broadway vai
+soar familiar: é a mesma ideia de declarar um **pipeline** de processamento de mensagens, com
+**partições/concorrência** configuráveis e **commit** (ack) automático para o broker.
+
+A diferença está em **quem** carrega o peso da concorrência. No mundo JVM, paralelismo
+costuma significar pools de threads, locks e cuidado com estado compartilhado. No Broadway,
+cada processor é um **processo** da BEAM, isolado, sem memória compartilhada — a concorrência
+é só um número que você ajusta (`concurrency: 50`), e o runtime distribui o trabalho. Você
+descreve o **quê**, não o **como** do paralelismo.
+:::
+
+## 📖 Setup: dependências por fonte de dados
+
+O Broadway em si é o **núcleo** do pipeline; o conector com a fonte de dados vem em uma
+biblioteca separada. Você escolhe a dependência conforme a sua fonte:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:broadway, "~> 1.2"},
+
+    # Escolha o conector da SUA fonte (apenas um, normalmente):
+    {:broadway_sqs, "~> 0.7"},        # Amazon SQS
+    {:broadway_rabbitmq, "~> 0.8"},   # RabbitMQ
+    {:broadway_kafka, "~> 0.4"},      # Kafka
+    {:broadway_cloud_pub_sub, "~> 0.9"} # Google Cloud Pub/Sub
+  ]
+end
+```
+
+```bash
+mix deps.get
+```
+
+Para **aprender** e **testar** sem subir nenhuma infraestrutura, o próprio Broadway oferece o
+`Broadway.DummyProducer` — um producer falso que recebe mensagens que **você** injeta nos
+testes. Vamos usá-lo para ilustrar o pipeline sem depender de uma fila real.
+
+## 📖 Um pipeline Broadway completo
+
+Um pipeline é um módulo que usa `use Broadway`, declara o `start_link/1` com a configuração
+e implementa os dois callbacks principais. Vamos construir um pipeline que ingere eventos de
+pagamento e os grava no banco em lote:
+
+```elixir
+defmodule MeuApp.PagamentosPipeline do
+  use Broadway
+
+  alias Broadway.Message
+
+  def start_link(_opts) do
+    Broadway.start_link(__MODULE__,
+      name: __MODULE__,
+      # 1. PRODUCER: de onde vêm as mensagens.
+      producer: [
+        module: {BroadwaySQS.Producer, queue_url: "https://sqs.us-east-1.amazonaws.com/123/pagamentos"},
+        concurrency: 1
+      ],
+      # 2. PROCESSORS: processam cada mensagem, concorrentemente.
+      processors: [
+        default: [concurrency: 50]
+      ],
+      # 3. BATCHERS: agrupam mensagens para escrita em lote.
+      batchers: [
+        default: [concurrency: 5, batch_size: 100, batch_timeout: 1_000]
+      ]
+    )
+  end
+
+  # Chamado UMA VEZ por mensagem, em paralelo entre os processors.
+  @impl true
+  def handle_message(_processor, %Message{data: data} = message, _context) do
+    pagamento =
+      data
+      |> Jason.decode!()
+      |> validar_e_transformar()
+
+    message
+    |> Message.update_data(fn _ -> pagamento end)
+    |> Message.put_batcher(:default)
+  end
+
+  # Chamado por LOTE, depois que batch_size (ou batch_timeout) é atingido.
+  @impl true
+  def handle_batch(:default, messages, _batch_info, _context) do
+    pagamentos = Enum.map(messages, & &1.data)
+
+    # UM único INSERT com as 100 linhas — muito mais eficiente que 100 inserts.
+    MeuApp.Repo.insert_all("pagamentos", pagamentos)
+
+    # Devolvemos as mensagens: as que voltam aqui serão confirmadas (ack) na fonte.
+    messages
+  end
+
+  defp validar_e_transformar(%{"id" => id, "valor" => valor}) do
+    %{id: id, valor: valor, inserido_em: DateTime.utc_now()}
+  end
+end
+```
+
+E adicionamos o pipeline à árvore de supervisão da aplicação, como qualquer outro processo:
+
+```elixir
+# lib/meu_app/application.ex
+def start(_type, _args) do
+  children = [
+    MeuApp.Repo,
+    MeuApp.PagamentosPipeline
+  ]
+
+  Supervisor.start_link(children, strategy: :one_for_one, name: MeuApp.Supervisor)
+end
+```
+
+Vamos destrinchar cada peça.
+
+### `handle_message/3`: uma mensagem de cada vez, em paralelo
+
+O `handle_message/3` recebe **uma** mensagem por chamada — mas o Broadway roda **muitas
+cópias** dele ao mesmo tempo (o `concurrency: 50` lá em cima). Você não gerencia threads nem
+locks; só escreve a lógica para **uma** mensagem e o runtime cuida do paralelismo.
+
+Repare que a mensagem é uma struct `Broadway.Message`. Você **não** devolve um valor cru;
+você devolve a **mensagem transformada**, usando funções como:
+
+- `Message.update_data/2` — troca o `data` da mensagem pelo dado já processado.
+- `Message.put_batcher/2` — diz **para qual batcher** essa mensagem deve ir.
+- `Message.failed/2` — marca a mensagem como **falha** (não será confirmada na fonte).
+
+Se o `handle_message/3` **levantar uma exceção**, o Broadway captura, marca aquela mensagem
+como falha e segue processando as outras. Uma mensagem ruim **não derruba** o pipeline.
+
+### `handle_batch/4`: o lote é onde a escrita acontece
+
+Aqui está o coração do alto volume. Em vez de gravar no banco **uma linha por mensagem**, o
+batcher **acumula** mensagens até atingir o `batch_size` (ou estourar o `batch_timeout`) e te
+entrega **todas de uma vez** em `messages`. Você faz **um único** `insert_all`, `COPY`,
+requisição HTTP em massa, o que for — e ganha uma economia gigante de I/O.
+
+```elixir
+# Sem batcher: 100 mensagens => 100 INSERTs (lento, sobrecarrega o banco)
+# Com batcher: 100 mensagens => 1 INSERT com 100 linhas (rápido)
+```
+
+O `batch_timeout` garante que, num momento de baixo movimento, você não fique esperando
+eternamente pelas 100 mensagens — depois de 1 segundo (`1_000` ms), o lote é fechado com o
+que tiver.
+
+### Acknowledgement e tolerância a falhas, de graça
+
+Depois que `handle_batch/4` devolve as mensagens, o Broadway faz o **acknowledgement**:
+confirma para a fonte (SQS, RabbitMQ...) que aquelas mensagens foram processadas, e elas são
+**removidas** da fila. As mensagens marcadas como falha são **negadas** (nack). Tudo isso é
+automático — você só decide o que é sucesso e o que é falha.
+
+O **destino de uma mensagem negada não é decidido pelo Broadway**, e sim pelo **producer e
+pelo broker**:
+
+- No **`broadway_rabbitmq`**, um nack pode **devolver a mensagem à fila** (requeue) ou
+  rejeitá-la. Se você configurou a fila com uma _dead-letter exchange_, as mensagens rejeitadas
+  (sem requeue) vão automaticamente para a **dead-letter queue** — falaremos de como montar isso
+  na [lição de RabbitMQ e Kafka](./integracao-rabbitmq-kafka).
+- No **`broadway_kafka`**, não existe "devolver à fila": o que importa é o **offset**. Uma
+  mensagem que falha **não avança** o offset com sucesso, então pode ser reprocessada quando o
+  grupo retoma daquela posição. Lidar com "mensagem venenosa" no Kafka é, normalmente, gravá-la
+  num tópico de erro à parte e **seguir em frente** (avançar o offset mesmo assim).
+
+Ou seja: o Broadway entrega o sinal de "essa mensagem falhou"; o que acontece **depois**
+(requeue, DLQ, pular o offset) é uma propriedade da **fonte**, configurada nela.
+
+## 📖 Testando com `Broadway.DummyProducer`
+
+Você não precisa de uma fila real para desenvolver e testar o pipeline. Troque o producer por
+`Broadway.DummyProducer` e injete mensagens com `Broadway.test_batch/3`:
+
+```elixir
+defmodule MeuApp.PagamentosPipelineTest do
+  use ExUnit.Case, async: true
+
+  alias Broadway.Message
+
+  # Um pipeline real (com `use Broadway` e os callbacks), igual ao de produção,
+  # mas com o producer trocado pelo `Broadway.DummyProducer`.
+  defmodule Pipeline do
+    use Broadway
+
+    def start_link(_opts) do
+      Broadway.start_link(__MODULE__,
+        name: __MODULE__,
+        producer: [module: {Broadway.DummyProducer, []}],
+        processors: [default: [concurrency: 2]],
+        batchers: [default: [concurrency: 1, batch_size: 10]]
+      )
+    end
+
+    @impl true
+    def handle_message(_processor, %Message{data: data} = message, _context) do
+      pagamento = Jason.decode!(data)
+
+      message
+      |> Message.update_data(fn _ -> pagamento end)
+      |> Message.put_batcher(:default)
+    end
+
+    @impl true
+    def handle_batch(:default, messages, _batch_info, _context) do
+      # Em produção, aqui iria o insert_all em lote.
+      messages
+    end
+  end
+
+  setup do
+    # Sobe o pipeline com um producer falso, sem tocar em SQS de verdade.
+    start_supervised!(Pipeline)
+    :ok
+  end
+
+  test "processa e agrupa mensagens" do
+    ref = Broadway.test_batch(Pipeline, [~s({"id": 1, "valor": 100})])
+
+    # Espera o pipeline confirmar (ack) o lote.
+    assert_receive {:ack, ^ref, [_msg], []}, 2_000
+  end
+end
+```
+
+O `Broadway.test_message/3` e o `Broadway.test_batch/3` injetam mensagens e te devolvem uma
+referência; quando o pipeline confirma (ou falha) as mensagens, você recebe uma mensagem
+`{:ack, ref, sucessos, falhas}` no processo de teste. É assim que você verifica o fluxo
+**sem** infraestrutura externa.
+
+## 📖 Broadway vs. Oban: quando usar cada um
+
+Os dois processam trabalho em segundo plano, mas resolvem problemas **diferentes**. A escolha
+depende da **natureza** do trabalho:
+
+```elixir
+# OBAN -> jobs DISCRETOS, que NASCEM na sua aplicação.
+#   "Enviar e-mail de boas-vindas ao usuário 42."
+#   "Gerar o relatório mensal."
+#   "Reprocessar o pagamento X amanhã às 9h."
+#   -> Persistidos no Postgres, com retries, agendamento e unicidade.
+
+# BROADWAY -> FLUXO CONTÍNUO de mensagens que VÊM DE FORA.
+#   "Consumir 5.000 eventos/seg de uma fila SQS e gravar no banco."
+#   "Ingerir um tópico Kafka de cliques e agregar."
+#   -> Concorrência, controle de demanda e lotes embutidos.
+```
+
+A regra prática:
+
+- **Oban** quando o trabalho é uma **tarefa pontual** com identidade própria, que você quer
+  **persistir**, **agendar**, **repetir** e **observar** individualmente. Volume moderado de
+  jobs distintos.
+- **Broadway** quando há um **fluxo de alto volume contínuo** vindo de uma **fonte externa**,
+  e o que você quer é **vazão** (throughput) — processar muito, rápido, em lote, sem criar um
+  registro de job para cada mensagem.
+
+Não é incomum os dois conviverem: um pipeline Broadway ingere o fluxo e, para algumas
+mensagens que exigem trabalho pesado e agendável, **enfileira um job no Oban**.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Fazer a escrita no banco dentro do `handle_message/3` em vez de usar um batcher.** Esse é o
+erro mais caro. Se você grava uma linha por mensagem dentro do `handle_message/3`, com
+`concurrency: 50` você dispara **50 conexões** martelando o banco com inserts individuais — e
+perde toda a vantagem do Broadway.
+
+```elixir
+# ❌ ERRADO: um INSERT por mensagem, sem batcher.
+def handle_message(_p, message, _ctx) do
+  MeuApp.Repo.insert!(message.data)  # 1 insert por msg, sob alta concorrência
+  message
+end
+
+# ✅ CERTO: transforma no handle_message, GRAVA EM LOTE no handle_batch.
+def handle_message(_p, message, _ctx) do
+  Message.put_batcher(message, :default)  # só direciona ao batcher
+end
+
+def handle_batch(:default, messages, _info, _ctx) do
+  dados = Enum.map(messages, & &1.data)
+  MeuApp.Repo.insert_all("eventos", dados)  # 1 insert para o lote inteiro
+  messages
+end
+```
+:::
+
+Outros tropeços frequentes:
+
+- **Concorrência mal dimensionada — e ignorar o `pool_size` do Ecto.** `concurrency` alto
+  demais nos processors **satura** o banco ou serviços externos; baixo demais **desperdiça**
+  vazão. O ponto mais traiçoeiro envolve o **pool de conexões do Repo**: cada processo que toca
+  o banco pega uma conexão do `DBConnection`, e esse pool tem tamanho fixo (`pool_size`, **10
+  por padrão**). Se você sobe `concurrency: 50` em processors que escrevem direto no banco, são
+  50 processos disputando 10 conexões — o excedente espera e estoura com **timeout de checkout**.
+  É exatamente por isso que o **batcher ajuda**: ao agrupar 100 mensagens num único `insert_all`,
+  ele usa **uma** conexão para o lote inteiro, em vez de 50 simultâneas. Dimensione o
+  `concurrency` (e o número de batchers) **junto** com o `pool_size`; se precisar de mais
+  paralelismo no banco, **aumente o pool**. Comece modesto, **meça** com Telemetry e ajuste —
+  não chute "1000" porque parece rápido.
+- **Esquecer o `batch_timeout`.** Sem ele (ou com valor muito alto), em períodos de pouco
+  movimento as mensagens ficam **presas** esperando o `batch_size` ser atingido, e a latência
+  dispara. Configure um timeout coerente com sua tolerância de latência.
+- **Trabalho pesado e bloqueante dentro de um lote único.** O `handle_batch/4` processa o
+  lote inteiro em **um** processo; se a operação em lote é lenta, aumente o `concurrency` do
+  **batcher**, não o do processor.
+- **Não tratar mensagens venenosas (_poison messages_).** Uma mensagem que **sempre** falha
+  pode voltar à fila para sempre (no RabbitMQ com requeue) ou travar o avanço de uma partição
+  (no Kafka). Marque-a com `Message.failed/2` e isole-a na **fonte**: no RabbitMQ, declarando a
+  fila com uma _dead-letter exchange_ (veja a [lição de brokers](./integracao-rabbitmq-kafka));
+  no Kafka, gravando-a num tópico de erro e avançando o offset. Lembre: o **destino** da
+  mensagem falha é definido na configuração do **producer/broker**, não no pipeline.
+
+## ✏️ Exercícios
+
+Use um arquivo `.exs` ou um projeto Mix com o Broadway nas dependências. Tente cada um
+**antes** de abrir a solução.
+
+**1. 🟢** Escreva um `handle_message/3` que receba uma mensagem cujo `data` é uma string com
+um número (`"42"`), converta para inteiro, **dobre** o valor e atualize o `data` da mensagem
+com o resultado. Dica: use `Message.update_data/2` e `String.to_integer/1`.
+
+**2. 🟢** Em qual callback você deve fazer a **escrita em lote** no banco: `handle_message/3`
+ou `handle_batch/4`? Justifique em uma frase **por que** o outro callback seria uma má
+escolha para essa operação.
+
+**3. 🟡** Configure a chave `batchers` de um pipeline com um batcher `:default` que feche o
+lote a cada **200** mensagens **ou** a cada **2 segundos**, o que vier primeiro, usando
+**3** processos concorrentes de batcher. Escreva o trecho do keyword list.
+
+**4. 🟡** Para cada cenário, diga se você usaria **Oban** ou **Broadway** e por quê:
+- (a) "Enviar um cupom de desconto por e-mail para o cliente que acabou de se cadastrar."
+- (b) "Consumir um tópico Kafka com 10.000 eventos de telemetria por segundo e gravá-los
+  agregados no banco."
+- (c) "Gerar e enviar o relatório financeiro todo dia 1º às 6h."
+
+**5. 🔴** Escreva um `handle_message/3` que, ao receber um `data` que **não** seja um JSON
+válido, marque a mensagem como **falha** (em vez de deixar a exceção propagar), usando
+`Message.failed/2`. Para o JSON válido, direcione a mensagem ao batcher `:default`. Dica:
+`Jason.decode/1` devolve `{:ok, _}` ou `{:error, _}`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+def handle_message(_processor, message, _context) do
+  Broadway.Message.update_data(message, fn data ->
+    data
+    |> String.to_integer()
+    |> Kernel.*(2)
+  end)
+end
+```
+
+**2.**
+
+A escrita em lote deve ficar no **`handle_batch/4`**. O `handle_message/3` é chamado **uma
+vez por mensagem** e roda sob alta concorrência; colocar o `INSERT` ali geraria um insert por
+mensagem e dezenas de conexões simultâneas martelando o banco — exatamente o que o batcher
+existe para evitar, agrupando tudo num único `insert_all`.
+
+**3.**
+
+```elixir
+batchers: [
+  default: [concurrency: 3, batch_size: 200, batch_timeout: 2_000]
+]
+```
+
+`batch_size: 200` fecha o lote ao acumular 200 mensagens; `batch_timeout: 2_000` (em
+milissegundos) fecha após 2 segundos mesmo sem completar 200 — o que vier primeiro.
+
+**4.**
+
+- **(a) Oban.** É um **job discreto** que nasce na aplicação (um cadastro), com identidade
+  própria, e que você quer persistir e poder repetir se o envio falhar.
+- **(b) Broadway.** É um **fluxo contínuo de altíssimo volume** vindo de uma **fonte
+  externa** (Kafka), e o objetivo é **vazão** com escrita agregada em lote — criar um job
+  Oban por evento seria inviável.
+- **(c) Oban.** É uma **tarefa agendada** e recorrente (cron), discreta e pontual — o caso de
+  uso clássico do `Oban.Plugins.Cron`.
+
+**5.**
+
+```elixir
+def handle_message(_processor, message, _context) do
+  case Jason.decode(message.data) do
+    {:ok, decodificado} ->
+      message
+      |> Broadway.Message.update_data(fn _ -> decodificado end)
+      |> Broadway.Message.put_batcher(:default)
+
+    {:error, _motivo} ->
+      Broadway.Message.failed(message, "json_invalido")
+  end
+end
+```
+
+Ao usar `Jason.decode/1` (a versão que devolve uma tupla) em vez de `Jason.decode!/1`,
+tratamos a falha de forma controlada: a mensagem inválida é marcada com `Message.failed/2`,
+não é confirmada na fonte e não derruba o pipeline; a válida segue para o batcher.
+
+</details>
+
+## 📎 Resumo
+
+- O **Broadway** é a ferramenta para **pipelines de ingestão de alto volume** a partir de
+  fontes externas (SQS, RabbitMQ, Kafka, Pub/Sub).
+- Um pipeline tem três peças: **producer** (de onde vêm as mensagens), **processor**
+  (`handle_message/3`, concorrente, uma mensagem por vez) e **batcher** (`handle_batch/4`,
+  escrita em **lote**).
+- O Broadway entrega **concorrência configurável**, **controle de demanda**,
+  **acknowledgement** e **tolerância a falhas** prontos — uma mensagem ruim não derruba as
+  outras.
+- A **escrita em lote** vai no `handle_batch/4`, nunca no `handle_message/3`: agrupar
+  mensagens num único `insert_all` é o que dá a vazão.
+- Use `Broadway.DummyProducer` e `Broadway.test_message/3` para desenvolver e testar **sem**
+  infraestrutura real.
+- **Broadway** para fluxo contínuo de alto volume; **Oban** para jobs discretos, agendáveis e
+  persistidos. Eles podem conviver.
+
+## ➡️ Próximos passos
+
+Por baixo do Broadway está um mecanismo mais fundamental de **back-pressure** (controle de
+demanda) entre produtores e consumidores. Entender essa camada ajuda a dimensionar pipelines
+e a construir os seus próprios quando o Broadway não encaixar. É disso que tratam o
+**GenStage** e o **Flow**.
+
+👉 [GenStage e Flow](./genstage-flow)

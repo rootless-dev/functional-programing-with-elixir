@@ -1,0 +1,705 @@
+---
+sidebar_position: 5
+title: "Tokens e JWT"
+description: "Autenticação stateless para APIs com Phoenix.Token e JWT, e quando preferir cada abordagem."
+---
+
+# Tokens e JWT
+
+Na lição anterior protegemos rotas com **sessão e cookie** — o jeito clássico para apps web
+que renderizam HTML. Mas e quando o cliente **não** é um navegador? Um app mobile, um SPA em
+React, outro serviço chamando sua API: nenhum deles quer guardar cookie de sessão. Para esses
+casos, a autenticação acontece por **token**. Vamos entender as duas ferramentas mais comuns
+no mundo Elixir — `Phoenix.Token` e **JWT** (com a lib Joken) — e, principalmente, **quando**
+usar cada uma.
+
+:::note
+Esta lição é **ilustrativa**: o JWT depende da dependência externa `joken`. Mostramos os
+trechos de `mix.exs`, `config` e o código real e atual, mas para rodar você precisa do
+projeto com a dependência instalada. O `Phoenix.Token` já vem de graça com o Phoenix.
+:::
+
+## 🎯 O que você vai aprender
+
+- Por que APIs usam **token** em vez de **sessão/cookie**, e o que significa ser _stateless_.
+- Como assinar e verificar tokens com **`Phoenix.Token`** (incluindo o `max_age`).
+- O que é um **JWT**: a estrutura `header.payload.signature`, as _claims_ e a assinatura.
+- Como gerar e validar JWT com a lib **Joken**.
+- Como enviar o token no header **`Authorization: Bearer`** e ler com um **plug**.
+- Como **gerar o segredo de assinatura** com `mix phx.gen.secret` e guardá-lo com segurança.
+- O critério prático de **sessão vs token**: quando cada uma faz sentido, e o par
+  **access token + refresh token** para o trade-off de revogação.
+
+## 📖 O problema: API não tem cookie
+
+Na autenticação por sessão, o servidor guarda um identificador no cookie do navegador e
+associa esse identificador a um estado **do lado do servidor** (quem está logado). O navegador
+reenvia o cookie sozinho a cada requisição. Funciona muito bem para HTML.
+
+Uma **API** é diferente. O cliente é um programa — app mobile, front-end JavaScript, outro
+microsserviço. Ele não quer (nem deveria) lidar com cookies de sessão, e muitas vezes o
+servidor nem quer guardar estado de sessão para milhões de clientes. A solução é virar o jogo:
+em vez de o servidor lembrar quem é o cliente, o **próprio cliente carrega uma prova** de quem
+é, **assinada** pelo servidor. Essa prova é o **token**.
+
+A ideia central é a **assinatura**. O servidor monta um pedaço de dado (por exemplo, "este é o
+usuário 42"), assina com uma **chave secreta** que só ele conhece e entrega ao cliente. Quando
+o cliente devolve o token, o servidor **verifica a assinatura**: se bate, o conteúdo é
+confiável; se foi adulterado, a verificação falha. Assim o servidor confia no dado **sem
+precisar guardá-lo** — isso é ser _stateless_ (sem estado).
+
+:::tip[Vindo de POO]
+Se você vem de Spring (Java) ou ASP.NET, já viu isso: a sessão por cookie equivale ao
+`HttpSession`/`IDistributedCache`, e o token equivale ao filtro de JWT (`jjwt`,
+`Microsoft.AspNetCore.Authentication.JwtBearer`). A grande diferença em Elixir é que o
+`Phoenix.Token` resolve o caso "API do meu próprio sistema" **sem nenhuma dependência** —
+ele assina e verifica usando o `secret_key_base` que o Phoenix já tem. Só quando você precisa
+de um token **interoperável com outros sistemas** é que vale puxar uma lib de JWT.
+:::
+
+## 📖 `Phoenix.Token`: tokens assinados, sem dependência
+
+O `Phoenix.Token` faz uma coisa simples e bem feita: pega um dado qualquer, serializa,
+**assina** com o `secret_key_base` da sua aplicação e devolve uma string. Depois, verifica essa
+string de volta — checando a assinatura **e** a idade do token.
+
+São basicamente duas funções: `sign/3` para criar e `verify/4` para conferir.
+
+```elixir
+# O "contexto" pode ser o Endpoint, a conn ou o socket — qualquer coisa que
+# carregue o secret_key_base da sua app.
+token = Phoenix.Token.sign(MeuAppWeb.Endpoint, "user auth", 42)
+# => "SFMyNTY..." (uma string longa, assinada)
+```
+
+O segundo argumento, `"user auth"`, é o **salt** (um rótulo de propósito). Use rótulos
+diferentes para usos diferentes — um token de "confirmar e-mail" não deve valer como token de
+"login". O terceiro argumento é o **dado** que você quer transportar (aqui, o id do usuário).
+
+Para verificar:
+
+```elixir
+case Phoenix.Token.verify(MeuAppWeb.Endpoint, "user auth", token, max_age: 86_400) do
+  {:ok, user_id} ->
+    # assinatura válida e dentro do prazo (24h); user_id == 42
+    {:ok, user_id}
+
+  {:error, :expired} ->
+    # token venceu (passou do max_age)
+    {:error, :expired}
+
+  {:error, :invalid} ->
+    # assinatura não bate (adulterado, salt errado ou secret diferente)
+    {:error, :invalid}
+end
+```
+
+Repare no `max_age: 86_400` (em **segundos** — aqui, 24 horas). O `Phoenix.Token` **embute a
+hora de criação** no token e, na verificação, recusa tokens velhos. Você não precisa guardar
+nada do lado do servidor: a validade viaja **dentro** do token, protegida pela assinatura.
+
+:::note
+O conteúdo do `Phoenix.Token` **não é criptografado**, apenas **assinado** — qualquer um pode
+decodificar e ler o dado. A assinatura garante **integridade** (ninguém alterou) e
+**autenticidade** (foi você quem emitiu), não **sigilo**. Nunca coloque segredo dentro. Se
+precisar de conteúdo cifrado, use `Phoenix.Token` apenas para um id e busque o resto no banco,
+ou use `Plug.Crypto.encrypt/4`.
+:::
+
+### Quando usar `Phoenix.Token`
+
+É a escolha ideal quando **o emissor e o verificador são a mesma aplicação Phoenix** (ou
+compartilham o mesmo `secret_key_base`). Casos típicos:
+
+- Token de autenticação de uma **API do seu próprio sistema** consumida pelo seu app mobile/SPA.
+- Tokens de **socket** para LiveView/Channels (`Phoenix.Token` é o padrão ali).
+- Links com prazo: confirmar e-mail, redefinir senha, _magic link_.
+
+## 📖 JWT: um token que outros sistemas entendem
+
+E se o token precisar ser lido por um sistema que **não** é o seu Phoenix? Por exemplo: um
+gateway de API, um serviço escrito em Go, um provedor de identidade externo. Aí entra o **JWT**
+(_JSON Web Token_), um **padrão aberto** (RFC 7519) que qualquer linguagem sabe ler.
+
+Um JWT é uma string com **três partes** separadas por ponto:
+
+```text
+header.payload.signature
+```
+
+Cada parte é um JSON codificado em **Base64URL** (e a terceira é a assinatura). Decodificado,
+fica assim:
+
+```json
+// header — qual algoritmo assina o token
+{
+  "alg": "HS256",
+  "typ": "JWT"
+}
+```
+
+```json
+// payload — as "claims" (afirmações sobre o usuário e o token)
+{
+  "sub": "42",
+  "iss": "meu_app",
+  "exp": 1717545600,
+  "iat": 1717459200
+}
+```
+
+A terceira parte, a **signature**, é o resultado de assinar `header.payload` com a chave
+secreta. É ela que impede adulteração: mude qualquer caractere do payload e a assinatura deixa
+de bater.
+
+As _claims_ do payload têm nomes padronizados (chamados **claims registradas**):
+
+- `sub` (_subject_) — quem é o dono do token (geralmente o id do usuário).
+- `iss` (_issuer_) — quem emitiu.
+- `aud` (_audience_) — para quem o token se destina.
+- `exp` (_expiration_) — quando expira (timestamp Unix). **Validar isso é obrigatório.**
+- `iat` (_issued at_) — quando foi emitido.
+- `nbf` (_not before_) — antes deste instante o token não vale.
+
+:::warning
+Repita comigo: o payload do JWT é **legível por qualquer um**. Ele é apenas Base64 — não é
+criptografia. Cole um JWT em [jwt.io](https://jwt.io) e você lê o payload inteiro. A assinatura
+protege contra **alteração**, não contra **leitura**. **Nunca** coloque senha, CPF, número de
+cartão ou qualquer dado sensível nas claims.
+:::
+
+## 📖 Joken: gerando e validando JWT no Elixir
+
+A lib de referência para JWT em Elixir é a **Joken**. Adicione ao `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    # ... outras deps
+    {:joken, "~> 2.6"},
+    {:jason, "~> 1.4"}
+  ]
+end
+```
+
+A forma idiomática é criar um módulo de **configuração de token** com `use Joken.Config`. Ele
+centraliza o algoritmo, a chave e as regras de validação das claims.
+
+```elixir
+defmodule MeuApp.Token do
+  use Joken.Config
+
+  # token_config/0 descreve as claims: como gerá-las e como validá-las.
+  # - default_exp: validade de 1 hora (em segundos)
+  # - iss/aud: emissor e audiência esperados
+  @impl Joken.Config
+  def token_config do
+    default_claims(default_exp: 60 * 60, iss: "meu_app", aud: "meu_app")
+    |> add_claim("iss", fn -> "meu_app" end, &(&1 == "meu_app"))
+    |> add_claim("aud", fn -> "meu_app" end, &(&1 == "meu_app"))
+  end
+end
+```
+
+A chave de assinatura fica na configuração. Em `config/config.exs` (ou melhor, lendo de variável
+de ambiente em `runtime.exs`):
+
+```elixir
+config :joken, default_signer: System.get_env("JWT_SECRET") || "chave-de-dev-troque-em-prod"
+```
+
+:::warning[Gere um segredo forte — e nunca o versione]
+Aquela string `"chave-de-dev-troque-em-prod"` serve **só** para o desenvolvimento local. Em
+produção, a chave de assinatura precisa ser **longa e aleatória** — se ela vazar (ou se você
+reusar a chave de dev), qualquer pessoa forja tokens válidos e vira admin. Para gerar uma chave
+forte, use o próprio Phoenix no terminal:
+
+```bash
+mix phx.gen.secret
+# => imprime uma string aleatória de 64 caracteres, ex.: "8sJ2k...muitos caracteres...Qz"
+```
+
+Guarde o resultado numa **variável de ambiente** (`JWT_SECRET`) e leia-a em `config/runtime.exs`
+(que roda quando a release inicia, no ambiente real) — **nunca** em `config.exs` versionado:
+
+```elixir
+# config/runtime.exs (produção)
+config :joken,
+  default_signer: System.fetch_env!("JWT_SECRET")
+```
+
+O mesmo vale para o **`secret_key_base`** que o `Phoenix.Token` usa: ele também é gerado com
+`mix phx.gen.secret`, vive em variável de ambiente em produção e, se vazar, compromete **toda**
+a assinatura de cookies e tokens da app. A regra é única: segredos **fortes**, lidos do
+ambiente, **fora** do controle de versão — exatamente o cuidado que você já viu com o
+`client_secret` do [OAuth2/OIDC](./oauth2-oidc).
+:::
+
+:::tip[Vindo de POO]
+Esse módulo `MeuApp.Token` é o equivalente direto à classe de configuração de JWT que você
+escreveria com `jjwt` no Java ou `JwtSecurityTokenHandler` no .NET — onde você define
+issuer, audience, tempo de expiração e o algoritmo. A diferença é o estilo: em vez de um
+_builder_ encadeado e mutável, o Joken descreve as claims com funções de **geração** e
+**validação** (o `add_claim/4` recebe uma para criar e outra para conferir), no estilo
+funcional e declarativo que você já viu no curso.
+:::
+
+Com o módulo pronto, **gerar** um token para o usuário 42:
+
+```elixir
+{:ok, token, _claims} =
+  MeuApp.Token.generate_and_sign(%{"sub" => "42"})
+
+token
+# => "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0Mi..."
+```
+
+E **validar** um token que chegou na requisição:
+
+```elixir
+case MeuApp.Token.verify_and_validate(token) do
+  {:ok, claims} ->
+    # assinatura ok, exp/iss/aud conferidos; claims["sub"] == "42"
+    {:ok, claims}
+
+  {:error, motivo} ->
+    # assinatura inválida, token expirado, claim errada...
+    {:error, motivo}
+end
+```
+
+O importante: `verify_and_validate/1` **já confere a assinatura, a expiração (`exp`) e as
+regras** que você declarou no `token_config/0`. Você não decodifica e valida na mão — a
+biblioteca faz o trabalho pesado e devolve a tupla `{:ok, claims}` / `{:error, motivo}` que
+você já sabe tratar com `case`.
+
+## 📖 Enviando o token: `Authorization: Bearer`
+
+Por convenção (definida na RFC 6750), o cliente envia o token no header HTTP `Authorization`,
+com o prefixo `Bearer` (literalmente "portador"):
+
+```text
+Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0Mi...
+```
+
+Do lado do cliente, com `curl`, fica assim:
+
+```bash
+curl https://api.meuapp.com/me \
+  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0Mi..."
+```
+
+Cabe ao servidor **ler** esse header, **extrair** o token (tirando o `Bearer `) e **validar**.
+É exatamente isso que um plug faz.
+
+## 📖 Um plug que lê e valida o token
+
+Na lição de sessões você viu que um **plug** é uma função que recebe a `conn`, faz algo e
+devolve a `conn`. Aqui o plug vai: pegar o header, validar o token e **colocar o usuário na
+`conn`** (em `assigns`) para os controllers usarem. Se não houver token válido, responde
+**401 Unauthorized** e interrompe a cadeia com `halt/1`.
+
+```elixir
+defmodule MeuAppWeb.Plugs.AuthByToken do
+  import Plug.Conn
+  alias MeuApp.{Accounts, Token}
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    with {:ok, token} <- pega_token(conn),
+         {:ok, claims} <- Token.verify_and_validate(token),
+         {:ok, user} <- carrega_usuario(claims) do
+      assign(conn, :current_user, user)
+    else
+      _erro ->
+        conn
+        |> put_status(:unauthorized)
+        |> Phoenix.Controller.json(%{error: "não autenticado"})
+        |> halt()
+    end
+  end
+
+  # Extrai o token do header "Authorization: Bearer <token>".
+  defp pega_token(conn) do
+    case get_req_header(conn, "authorization") do
+      ["Bearer " <> token] -> {:ok, token}
+      _ -> {:error, :sem_token}
+    end
+  end
+
+  # A claim "sub" carrega o id do usuário; buscamos no banco.
+  defp carrega_usuario(%{"sub" => id}) do
+    case Accounts.get_user(id) do
+      nil -> {:error, :nao_encontrado}
+      user -> {:ok, user}
+    end
+  end
+
+  defp carrega_usuario(_), do: {:error, :sem_sub}
+end
+```
+
+Repare como o `with` encadeia os três passos que **precisam** dar `{:ok, ...}`: extrair o
+token, validar o token e carregar o usuário. Se **qualquer um** falhar, o fluxo cai no `else`
+e responde 401 — esse é o estilo idiomático de "faça tudo isto, e se algo der errado, trate em
+um lugar só".
+
+No router, basta colocar esse plug num **pipeline** de API e aplicá-lo às rotas protegidas:
+
+```elixir
+defmodule MeuAppWeb.Router do
+  use MeuAppWeb, :router
+
+  pipeline :api do
+    plug :accepts, ["json"]
+  end
+
+  pipeline :api_autenticada do
+    plug MeuAppWeb.Plugs.AuthByToken
+  end
+
+  scope "/api", MeuAppWeb do
+    pipe_through :api
+
+    post "/login", SessionController, :create
+  end
+
+  scope "/api", MeuAppWeb do
+    pipe_through [:api, :api_autenticada]
+
+    get "/me", UserController, :me
+  end
+end
+```
+
+A rota `/api/login` fica **aberta** (é onde o cliente troca usuário/senha por um token). Já o
+`/api/me` passa pelo pipeline `:api_autenticada` e só responde se o token for válido. No
+controller, o usuário já está disponível em `conn.assigns.current_user`, prontinho — o plug fez
+o trabalho.
+
+## 📖 Sessão vs token: quando usar cada uma
+
+Não é "token é moderno, sessão é velho". São ferramentas para problemas diferentes:
+
+| Aspecto | Sessão + cookie | Token (Phoenix.Token / JWT) |
+| --- | --- | --- |
+| Cliente típico | Navegador renderizando HTML | App mobile, SPA, outro serviço |
+| Estado no servidor | Sim (ou store compartilhado) | Não (_stateless_) |
+| Como viaja | Cookie automático | Header `Authorization: Bearer` |
+| Revogar na hora | Fácil (apaga a sessão) | Difícil (vale até expirar) |
+| CSRF | Precisa de proteção | Não se aplica (sem cookie) |
+
+O ponto mais importante e mais esquecido: **um token é difícil de revogar**. Como ele é
+_stateless_, um token roubado vale **até expirar**, mesmo que você "deslogue" o usuário. É por
+isso que se usa `exp` **curto** (minutos a poucas horas) somado a um _refresh token_, ou uma
+**lista de revogação** (_denylist_) no banco/cache para os casos críticos. A sessão, por
+guardar estado, você invalida na hora — basta apagá-la.
+
+### O par access token + refresh token
+
+Se o `exp` precisa ser curto para limitar o estrago de um vazamento, surge um incômodo: o
+usuário teria de **digitar a senha de novo** a cada 15 minutos. O **refresh token** resolve esse
+dilema com **dois** tokens de papéis diferentes:
+
+- **Access token** — vida **curta** (minutos). É o que você manda no `Authorization: Bearer` a
+  cada requisição. Como é _stateless_, não dá para revogá-lo antes da hora — mas isso pesa pouco,
+  porque ele expira logo.
+- **Refresh token** — vida **longa** (dias/semanas). Fica **guardado no servidor** (banco/cache),
+  associado ao usuário, e só serve para **trocar** por um novo access token. Por ser guardado, ele
+  **pode ser revogado**: basta apagá-lo do banco e o usuário perde o direito de renovar.
+
+O ciclo de renovação, em texto:
+
+```text
+1. Login: o servidor emite ACCESS (curto) + REFRESH (longo, guardado no banco).
+2. A cada request, o cliente usa o ACCESS no header Authorization: Bearer.
+3. O ACCESS expira (~15 min) → o servidor responde 401.
+4. O cliente chama POST /refresh enviando o REFRESH.
+5. O servidor confere o REFRESH no banco:
+     - válido    → emite um ACCESS novo (e, idealmente, um REFRESH novo: "rotação").
+     - revogado  → 401; o usuário precisa logar de novo.
+```
+
+:::note
+É essa combinação que dá o melhor dos dois mundos: o **access token** curto limita a janela de um
+token roubado (segurança), e o **refresh token** guardado dá de volta a **revogação na hora** que
+o token puro não tinha (basta apagá-lo) sem obrigar o usuário a relogar a todo momento
+(conveniência). É exatamente o que o OAuth2/OIDC faz — lembra do `refresh_token` (opcional) que
+o provedor devolve no passo 6 do fluxo, na [próxima lição](./oauth2-oidc)?
+:::
+
+### Revogando um access token: a denylist por `jti`
+
+O refresh token resolve a revogação "no fim do prazo", mas e quando você precisa **matar um
+access token específico agora** (o usuário clicou em "sair de todos os dispositivos", ou você
+detectou um token vazado)? Como o access token é _stateless_, não há o que apagar — ele vale até
+`exp`. A saída é manter uma **lista de revogação** (_denylist_): uma pequena tabela com os tokens
+proibidos, que o plug de verificação **consulta** antes de aceitar qualquer token.
+
+Não se guarda o token inteiro, e sim o seu **identificador**: a claim `jti` (_JWT ID_), um id
+único que você coloca em cada token na emissão. Quando um token é revogado, você grava o `jti`
+dele na denylist; na verificação, se o `jti` estiver lá, o token é recusado mesmo com assinatura
+válida e dentro do prazo.
+
+Primeiro, garanta que cada token nasça com um `jti`. O `default_claims/1` do Joken **já gera o
+`jti`** automaticamente, então basta validar que ele veio:
+
+```elixir
+defmodule MeuApp.Token do
+  use Joken.Config
+
+  @impl Joken.Config
+  def token_config do
+    # default_claims já inclui jti (id único) e exp; aqui só ajustamos os prazos.
+    default_claims(default_exp: 15 * 60, iss: "meu_app")
+  end
+end
+```
+
+Para o **armazenamento** da denylist, há duas escolhas conceituais comuns:
+
+- **ETS** (tabela em memória do BEAM): leitura/escrita rápidas, simples para um único nó. A
+  desvantagem é que o conteúdo **some quando a app reinicia** e **não é compartilhado entre nós**
+  de um cluster.
+- **Banco de dados** (uma tabela `revoked_tokens`): persiste entre reinícios e é visível por
+  todos os nós. É a escolha quando a revogação **precisa sobreviver** a um deploy.
+
+Um detalhe importante: você só precisa guardar o `jti` revogado **até o `exp` daquele token**.
+Depois que ele expira, a própria validação de `exp` já o recusa — então um job periódico pode
+**limpar** as entradas vencidas da denylist, mantendo-a pequena.
+
+Veja o esqueleto com **ETS** (conceitual). Uma tabela guarda `{jti, exp}`; revogar é inserir,
+checar é procurar:
+
+```elixir
+defmodule MeuApp.TokenDenylist do
+  @table :revoked_tokens
+
+  # Chame uma vez na subida da app (ex.: num GenServer/Supervisor).
+  def init, do: :ets.new(@table, [:named_table, :public, :set])
+
+  @doc "Marca o jti como revogado até o instante exp (timestamp Unix)."
+  def revoke(jti, exp), do: :ets.insert(@table, {jti, exp})
+
+  @doc "true se o jti está na denylist (token proibido)."
+  def revoked?(jti), do: :ets.member(@table, jti)
+end
+```
+
+Com **banco**, a ideia é a mesma, só troca o backend (uma tabela `revoked_tokens` com colunas
+`jti` e `exp`):
+
+```elixir
+# revogar: grava o jti
+Repo.insert!(%RevokedToken{jti: jti, exp: exp})
+
+# checar: existe alguma linha com esse jti?
+def revoked?(jti) do
+  Repo.exists?(from r in RevokedToken, where: r.jti == ^jti)
+end
+```
+
+Por fim, o **plug de verificação** ganha um passo a mais: depois de validar assinatura e `exp`,
+ele consulta a denylist e recusa o token revogado. É só estender o `with` do plug que já vimos:
+
+```elixir
+def call(conn, _opts) do
+  with {:ok, token} <- pega_token(conn),
+       {:ok, claims} <- Token.verify_and_validate(token),
+       false <- MeuApp.TokenDenylist.revoked?(claims["jti"]),
+       {:ok, user} <- carrega_usuario(claims) do
+    assign(conn, :current_user, user)
+  else
+    _erro ->
+      conn
+      |> put_status(:unauthorized)
+      |> Phoenix.Controller.json(%{error: "não autenticado"})
+      |> halt()
+  end
+end
+```
+
+Repare no `false <- MeuApp.TokenDenylist.revoked?(...)`: se o `jti` estiver na denylist,
+`revoked?/1` devolve `true`, o `with` **não casa** com `false`, cai no `else` e responde 401 —
+exatamente o caminho de um token inválido. Esse é o custo da revogação imediata: você abre mão de
+parte do _stateless_ (agora cada request **consulta** a denylist), mas em troca consegue invalidar
+um access token na hora, sem esperar o `exp`.
+
+Regra prática:
+
+- App web que serve **HTML** (controllers tradicionais, LiveView)? **Sessão** (lição anterior).
+- **API** consumida por mobile/SPA/serviços? **Token**. Se o emissor e o verificador são a sua
+  própria app Phoenix, prefira **`Phoenix.Token`** (mais simples, sem dependência). Se o token
+  precisa ser entendido por **outros sistemas**, use **JWT** com Joken.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Não validar a assinatura nem a expiração.** O pecado capital do JWT é decodificar o payload
+(que é só Base64) e **confiar nele sem verificar a assinatura**. Sem checar a assinatura,
+qualquer pessoa forja um token dizendo que é o usuário `1` e vira admin. Sempre use
+`verify_and_validate/1` (Joken) ou `Phoenix.Token.verify/4` — nunca apenas decodifique. E
+**sempre** valide o `exp`: um token sem expiração que vaza vale para sempre.
+:::
+
+Outros tropeços frequentes:
+
+- **Guardar dados sensíveis no payload.** O payload do JWT é **legível** (Base64, não cifrado).
+  Senha, CPF, cartão, token de terceiros: nada disso entra nas claims. Coloque só um id e busque
+  o resto no banco.
+- **Usar o mesmo salt para tudo no `Phoenix.Token`.** O salt é um rótulo de propósito. Um token
+  de "redefinir senha" não deve ser aceito como token de "login". Use salts diferentes para usos
+  diferentes.
+- **Esquecer o prefixo `Bearer `.** O header é `Authorization: Bearer <token>`, com um espaço.
+  Esquecer o `Bearer ` (ou casá-lo com letra trocada) faz o pattern matching no plug falhar e
+  todo mundo toma 401. Atenção ao formato exato.
+- **`max_age` em milissegundos.** No `Phoenix.Token`, o `max_age` é em **segundos**. Passar
+  `86_400_000` achando que são 24h te dá quase 3 mil anos de validade.
+- **Achar que token é criptografia.** Assinatura garante **integridade e autenticidade**, não
+  **sigilo**. Trafegue sempre por **HTTPS** — sem TLS, o token roubado é usado por quem
+  interceptou.
+
+## ✏️ Exercícios
+
+Os exercícios assumem um projeto Phoenix com `joken` instalado. Tente resolver **antes** de
+abrir a solução.
+
+**1. 🟢** Usando `Phoenix.Token`, escreva uma chamada que **assina** o id de usuário `7` com o
+salt `"user auth"` e o `MeuAppWeb.Endpoint`. Em seguida, escreva a chamada de **verificação**
+com validade de 2 horas, tratando os três casos com `case`: sucesso, expirado e inválido.
+
+**2. 🟢** Olhando o payload JSON de um JWT abaixo, responda: (a) quem é o dono do token? (b) o
+token expira? (c) há algo aqui que **não deveria** estar no payload? Por quê?
+
+```json
+{
+  "sub": "42",
+  "iss": "meu_app",
+  "exp": 1717545600,
+  "senha": "123456"
+}
+```
+
+**3. 🟡** Escreva a função `pega_token/1` de um plug, que recebe a `conn` e devolve
+`{:ok, token}` quando o header `Authorization` está no formato `Bearer <token>`, ou
+`{:error, :sem_token}` caso contrário. Use `get_req_header/2` e pattern matching.
+
+**4. 🟡** Crie um módulo `MeuApp.Token` com `use Joken.Config` cujo `token_config/0` defina
+expiração de **15 minutos** e issuer `"meu_app"`. Em seguida, escreva as chamadas para **gerar**
+um token com `sub` igual a `"99"` e para **validá-lo**.
+
+**5. 🔴** Para cada cenário, diga se você usaria **sessão** ou **token** e justifique em uma
+frase: (a) um blog em LiveView com área de admin; (b) um app React Native que consome a sua
+API; (c) um serviço de cobrança que precisa que o gateway de pagamento (escrito em Go) leia e
+valide o token de identidade do usuário.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+# Assinar
+token = Phoenix.Token.sign(MeuAppWeb.Endpoint, "user auth", 7)
+
+# Verificar com validade de 2 horas (7_200 segundos)
+case Phoenix.Token.verify(MeuAppWeb.Endpoint, "user auth", token, max_age: 7_200) do
+  {:ok, user_id} -> "ok, usuário #{user_id}"
+  {:error, :expired} -> "token expirado"
+  {:error, :invalid} -> "token inválido"
+end
+```
+
+O `max_age` é em **segundos**, por isso 2 horas viram `7_200`.
+
+**2.**
+
+- **(a)** O dono é o usuário identificado pela claim `sub`: `"42"` (_subject_).
+- **(b)** Sim, expira: a claim `exp` (`1717545600`, um timestamp Unix) marca a expiração.
+- **(c)** O campo `"senha": "123456"` **não pode** estar ali. O payload do JWT é apenas Base64,
+  **legível por qualquer um** — colocar a senha (ou qualquer dado sensível) é um vazamento
+  direto. No payload entra só um id; o resto se busca no banco.
+
+**3.**
+
+```elixir
+defp pega_token(conn) do
+  case Plug.Conn.get_req_header(conn, "authorization") do
+    ["Bearer " <> token] -> {:ok, token}
+    _ -> {:error, :sem_token}
+  end
+end
+```
+
+O pattern `["Bearer " <> token]` casa uma lista de **um** elemento que **começa** com
+`"Bearer "` e liga o restante a `token`. Qualquer outro formato cai no `_` e devolve o erro.
+
+**4.**
+
+```elixir
+defmodule MeuApp.Token do
+  use Joken.Config
+
+  @impl Joken.Config
+  def token_config do
+    default_claims(default_exp: 15 * 60, iss: "meu_app")
+    |> add_claim("iss", fn -> "meu_app" end, &(&1 == "meu_app"))
+  end
+end
+
+# Gerar
+{:ok, token, _claims} = MeuApp.Token.generate_and_sign(%{"sub" => "99"})
+
+# Validar
+case MeuApp.Token.verify_and_validate(token) do
+  {:ok, claims} -> "ok, sub #{claims["sub"]}"
+  {:error, motivo} -> "falhou: #{inspect(motivo)}"
+end
+```
+
+O `default_exp: 15 * 60` define 15 minutos (em segundos). `verify_and_validate/1` já confere
+assinatura, `exp` e a regra de `iss`.
+
+**5.**
+
+- **(a) Sessão.** É um app que renderiza HTML (LiveView) num navegador; o cookie de sessão é o
+  caminho natural e ainda permite revogar o login na hora.
+- **(b) Token.** O cliente é um app mobile, que não lida com cookie de sessão; ele envia o token
+  no header `Authorization: Bearer`. Como emissor e verificador são a sua própria API,
+  `Phoenix.Token` basta.
+- **(c) JWT.** O token precisa ser **lido e validado por outro sistema** (um serviço em Go), e o
+  JWT é um padrão aberto que qualquer linguagem entende — exatamente o caso de
+  interoperabilidade que justifica o JWT sobre o `Phoenix.Token`.
+
+</details>
+
+## 📌 Resumo
+
+- APIs autenticam por **token** (não cookie): o cliente carrega uma prova **assinada** pelo
+  servidor e a envia a cada requisição — é o modelo _stateless_.
+- **`Phoenix.Token`** assina e verifica tokens sem nenhuma dependência, usando o
+  `secret_key_base`. O `max_age` (em **segundos**) embute a validade no próprio token.
+- Um **JWT** tem três partes: `header.payload.signature`. O payload guarda **claims**
+  (`sub`, `iss`, `exp`, `iat`...) e é apenas **Base64** — **legível**, nunca para segredos.
+- A lib **Joken** gera (`generate_and_sign/1`) e valida (`verify_and_validate/1`) JWT, conferindo
+  **assinatura e expiração** por você.
+- O token viaja no header **`Authorization: Bearer <token>`**; um **plug** o extrai, valida e
+  põe o usuário em `conn.assigns` — ou responde **401** e dá `halt`.
+- O **segredo de assinatura** (`JWT_SECRET`/`secret_key_base`) se gera com
+  **`mix phx.gen.secret`**, vive em **variável de ambiente** e **nunca** é versionado.
+- Como token é difícil de revogar, use `exp` **curto** + um **refresh token** (longo, guardado e
+  revogável no servidor): o access curto limita o estrago, o refresh devolve a revogação sem
+  obrigar o usuário a relogar.
+- **Sessão** para apps web com HTML/LiveView (fácil de revogar); **token** para APIs.
+  `Phoenix.Token` quando emissor e verificador são a sua app; **JWT** quando outros sistemas
+  precisam ler o token.
+
+## ➡️ Próximos passos
+
+Vimos como **a sua própria** API emite e valida tokens. Mas e quando o login vem de **fora** —
+"Entrar com o Google", "Entrar com o GitHub", um provedor de identidade corporativo? Esses
+fluxos de delegação e SSO são governados por dois padrões que usam tokens (inclusive JWT) por
+baixo: o **OAuth2** e o **OpenID Connect**.
+
+👉 [OAuth2 e OpenID Connect](./oauth2-oidc)

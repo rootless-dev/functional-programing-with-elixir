@@ -1,0 +1,354 @@
+---
+sidebar_position: 5
+title: "Ferramentas do dia a dia"
+description: "Formatador de código, ElixirLS no editor, compilação e produtividade."
+---
+
+# Ferramentas do dia a dia
+
+Você já tem o Elixir instalado e sabe abrir o IEx. Agora vamos montar o ambiente em que você
+vai realmente trabalhar: um formatador que mantém o código sempre arrumado, um editor que
+entende Elixir de verdade e o hábito de levar os avisos do compilador a sério. São três
+coisas simples que, juntas, mudam muito o seu dia a dia.
+
+## 🎯 O que você vai aprender
+
+- Como usar o `mix format` e o arquivo `.formatter.exs` para manter o código **consistente**.
+- Como instalar o **ElixirLS** no seu editor para ganhar autocompletar, "ir para definição"
+  e erros em tempo real.
+- O que é `mix compile` e por que **tratar os warnings** é tão importante.
+- Como garantir, na **integração contínua (CI)**, que ninguém esqueça de formatar o código.
+
+## 📖 `mix format`: o fim das discussões sobre estilo
+
+Espaço ou tabulação? Quebra a linha aqui ou ali? Em Elixir, essa conversa simplesmente não
+existe: a linguagem vem com um **formatador oficial**, o `mix format`. Ele reescreve seus
+arquivos seguindo um estilo único, definido pela própria equipe do Elixir.
+
+Pegue um arquivo bagunçado como este:
+
+```elixir
+defmodule Conta do
+  def saldo( c ),    do: c.saldo
+end
+```
+
+Rode o formatador:
+
+```bash
+mix format lib/conta.ex
+```
+
+E o arquivo vira:
+
+```elixir
+defmodule Conta do
+  def saldo(c), do: c.saldo
+end
+```
+
+Sem argumentos, `mix format` formata **todos** os arquivos do projeto que casam com a
+configuração:
+
+```bash
+mix format
+```
+
+A grande vantagem não é a estética: é que **todo mundo no time escreve igual**. Os _diffs_
+no Git mostram só o que mudou de verdade, sem ruído de espaçamento, e ninguém perde tempo
+revisando vírgula fora do lugar.
+
+### O arquivo `.formatter.exs`
+
+Quando você cria um projeto com `mix new`, ele já vem com um arquivo `.formatter.exs` na
+raiz. É ele que diz **quais arquivos** o formatador deve cuidar:
+
+```elixir
+# Usado pelo "mix format"
+[
+  inputs: ["{mix,.formatter}.exs", "{config,lib,test}/**/*.{ex,exs}"]
+]
+```
+
+A chave `inputs` é uma lista de padrões de caminho. A tradução em português é: "formate o
+`mix.exs`, o próprio `.formatter.exs`, e todos os arquivos `.ex`/`.exs` dentro de `config`,
+`lib` e `test`". Você raramente precisa mexer aqui no começo — o padrão já cobre tudo que
+importa.
+
+:::tip[Vindo de POO]
+Se você vem do mundo JavaScript/TypeScript, já conviveu com **Prettier** (formatação) e
+**ESLint** (estilo e regras). Em Java/C#, talvez **google-java-format** ou o formatador do
+próprio IDE. A diferença é que em Elixir esse formatador é **oficial e único**: não há
+plugins concorrentes nem "guerra de configurações". O estilo é padronizado para a comunidade
+inteira, então qualquer projeto Elixir parece familiar.
+:::
+
+## 📖 ElixirLS: deixe o editor entender o seu código
+
+Editar Elixir só com destaque de cores é como dirigir sem retrovisores. O que você quer é um
+**Language Server** — um programa que roda ao lado do editor, analisa seu projeto e oferece
+recursos inteligentes. No mundo Elixir, o mais usado é o **ElixirLS** (Elixir Language
+Server).
+
+Com ele instalado, você ganha:
+
+- **Autocompletar** de funções e módulos enquanto digita.
+- **Ir para a definição** (saltar direto para onde uma função foi escrita).
+- **Erros e avisos em tempo real**, sublinhados no editor, sem precisar compilar à mão.
+- **Formatação ao salvar**, integrando o `mix format` ao seu fluxo.
+- Documentação ao passar o mouse sobre uma função.
+
+Como instalar, conforme o editor:
+
+- **VS Code**: abra a aba de extensões e instale a extensão **"ElixirLS: Elixir support and
+  debugger"**. Pronto: ela já traz o servidor embutido.
+- **Neovim**: use o `nvim-lspconfig` e configure o servidor `elixirls`, apontando para o
+  executável `language_server.sh` do ElixirLS.
+- **Outros editores** (Emacs, Helix, Zed...): praticamente todos suportam o protocolo LSP e
+  conseguem conversar com o ElixirLS.
+
+Para a formatação ao salvar funcionar no VS Code, ative o formatar ao salvar e escolha o
+ElixirLS como formatador padrão para Elixir nas configurações do editor.
+
+:::tip[Vindo de POO]
+Isso é o equivalente ao que a IntelliJ faz por Java ou o que o servidor de linguagem do C#
+faz no Visual Studio: aquele "cérebro" que sabe onde cada coisa está definida e completa o
+código para você. A diferença é o **protocolo aberto** (LSP): em vez de um IDE monolítico, é
+um servidor (o ElixirLS) que conversa com qualquer editor compatível. Você escolhe o editor;
+a inteligência é a mesma.
+:::
+
+## 📖 `mix compile` e a regra de ouro: warning é problema
+
+O `mix compile` transforma o seu código-fonte em algo que a BEAM (a máquina virtual do
+Elixir) consegue executar. Na maioria das vezes você nem o chama diretamente: `mix test`,
+`iex -S mix` e `mix run` compilam o que for preciso antes de rodar. Ainda assim, vale
+conhecê-lo:
+
+```bash
+mix compile
+```
+
+O ponto realmente importante aqui são os **warnings** (avisos). O compilador do Elixir é
+muito bom em apontar problemas que **não** impedem a compilação, mas quase sempre indicam um
+bug. Veja o que acontece ao compilar uma função com uma variável criada e nunca usada:
+
+```bash
+Compiling 2 files (.ex)
+    warning: variable "mensagem" is unused (if the variable is not meant to be used, prefix it with an underscore)
+    │
+  3 │     mensagem = "Olá!"
+    │     ~~~~~~~~
+    │
+    └─ lib/saudacao.ex:3:5: Saudacao.ola/1
+```
+
+O código compilou — mas esse aviso está praticamente gritando "você quis usar essa variável
+e esqueceu?". Outros warnings comuns avisam sobre funções que não existem, cláusulas de
+`case` que nunca serão alcançadas e variáveis que você "religou" sem querer.
+
+A regra de ouro: **trate warning como erro**. Não acumule avisos. Quando a saída da
+compilação está limpa, qualquer aviso novo salta aos olhos. Quando há cinquenta avisos
+antigos, o aviso importante se esconde no meio deles.
+
+:::note
+Em projetos sérios, é comum configurar a compilação para **falhar** quando houver qualquer
+aviso, usando a flag `--warnings-as-errors`:
+
+```bash
+mix compile --warnings-as-errors
+```
+
+Assim o próprio CI barra um código com avisos, e o problema nunca chega à branch principal.
+:::
+
+:::tip[Fixe os warnings como erro de uma vez no `mix.exs`]
+Digitar a flag toda vez é fácil de esquecer. A prática recomendada hoje é tornar isso
+**permanente** no projeto, adicionando `elixirc_options` ao `project/0` do `mix.exs`:
+
+```elixir
+def project do
+  [
+    app: :ola,
+    version: "0.1.0",
+    elixir: "~> 1.19",
+    elixirc_options: [warnings_as_errors: true],
+    start_permanent: Mix.env() == :prod,
+    deps: deps()
+  ]
+end
+```
+
+Com isso, **qualquer** `mix compile` (e, por tabela, `mix test` e `iex -S mix`) passa a falhar
+diante de um aviso — sem você precisar lembrar da flag `--warnings-as-errors`. É a forma mais
+útil no dia a dia de manter a compilação sempre limpa.
+:::
+
+## 📖 Garantindo qualidade no CI
+
+As ferramentas acima brilham quando rodam **automaticamente**. Em uma esteira de CI
+(GitHub Actions, GitLab CI etc.), você quer reprovar qualquer alteração mal formatada
+**antes** de aceitá-la. Para isso existe o modo de verificação do formatador:
+
+```bash
+mix format --check-formatted
+```
+
+Esse comando **não modifica** nada. Ele apenas checa se todos os arquivos já estão
+formatados. Se estiverem, ele termina em silêncio com código de saída `0` (sucesso). Se
+algum não estiver, ele lista os arquivos, mostra o que mudaria e termina com código `1`
+(falha) — o que faz o CI reprovar a entrega:
+
+```bash
+** (Mix) mix format failed due to --check-formatted.
+The following files are not formatted:
+
+  * lib/x.ex
+```
+
+Combinando os dois hábitos, uma checagem mínima de qualidade no CI costuma ser:
+
+```bash
+mix format --check-formatted
+mix compile --warnings-as-errors
+mix test
+```
+
+Formate, compile sem avisos, teste. Se qualquer um falhar, a entrega não passa. Simples e
+eficaz.
+
+## 🧪 Experimente no IEx
+
+Algumas dessas ferramentas vivem no terminal, mas você pode explorar a documentação direto do
+IEx com o _helper_ `h`. Abra o IEx (`iex`) e experimente:
+
+```elixir
+# 1. Ver a documentação de uma função
+iex> h String.upcase
+# => imprime a descrição, exemplos e assinaturas de String.upcase
+
+# 2. Ver o que um módulo oferece
+iex> h Enum
+# => imprime a documentação geral do módulo Enum
+
+# 3. Descobrir a versão do Elixir em uso
+iex> System.version()
+# => "1.19.5"
+```
+
+O `h` é o seu "ElixirLS de bolso" dentro do terminal: sempre que esquecer o que uma função
+faz, pergunte a ele em vez de abrir o navegador.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer de formatar antes de commitar.** O CI vai reprovar com
+  `mix format failed due to --check-formatted`. Solução: rode `mix format` (sem flags) para
+  corrigir, depois `mix format --check-formatted` para confirmar, e só então faça o commit.
+- **Confundir `mix format` com `mix format --check-formatted`.** O primeiro **altera** os
+  arquivos; o segundo **só verifica** e nunca toca em nada. Use o `--check-formatted`
+  apenas no CI ou para conferir.
+- **Ignorar os warnings do compilador.** "Compilou, então está bom" é uma armadilha. Cada
+  aviso é uma pista de um possível bug — variável não usada, função inexistente, cláusula
+  inalcançável. Mantenha a compilação **limpa**.
+- **Achar que o ElixirLS substitui o `mix`.** O editor te ajuda a escrever, mas a fonte da
+  verdade continua sendo o `mix` no terminal: é ele que o CI executa. Se o editor diz que
+  está tudo certo mas `mix compile` reclama, confie no `mix`.
+:::
+
+## ✏️ Exercícios
+
+Para os exercícios abaixo, crie um projeto de testes com `mix new ferramentas_lab` e trabalhe
+dentro dele.
+
+**1. 🟢** Dentro do projeto, crie o arquivo `lib/bagunca.ex` com este conteúdo
+**propositalmente mal formatado** e depois rode `mix format`. Compare o antes e o depois.
+
+```elixir
+defmodule Bagunca do
+  def soma( a,b ) ,   do:    a+b
+end
+```
+
+**2. 🟢** Rode `mix format --check-formatted` **antes** de formatar o arquivo do exercício 1
+e observe o código de saída e a mensagem. Depois rode `mix format`, rode a verificação de
+novo e compare o resultado.
+
+**3. 🟡** Crie uma função em que uma variável é atribuída mas nunca usada (por exemplo, uma
+variável `total` que você esquece de retornar) e rode `mix compile`. Leia o warning, entenda
+o que ele aponta e corrija o código até a compilação ficar **sem avisos**.
+
+**4. 🔴** Abra o arquivo `.formatter.exs` do projeto e explique, em uma frase, o que faria a
+linha `inputs: ["lib/**/*.ex"]`. Em seguida, pense: por que o padrão de fábrica inclui também
+`config`, `test` e os arquivos `.exs`?
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Depois de `mix format lib/bagunca.ex`, o arquivo fica assim:
+
+```elixir
+defmodule Bagunca do
+  def soma(a, b), do: a + b
+end
+```
+
+O formatador removeu os espaços extras dentro dos parênteses, ajustou o espaço depois da
+vírgula, normalizou o `,   do:` para `, do:` e colocou um único espaço ao redor do `+`.
+
+**2.** **Antes** de formatar, com o arquivo bagunçado, a saída é parecida com:
+
+```bash
+** (Mix) mix format failed due to --check-formatted.
+The following files are not formatted:
+
+  * lib/bagunca.ex
+```
+
+e o código de saída é `1` (falha). **Depois** de rodar `mix format`, o
+`mix format --check-formatted` termina em silêncio, com código de saída `0` (sucesso) —
+porque agora não há nada a corrigir. É exatamente esse `0`/`1` que o CI usa para aprovar ou
+reprovar.
+
+**3.** Um exemplo que dispara o aviso:
+
+```elixir
+defmodule Saudacao do
+  def ola(nome) do
+    total = 0
+    nome
+  end
+end
+```
+
+Ao compilar, surge `warning: variable "total" is unused`. A correção depende da intenção: se
+a variável era mesmo desnecessária, **remova** a linha `total = 0`. Se ela existir só para
+documentar algo e for descartada de propósito, renomeie para `_total`. Em ambos os casos, a
+compilação volta a ficar limpa.
+
+**4.** A linha `inputs: ["lib/**/*.ex"]` faria o `mix format` cuidar **apenas** dos arquivos
+`.ex` dentro de `lib` (e subpastas), ignorando todo o resto. O padrão de fábrica é mais
+abrangente porque você também quer formatar a **configuração** (`config`), os **testes**
+(`test`) e os arquivos de **script** `.exs` (como o próprio `mix.exs` e os arquivos de teste,
+que usam a extensão `.exs`). Limitar a `lib/**/*.ex` deixaria boa parte do projeto fora do
+formatador.
+
+</details>
+
+## 📌 Resumo
+
+- `mix format` reescreve seu código no **estilo oficial** do Elixir; o `.formatter.exs`
+  define **quais arquivos** ele cuida pela chave `inputs`.
+- O **ElixirLS** dá ao seu editor autocompletar, "ir para definição" e erros em tempo real —
+  é um Language Server que conversa via LSP com VS Code, Neovim e outros.
+- `mix compile` gera o código executável, mas o que mais importa são os **warnings**: trate
+  cada aviso como um problema a corrigir e mantenha a compilação limpa.
+- No **CI**, use `mix format --check-formatted` (que falha com código `1` se algo estiver mal
+  formatado) e, opcionalmente, `mix compile --warnings-as-errors` para barrar avisos.
+
+## ➡️ Próximos passos
+
+Com o ambiente afiado — formatador, editor inteligente e compilação limpa — chegou a hora de
+colocar tudo em prática construindo algo de verdade, do zero.
+
+👉 [Mini-projeto: Olá, mundo funcional](./mini-projeto)

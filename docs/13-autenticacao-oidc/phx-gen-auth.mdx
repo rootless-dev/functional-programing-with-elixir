@@ -1,0 +1,416 @@
+---
+sidebar_position: 3
+title: "Autenticação pronta com phx.gen.auth"
+description: "Gerar um sistema de login completo e seguro com mix phx.gen.auth e entender o que ele cria."
+---
+
+# Autenticação pronta com phx.gen.auth
+
+Você já entendeu **o que** é autenticação, hashing de senha e sessões. Agora vem a parte
+prazerosa: o Phoenix tem um gerador **oficial** que cria um sistema de login completo,
+seguro e idiomático com **um único comando**. Em vez de copiar código de um tutorial
+qualquer (e herdar as falhas dele), você ganha um esqueleto revisado pelos mantenedores do
+framework. Nesta lição vamos rodar o gerador, migrar o banco e — o mais importante — **ler**
+o que ele produziu, porque esse código gerado é uma das melhores aulas de Elixir/Phoenix que
+existem.
+
+:::note
+Esta lição pressupõe um projeto **Phoenix** já criado e um **PostgreSQL** rodando, porque o
+gerador cria tabelas e telas reais. Se você ainda não tem um app, crie um com
+`mix phx.new minha_app` antes de continuar. Vamos usar o app de exemplo `minha_app` o tempo todo.
+:::
+
+## 🎯 O que você vai aprender
+
+- Como gerar um sistema de autenticação por sessão completo com `mix phx.gen.auth`.
+- O que **exatamente** o gerador cria: contexto `Accounts`, schemas `User` e `UserToken`,
+  changesets, telas (cadastro, login, recuperação de senha) e os plugs/hooks de proteção.
+- Como **rodar a migration** e por que pular esse passo quebra tudo.
+- Por que estudar **código gerado** é uma das formas mais rápidas de aprender Phoenix.
+- O papel da **confirmação por email** e por que não dá para ignorá-la.
+
+## 📖 O que é o `phx.gen.auth`
+
+`mix phx.gen.auth` é um **gerador de código**. Você passa três argumentos — o **contexto**,
+o **schema** e a **tabela** — e ele escreve, no seu projeto, todos os arquivos de um sistema
+de autenticação por sessão:
+
+```bash
+mix phx.gen.auth Accounts User users
+```
+
+Lendo da esquerda para a direita:
+
+- `Accounts` é o **contexto** — o módulo de fronteira que agrupa toda a lógica de contas
+  (`MinhaApp.Accounts`). É por ele que o resto da aplicação fala com usuários.
+- `User` é o **schema** principal (`MinhaApp.Accounts.User`), que mapeia uma linha da tabela.
+- `users` é o nome da **tabela** no banco.
+
+Diferente de muitos geradores, ele **não** é uma caixa-preta: tudo que ele cria fica no
+**seu** repositório, em arquivos que você lê, entende e modifica. É código seu a partir do
+momento em que roda.
+
+:::tip[Vindo de POO]
+Se você vem de Rails, isso lembra o `devise`; de Spring, lembra o Spring Security com seus
+_starters_; de Laravel, o `Laravel Breeze`/`Jetstream`. A grande diferença é a **filosofia**.
+Muitos desses scaffolds escondem a mágica dentro de uma _gem_/dependência que você só
+configura por fora — quando precisa customizar, briga com a biblioteca. O `phx.gen.auth`
+faz o oposto: ele **despeja o código no seu projeto** e some. Não há uma dependência mágica
+de "autenticação" rodando escondida; há arquivos `.ex` normais que você pode ler de cabo a
+rabo. É a mesma diferença entre "herdar de uma classe-base cheia de comportamento implícito"
+e "ter o código na mão para editar".
+:::
+
+## 📖 Antes de rodar: o que o gerador espera
+
+O `phx.gen.auth` precisa de duas coisas no `mix.exs`: uma biblioteca para fazer **hash de
+senha** e o **Ecto** configurado. Em projetos Phoenix recentes a recomendação é o
+`bcrypt_elixir`. O próprio gerador, ao rodar, pergunta qual algoritmo você quer e adiciona a
+dependência se faltar. Para referência, é assim que ela aparece:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:phoenix, "~> 1.8"},
+    {:phoenix_live_view, "~> 1.0"},
+    {:ecto_sql, "~> 3.13"},
+    {:postgrex, ">= 0.0.0"},
+    {:bcrypt_elixir, "~> 3.0"}
+  ]
+end
+```
+
+O `bcrypt_elixir` faz o hashing **lento e salgado** que você estudou nos fundamentos — é ele
+que transforma a senha em um hash impossível de reverter. Nunca guardamos a senha em texto
+puro.
+
+## 📖 Na prática: gerando e migrando
+
+São basicamente três passos. Faça um por um e leia a saída de cada comando.
+
+### 1. Rodar o gerador
+
+```bash
+mix phx.gen.auth Accounts User users
+```
+
+Ele vai listar todos os arquivos que criou e alterou — guarde esse log, ele é o seu mapa.
+Ao final, o gerador imprime instruções pedindo dois comandos: buscar as dependências novas e
+rodar a migration.
+
+### 2. Buscar dependências (caso ele tenha adicionado o `bcrypt_elixir`)
+
+```bash
+mix deps.get
+```
+
+### 3. Rodar a migration
+
+Esse passo é **obrigatório**. O gerador só escreveu o **arquivo** de migration; o banco ainda
+não tem as tabelas. Aplique-as com:
+
+```bash
+mix ecto.migrate
+```
+
+Pronto. Suba o servidor e visite as rotas novas:
+
+```bash
+mix phx.server
+# Acesse /users/register para cadastrar e /users/log-in para entrar
+```
+
+## 📖 O mapa: o que foi criado
+
+Vale abrir o `lib/minha_app/accounts/` e o `lib/minha_app_web/` para ver a estrutura. De
+forma resumida, o gerador produz três camadas.
+
+### O contexto `Accounts`
+
+O coração de tudo é `lib/minha_app/accounts.ex` — o **contexto**, a API pública de contas.
+Toda a aplicação fala com usuários **por aqui**, nunca mexendo no `Repo` direto. Algumas das
+funções que ele expõe:
+
+```elixir
+# lib/minha_app/accounts.ex (trechos representativos)
+defmodule MinhaApp.Accounts do
+  # Busca por credenciais — devolve o usuário só se a senha confere
+  def get_user_by_email_and_password(email, password)
+
+  # Registro de um novo usuário (aplica o changeset e insere)
+  def register_user(attrs)
+
+  # Gera e guarda um token de sessão; valida-o depois
+  def generate_user_session_token(user)
+  def get_user_by_session_token(token)
+
+  # Fluxos de email: confirmação e troca de senha
+  def deliver_user_confirmation_instructions(user, url_fun)
+  def deliver_user_reset_password_instructions(user, url_fun)
+end
+```
+
+Repare na fronteira: o `Web` chama `Accounts.register_user(...)` e recebe de volta o velho
+`{:ok, user}` ou `{:error, changeset}`. O contexto esconde Ecto, hashing e tokens. É
+exatamente a separação de responsabilidades que estudamos em contextos.
+
+### Os schemas `User` e `UserToken`
+
+```elixir
+# lib/minha_app/accounts/user.ex (trecho)
+defmodule MinhaApp.Accounts.User do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "users" do
+    field :email, :string
+    field :password, :string, virtual: true, redact: true
+    field :hashed_password, :string, redact: true
+    field :confirmed_at, :utc_datetime
+
+    timestamps(type: :utc_datetime)
+  end
+end
+```
+
+Três detalhes valem ouro aqui:
+
+- O campo `:password` é **`virtual: true`**: ele existe no formulário e no changeset, mas
+  **nunca** é gravado no banco. O que persiste é o `:hashed_password`.
+- O `redact: true` faz com que o valor **nunca apareça** em logs nem na inspeção — a mesma
+  ideia do `@derive Inspect` que vimos em protocols, aplicada a campos sensíveis.
+- O `:confirmed_at` guarda **quando** o usuário confirmou o email. Enquanto for `nil`, a
+  conta está pendente.
+
+O `UserToken` (`lib/minha_app/accounts/user_token.ex`) é o schema da tabela `users_tokens`.
+Ele guarda tokens **com contexto** — por exemplo `"session"`, `"confirm"` e
+`"reset_password"` —, cada um com regra de expiração própria. Em vez de uma senha eterna,
+cada ação ganha um token de vida curta.
+
+### Os changesets de registro e de senha
+
+Dentro do `User` o gerador escreve changesets especializados — um para cada operação. Os
+principais:
+
+```elixir
+# lib/minha_app/accounts/user.ex (trechos dos changesets)
+
+# Usado no cadastro: valida o email e faz o hash da senha
+def registration_changeset(user, attrs, opts \\ []) do
+  user
+  |> cast(attrs, [:email, :password])
+  |> validate_email(opts)
+  |> validate_password(opts)
+end
+
+# Usado na troca de senha: exige a nova senha e a confirma
+def password_changeset(user, attrs, opts \\ []) do
+  user
+  |> cast(attrs, [:password])
+  |> validate_confirmation(:password, message: "as senhas não conferem")
+  |> validate_password(opts)
+end
+```
+
+O `validate_password` aplica tamanho mínimo e, no fim, chama o `bcrypt_elixir` para gerar o
+`hashed_password`. Você está vendo, na prática, **changesets como pipeline de validação** —
+tema que estudamos no Ecto — agora aplicados a um caso real de segurança.
+
+### As telas e os plugs
+
+Na camada Web o gerador cria as páginas (cadastro, login, recuperação e troca de senha,
+configurações de conta) e — a peça central — o módulo `MinhaAppWeb.UserAuth`, em
+`lib/minha_app_web/user_auth.ex`. É ele que contém os **plugs** e os **hooks** de LiveView
+que protegem rotas:
+
+```elixir
+# lib/minha_app_web/user_auth.ex (plugs gerados, nomes representativos)
+
+# Coloca o usuário logado (ou nil) na conn, lendo o token da sessão
+def fetch_current_user(conn, _opts)
+
+# Exige login: se não houver usuário, redireciona para /users/log-in
+def require_authenticated_user(conn, _opts)
+
+# Impede que um usuário já logado veja telas de login/cadastro
+def redirect_if_user_is_authenticated(conn, _opts)
+```
+
+No `router.ex`, o gerador adiciona um `import MinhaAppWeb.UserAuth`, pluga o
+`fetch_current_user` no _pipeline_ do browser e cria _scopes_ protegidos por
+`require_authenticated_user`. Não vamos destrinchar os plugs agora — eles são o tema da
+**próxima** lição. Por ora, basta saber que existem e onde moram.
+
+## 📖 Por que estudar código gerado é didático
+
+Pode soar estranho "aprender lendo código que você não escreveu", mas aqui faz todo sentido:
+
+- É código **idiomático e revisado**. O `phx.gen.auth` foi desenhado por mantenedores do
+  Phoenix e passou por anos de _feedback_ de segurança. É um exemplo de referência de como
+  estruturar contexto, schema e camada Web.
+- Ele junta **tudo** que você estudou até agora num caso real: pattern matching nas funções,
+  o par `{:ok, _}` / `{:error, _}`, changesets, contextos, plugs. É a teoria virando produto.
+- Como é o **seu** código (não uma dependência opaca), você pode abrir, anotar, quebrar de
+  propósito e ver o que acontece. Geradores são uma das melhores formas de **explorar** um
+  framework: você lê uma implementação correta e, ao customizá-la, aprende o porquê de cada
+  escolha.
+
+A regra de ouro: **não saia editando antes de ler**. Passe os olhos no contexto e no `User`
+gerados pelo menos uma vez antes de mudar qualquer coisa.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de rodar a migration.** Este é o tropeço número um. Você roda o gerador, sobe o
+servidor, tenta se cadastrar e leva um erro de "relação `users` não existe". O gerador só
+**escreveu o arquivo** de migration — ele não toca no banco. Sempre rode:
+
+```bash
+mix ecto.migrate
+```
+
+Se você rodou o gerador em um banco que ainda nem existe, crie-o antes com `mix ecto.create`.
+:::
+
+Outros tropeços frequentes:
+
+- **Pular a confirmação de email.** O gerador cria todo o fluxo de confirmação por um bom
+  motivo: ele garante que o email **existe** e **pertence** a quem se cadastrou. Em
+  desenvolvimento, o email "enviado" aparece numa caixa de saída local (acesse `/dev/mailbox`)
+  — não há SMTP de verdade. É tentador ignorar isso, mas em produção essa etapa bloqueia
+  cadastros falsos e contas órfãs. Configure um adaptador de email real (via `Swoosh`) antes
+  de ir ao ar.
+- **Mexer no `Repo` direto, ignorando o contexto.** O gerador montou uma fronteira em
+  `Accounts` justamente para você **não** espalhar lógica de usuário pela aplicação. Chame
+  `Accounts.register_user(...)`, não `Repo.insert(...)` espalhado por aí.
+- **Tentar gravar a senha em texto.** O campo `:password` é `virtual` de propósito. Se você
+  "consertar" isso removendo o `virtual: true`, vai expor senhas em texto puro no banco — o
+  oposto do que o gerador protege.
+- **Rodar o gerador num projeto sem Ecto/Postgres configurado.** Sem o `Repo` e o banco, não
+  há onde criar as tabelas. Garanta `mix ecto.create` funcionando antes.
+
+## ✏️ Exercícios
+
+Faça em um projeto Phoenix de teste (pode ser um `mix phx.new lab_auth` descartável).
+
+**1. 🟢** Crie um app novo (`mix phx.new lab_auth`), entre na pasta, gere a autenticação com
+`mix phx.gen.auth Accounts User users`, busque dependências e rode a migration. Suba o
+servidor e cadastre um usuário em `/users/register`. Que rota você usa para fazer **login**
+depois?
+
+**2. 🟢** Abra `lib/lab_auth/accounts/user.ex` e localize o campo de senha. Por que ele é
+declarado como `virtual: true` e `redact: true`? Em uma frase cada, explique o efeito de
+remover um e de remover o outro.
+
+**3. 🟡** No contexto `lib/lab_auth/accounts.ex`, encontre a função que autentica por email e
+senha. Qual é o nome dela e o que ela devolve quando a senha está **errada**? (Dica: ela usa
+pattern matching e o `bcrypt_elixir` para comparar.)
+
+**4. 🟡** Sem subir um servidor SMTP, descubra para onde vão os emails de confirmação em
+desenvolvimento. Cadastre um usuário, abra essa caixa de saída local e confirme a conta pelo
+link. Depois confira no banco (ou via `IEx`) que o campo `confirmed_at` deixou de ser `nil`.
+
+**5. 🔴** Abra `lib/lab_auth_web/router.ex` e identifique três coisas que o gerador adicionou:
+(a) o `import` do módulo de autenticação, (b) o plug que carrega o usuário atual no pipeline
+do browser e (c) um _scope_ protegido por `require_authenticated_user`. Explique, em poucas
+linhas, o que aconteceria se você **removesse** o plug do item (b) das rotas protegidas.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```bash
+mix phx.new lab_auth
+mix phx.gen.auth Accounts User users
+mix deps.get
+mix ecto.migrate
+mix phx.server
+```
+
+A rota de login gerada é **`/users/log-in`**. A de cadastro é `/users/register`. (Em versões
+mais antigas do gerador a rota aparecia como `/users/log_in`; confira sempre o `router.ex`
+do **seu** projeto, que é a fonte da verdade.)
+
+**2.**
+
+```elixir
+field :password, :string, virtual: true, redact: true
+```
+
+- `virtual: true` faz o campo existir **só em memória** (no changeset e no formulário); ele
+  **não** vira coluna no banco. Removê-lo faria o Ecto tentar persistir a senha em texto puro
+  — uma falha grave de segurança.
+- `redact: true` faz o valor **nunca aparecer** em logs nem na inspeção (`inspect`). Removê-lo
+  poderia vazar a senha digitada em mensagens de erro e logs.
+
+**3.**
+
+A função é **`get_user_by_email_and_password/2`**. Ela busca o usuário pelo email e usa o
+`bcrypt_elixir` (`Bcrypt.verify_pass/2` por baixo) para comparar a senha. Quando a senha
+está errada — ou o email não existe — ela devolve **`nil`**, e não o usuário. O gerador ainda
+faz uma comparação "no-op" quando o usuário não existe para evitar _timing attacks_ (o tempo
+de resposta não denuncia se o email existe).
+
+**4.**
+
+Em desenvolvimento, o Phoenix usa o adaptador **local** do `Swoosh`, que não envia nada de
+verdade: os emails ficam numa caixa de saída na memória, visível em **`/dev/mailbox`**.
+Cadastre o usuário, abra `http://localhost:4000/dev/mailbox`, clique no email de confirmação
+e siga o link. Para verificar o efeito no banco, no IEx (`iex -S mix`):
+
+```elixir
+LabAuth.Accounts.get_user_by_email("voce@exemplo.com").confirmed_at
+# => ~U[2026-06-04 12:00:00Z]  (deixou de ser nil após confirmar)
+```
+
+**5.**
+
+No `router.ex` gerado você encontra:
+
+```elixir
+import LabAuthWeb.UserAuth
+
+pipeline :browser do
+  # ... outros plugs ...
+  plug :fetch_current_user
+end
+
+scope "/", LabAuthWeb do
+  pipe_through [:browser, :require_authenticated_user]
+  # rotas que exigem login
+end
+```
+
+Se você **removesse** o `plug :fetch_current_user`, a `conn` nunca teria o usuário atual
+carregado. O `require_authenticated_user` não encontraria ninguém logado e **redirecionaria
+todo mundo** para a tela de login — mesmo usuários autenticados —, porque a informação de
+quem está logado nunca chegou a ser lida da sessão. É o `fetch_current_user` que transforma o
+token da sessão em um usuário na `conn`; sem ele, todo o resto fica cego.
+
+</details>
+
+## 📎 Resumo
+
+- `mix phx.gen.auth Accounts User users` gera um sistema de **login por sessão** completo e
+  seguro, com **código no seu próprio projeto** (não uma dependência opaca).
+- Ele cria três camadas: o **contexto** `Accounts` (a API pública de contas), os **schemas**
+  `User` e `UserToken` com seus **changesets**, e a camada **Web** (telas + o módulo
+  `UserAuth` com plugs e hooks).
+- O campo `:password` é **`virtual`** e **`redact`**: a senha nunca é persistida em texto nem
+  aparece em logs; o que fica no banco é o `hashed_password` gerado pelo `bcrypt_elixir`.
+- **Rodar a migration** (`mix ecto.migrate`) é obrigatório — o gerador só escreve o arquivo,
+  não cria as tabelas.
+- A **confirmação por email** não é opcional: ela valida o dono do email e bloqueia contas
+  falsas. Em dev, os emails aparecem em `/dev/mailbox`.
+- Ler **código gerado** é didático: é uma implementação idiomática e revisada que junta tudo
+  que você estudou — contextos, changesets, pattern matching e plugs.
+
+## ➡️ Próximos passos
+
+Você já tem o sistema gerado e sabe **o que** cada arquivo faz. Falta entender a engrenagem
+que decide quem entra e quem é barrado: como o token vira uma sessão e como os **plugs**
+protegem rotas no router. É o que vamos destrinchar a seguir.
+
+👉 [Sessões e plugs](./sessoes-e-plugs)

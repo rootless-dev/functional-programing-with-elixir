@@ -1,0 +1,637 @@
+---
+sidebar_position: 8
+title: "Componentes e forms"
+description: "Function components reutilizáveis (attr/slot) e formulários ligados a changesets."
+---
+
+# Componentes e forms
+
+Até agora montamos páginas com HEEx solto dentro dos templates. Funciona, mas não escala:
+você acaba copiando o mesmo bloco de HTML por toda parte. O Phoenix 1.7+ resolve isso com
+**function components** — pequenas funções que recebem dados e devolvem HEEx — e com um
+conjunto de componentes prontos (os `core_components`) para os tijolos mais comuns de uma UI:
+botões, inputs, tabelas e formulários. Nesta lição você aprende a **escrever** os seus e a
+**ligar** um formulário a um changeset do Ecto.
+
+## 🎯 O que você vai aprender
+
+- O que é um **function component**: uma função que recebe `assigns` e devolve HEEx com `~H`.
+- Como declarar a "assinatura" de um componente com `attr` e `slot`.
+- Como usar os **core_components** gerados (`<.button>`, `<.input>`, `<.table>`, `<.form>`).
+- Como transformar um **changeset** (ou um map) em um form com `to_form/1`.
+- O **ciclo de um formulário**: renderizar → submeter → validar com o changeset → mostrar erros.
+
+## 📖 O que é um function component
+
+Um function component é, literalmente, **uma função**. Ela recebe um único argumento — um
+map de `assigns` (os dados a renderizar) — e devolve um trecho de HEEx montado com o sigil
+`~H`. Por convenção, o nome da função é o nome do componente.
+
+```elixir
+defmodule MeuAppWeb.Components.Badge do
+  use Phoenix.Component
+
+  def badge(assigns) do
+    ~H"""
+    <span class="rounded-full bg-zinc-200 px-2 py-1 text-sm">
+      {@texto}
+    </span>
+    """
+  end
+end
+```
+
+Repare em `{@texto}`: dentro do HEEx, `@texto` lê o assign chamado `texto`, e as chaves `{}`
+**interpolam** uma expressão Elixir no meio da marcação. (No Phoenix 1.7+, `{...}` é a forma
+moderna de interpolar; o antigo `<%= %>` ainda existe, mas as chaves são preferidas para
+expressões simples.)
+
+Para **usar** um component, escreve-se ele como se fosse uma tag, com um ponto na frente do
+nome. Os atributos da "tag" viram os assigns:
+
+```heex
+<.badge texto="Novo" />
+```
+
+Quando o component mora em **outro** módulo, você primeiro o importa (ou usa o nome
+totalmente qualificado). Importando, fica assim no template que vai consumi-lo:
+
+```heex
+<%!-- supondo `import MeuAppWeb.Components.Badge` no módulo que renderiza --%>
+<.badge texto="Promoção" />
+```
+
+:::tip[Vindo de POO]
+Se você vem de React/Vue/Angular, isto vai parecer familiar: um function component do Phoenix
+é o equivalente direto de um **componente de UI** que recebe **props** e devolve markup. A
+diferença é que aqui não há estado interno escondido nem ciclo de vida no componente — ele é
+uma **função pura** de `assigns` para HTML. Vindo de Rails, pense num **partial** com
+parâmetros nomeados; vindo de Spring/Thymeleaf, num **fragment** reutilizável. A grande
+vantagem do modelo do Phoenix é que o component é só uma função normal: dá para testar,
+compor e mover entre arquivos sem cerimônia.
+:::
+
+## 📖 Declarando a assinatura: `attr` e `slot`
+
+Um component sem contrato é frágil: qualquer um pode passar atributos errados e você só
+descobre em produção. Por isso o Phoenix deixa você **declarar** quais atributos o component
+aceita, com `attr`, e quais blocos de conteúdo ele recebe, com `slot`. Essas declarações
+viram **validação em tempo de compilação** e documentação.
+
+```elixir
+defmodule MeuAppWeb.Components.Card do
+  use Phoenix.Component
+
+  attr :titulo, :string, required: true
+  attr :destaque, :boolean, default: false
+  attr :rest, :global
+
+  slot :inner_block, required: true
+
+  def card(assigns) do
+    ~H"""
+    <div class={["rounded border p-4", @destaque && "border-blue-500"]} {@rest}>
+      <h3 class="font-bold">{@titulo}</h3>
+      <div class="mt-2">
+        {render_slot(@inner_block)}
+      </div>
+    </div>
+    """
+  end
+end
+```
+
+Três coisas importantes aqui:
+
+- `attr :titulo, :string, required: true` exige o atributo: esquecer de passá-lo gera um
+  **aviso de compilação**, não um erro silencioso em runtime.
+- `attr :rest, :global` captura atributos HTML extras (como `id`, `data-...`, `phx-click`) que
+  você não declarou um a um. No HEEx, `{@rest}` "espalha" esses atributos no elemento.
+- `slot :inner_block` é o **conteúdo entre as tags** de abertura e fechamento. `render_slot/1`
+  o injeta no lugar certo.
+
+No uso, o `inner_block` é tudo que fica **dentro** do component:
+
+```heex
+<.card titulo="Resumo do pedido" destaque>
+  <p>Total: R$ 250,00</p>
+  <p>Itens: 3</p>
+</.card>
+```
+
+Tudo entre `<.card ...>` e `</.card>` chega ao component como `@inner_block` e é renderizado
+por `render_slot(@inner_block)`. Note também o `destaque` sozinho: para um `attr` booleano,
+escrever só o nome equivale a `destaque={true}`.
+
+:::tip[Vindo de POO]
+`attr` é o equivalente a declarar o **tipo das props** de um componente (como `propTypes` ou
+uma interface de props em TypeScript), e `slot` é o `children` do React ou o `<slot>` do
+Web Components / Vue. A diferença boa: o Phoenix verifica os `attr` na **compilação**, então
+um atributo obrigatório esquecido aparece como aviso ao compilar, não como tela quebrada.
+:::
+
+## 📖 Os core_components: a UI que já vem pronta
+
+Todo projeto novo criado com `mix phx.new` ganha um arquivo `core_components.ex` cheio de
+function components prontos. Eles são apenas componentes como os que você acabou de escrever —
+só que já feitos para os casos mais comuns. Os que você mais vai usar:
+
+- `<.button>` — um botão estilizado.
+- `<.input>` — um campo de formulário que já entende `label`, `type` e **erros**.
+- `<.table>` — uma tabela com colunas declaradas por slots.
+- `<.form>` — o componente de formulário (veremos a seguir em detalhe).
+- `<.flash>` — mensagens de aviso/erro temporárias.
+
+Como os core_components já vêm importados no seu módulo web (via o `use MeuAppWeb, :html`),
+você os usa direto, sem `import`:
+
+```heex
+<.button phx-click="salvar">Salvar</.button>
+
+<.table id="usuarios" rows={@usuarios}>
+  <:col :let={usuario} label="Nome">{usuario.nome}</:col>
+  <:col :let={usuario} label="E-mail">{usuario.email}</:col>
+</.table>
+```
+
+Na `<.table>`, cada `<:col>` é um **slot nomeado** com seu próprio atributo `label`, e
+`:let={usuario}` recebe a linha atual da lista `@usuarios` — é o slot devolvendo dados para
+quem o usa. Você não precisa entender o interior da `<.table>` para usá-la; basta o contrato.
+
+## 📖 Formulários: o problema que o `<.form>` resolve
+
+Um formulário web tem um ciclo conhecido: o usuário preenche campos, envia, o servidor
+**valida**, e — se algo estiver errado — devolve a página **com os erros ao lado dos campos**
+e os valores preenchidos preservados. Fazer isso na mão é trabalhoso e cheio de detalhes
+(nomes de campos, valores atuais, mensagens de erro por campo).
+
+No Phoenix, a peça que carrega tudo isso é um **`Phoenix.HTML.Form`** — um struct que sabe,
+para cada campo: o **nome** HTML correto, o **valor atual** e os **erros**. Você raramente o
+constrói à mão. Em vez disso, usa `to_form/1`.
+
+:::note[Recap rápido: o que é um changeset]
+Daqui pra frente os exemplos usam **changeset** o tempo todo. Se precisar relembrar
+([módulo de Ecto](/docs/ecto-banco-de-dados)): um changeset é uma struct que recebe atributos
+crus (`cast`), aplica **validações** (`validate_required`, etc.) e **acumula os erros** por
+campo. É exatamente porque ele carrega esses erros que o `<.form>`/`<.input>` conseguem mostrar
+a mensagem certa ao lado de cada campo, sem você escrever um `if` por campo.
+:::
+
+### `to_form/1`: do changeset (ou map) para o form
+
+`to_form/1` transforma um **changeset** do Ecto (do módulo de Ecto) ou um **map** simples num
+`Phoenix.HTML.Form` pronto para renderizar. A partir de um changeset, ele já sabe os valores,
+os tipos e — crucialmente — os **erros** de validação.
+
+```elixir
+# A partir de um changeset do Ecto (caso mais comum em CRUDs):
+changeset = Catalogo.change_produto(%Produto{})
+form = to_form(changeset)
+
+# A partir de um map simples (formulários sem schema, como uma busca):
+form = to_form(%{"termo" => ""}, as: :busca)
+```
+
+O `as:` define o **prefixo** dos nomes dos campos no HTML (por exemplo, `busca[termo]`).
+Quando o form vem de um changeset, o prefixo é inferido do nome do schema, então você
+normalmente não precisa passá-lo.
+
+### O componente `<.form>` e o `<.input>`
+
+Com o form em mãos, renderizamos com `<.form>` e ligamos cada campo com `<.input field={...}>`.
+O `<.input>` dos core_components extrai do `field` o nome, o valor e os erros — você não
+escreve nada disso manualmente.
+
+```heex
+<.form for={@form} action={~p"/produtos"} method="post">
+  <.input field={@form[:nome]} label="Nome" />
+  <.input field={@form[:preco]} type="number" label="Preço" step="0.01" />
+  <.input field={@form[:descricao]} type="textarea" label="Descrição" />
+
+  <.button>Criar produto</.button>
+</.form>
+```
+
+Pontos a destacar:
+
+- `for={@form}` recebe o `Phoenix.HTML.Form` que veio do `to_form/1`.
+- `action={~p"/produtos"}` usa o sigil `~p` (**rotas verificadas**): se essa rota não existir
+  no router, o Phoenix avisa em tempo de compilação.
+- `@form[:nome]` é um **acesso de campo**: devolve a `FormField` daquele campo, com nome,
+  valor e erros já embutidos. É isso que o `<.input>` consome via `field={...}`.
+
+Quando o changeset tiver erros para um campo, o `<.input>` daquele campo mostra a mensagem
+**automaticamente** — porque os erros viajam dentro da `FormField`. Você não escreve um `if`
+para cada campo.
+
+### Dois campos escondidos: `_csrf_token` e `_method`
+
+O `<.form>` não gera só os campos visíveis: ele injeta **dois `<input type="hidden">`** que
+resolvem dois problemas clássicos do HTML.
+
+- **`_csrf_token`** — um token anti-CSRF. O pipeline `:browser` inclui o plug
+  `:protect_from_forgery`, que **exige** esse token em todo `POST`/`PUT`/`PATCH`/`DELETE`
+  vindo de um formulário. O `<.form>` insere o token certo automaticamente; por isso um form
+  comum simplesmente funciona, enquanto um `<form>` HTML escrito à mão tende a quebrar com
+  `InvalidCSRFTokenError`.
+- **`_method`** — um truque para "fingir" verbos que o HTML não suporta. Um `<form>` de
+  navegador só sabe disparar **GET** ou **POST** — não há como um formulário mandar um `PUT`,
+  `PATCH` ou `DELETE` nativamente. Quando você escreve `<.form method="put">` (ou usa um
+  `<.link method="delete">`), o Phoenix manda um **POST** de verdade, mas coloca um campo
+  escondido `_method=put`. No servidor, o plug **`Plug.MethodOverride`** (que você viu no
+  Endpoint, dentro do pipeline `:browser`) lê esse `_method` e **reescreve** o verbo da
+  requisição para `PUT` antes de o router escolher a rota. É assim que o form de **edição**
+  do mesmo `<.form>` consegue cair na rota `PUT /projects/:id` — sem você escrever JavaScript
+  nem um endpoint extra.
+
+```heex
+<%!-- form de edição: vira um POST com _method=put no fio --%>
+<.form for={@form} action={~p"/projects/#{@project}"} method="put">
+  <.input field={@form[:title]} label="Título" />
+  <.button>Salvar</.button>
+</.form>
+```
+
+:::tip[Vindo de POO]
+O `_method` é exatamente o mesmo truque do `_method` hidden field do **Rails** (`form_with`) e
+do `@Html.HttpMethodOverride` / `X-HTTP-Method-Override` do ASP.NET: como o HTML nasceu só com
+GET e POST, o framework simula os outros verbos com um campo escondido lido no servidor. O
+`_csrf_token` é o irmão do `@csrf` do Spring Security ou do `csrf_meta_tags` do Rails — a
+defesa contra _cross-site request forgery_ que vem ligada por padrão no caminho de navegador.
+:::
+
+## 📖 Ligando o form a um changeset: o ciclo completo
+
+Vamos juntar tudo num CRUD clássico com um **controller**. Suponha um schema `Produto` e um
+contexto `Catalogo` (do módulo de Ecto) com as funções usuais:
+
+```elixir
+# lib/meu_app/catalogo.ex (trechos relevantes)
+defmodule MeuApp.Catalogo do
+  alias MeuApp.Repo
+  alias MeuApp.Catalogo.Produto
+
+  # Devolve um changeset "em branco" para o formulário de criação.
+  def change_produto(%Produto{} = produto, attrs \\ %{}) do
+    Produto.changeset(produto, attrs)
+  end
+
+  # Tenta inserir; devolve {:ok, produto} ou {:error, changeset}.
+  def create_produto(attrs) do
+    %Produto{}
+    |> Produto.changeset(attrs)
+    |> Repo.insert()
+  end
+end
+```
+
+O schema traz a função `changeset/2` com as validações (vimos isso no módulo de Ecto):
+
+```elixir
+# lib/meu_app/catalogo/produto.ex (trecho)
+defmodule MeuApp.Catalogo.Produto do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "produtos" do
+    field :nome, :string
+    field :preco, :decimal
+    field :descricao, :string
+    timestamps()
+  end
+
+  def changeset(produto, attrs) do
+    produto
+    |> cast(attrs, [:nome, :preco, :descricao])
+    |> validate_required([:nome, :preco])
+    |> validate_length(:nome, min: 2)
+    |> validate_number(:preco, greater_than: 0)
+  end
+end
+```
+
+Agora o controller. Ele tem duas ações em jogo: `new` (mostra o formulário vazio) e `create`
+(recebe o submit, valida e decide o que fazer):
+
+```elixir
+# lib/meu_app_web/controllers/produto_controller.ex
+defmodule MeuAppWeb.ProdutoController do
+  use MeuAppWeb, :controller
+
+  alias MeuApp.Catalogo
+  alias MeuApp.Catalogo.Produto
+
+  def new(conn, _params) do
+    changeset = Catalogo.change_produto(%Produto{})
+    render(conn, :new, form: to_form(changeset))
+  end
+
+  def create(conn, %{"produto" => produto_params}) do
+    case Catalogo.create_produto(produto_params) do
+      {:ok, produto} ->
+        conn
+        |> put_flash(:info, "Produto criado com sucesso.")
+        |> redirect(to: ~p"/produtos/#{produto}")
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        render(conn, :new, form: to_form(changeset))
+    end
+  end
+end
+```
+
+Olhe o `case`: este é exatamente o padrão `{:ok, _}` / `{:error, _}` que você já conhece. No
+caminho feliz, redirecionamos. No caminho de erro, **renderizamos a mesma página `new` de
+novo** — mas agora com um form criado a partir do **changeset inválido**. Como esse changeset
+carrega os erros (e os valores que o usuário digitou), o template os exibe sozinho.
+
+O template `new` consome o `@form` exatamente como antes:
+
+```heex
+<%!-- lib/meu_app_web/controllers/produto_html/new.html.heex --%>
+<.header>Novo produto</.header>
+
+<.form for={@form} action={~p"/produtos"} method="post">
+  <.input field={@form[:nome]} label="Nome" />
+  <.input field={@form[:preco]} type="number" label="Preço" step="0.01" />
+  <.input field={@form[:descricao]} type="textarea" label="Descrição" />
+
+  <.button>Criar produto</.button>
+</.form>
+```
+
+E o router conecta as rotas:
+
+```elixir
+# lib/meu_app_web/router.ex (dentro do scope "/")
+resources "/produtos", ProdutoController
+```
+
+### O par `edit`/`update`: reaproveitando o mesmo form
+
+Editar é tão comum quanto criar, e o bonito é que **o mesmo formulário** serve aos dois — só
+muda o `action`. O par é `edit` (mostra o form **preenchido**) e `update` (recebe o submit e
+salva). No contexto, você já tem `change_produto/2` (com o produto existente) e `update_produto/2`:
+
+```elixir
+def edit(conn, %{"id" => id}) do
+  produto = Catalogo.get_produto!(id)
+  changeset = Catalogo.change_produto(produto)
+  render(conn, :edit, produto: produto, form: to_form(changeset))
+end
+
+def update(conn, %{"id" => id, "produto" => produto_params}) do
+  produto = Catalogo.get_produto!(id)
+
+  case Catalogo.update_produto(produto, produto_params) do
+    {:ok, produto} ->
+      conn
+      |> put_flash(:info, "Produto atualizado.")
+      |> redirect(to: ~p"/produtos/#{produto}")
+
+    {:error, %Ecto.Changeset{} = changeset} ->
+      render(conn, :edit, produto: produto, form: to_form(changeset))
+  end
+end
+```
+
+A diferença para o `new`/`create` é mínima: o changeset parte do **produto existente** (e não
+de `%Produto{}`), e o `action` do form aponta para a rota do recurso, não para a coleção:
+
+```heex
+<%!-- edit.html.heex — mesmo <.form>, action diferente --%>
+<.form for={@form} action={~p"/produtos/#{@produto}"} method="put">
+  <.input field={@form[:nome]} label="Nome" />
+  <.input field={@form[:preco]} type="number" label="Preço" step="0.01" />
+  <.button>Salvar</.button>
+</.form>
+```
+
+Como o HTML não tem `PUT` nativo, o `<.form method="put">` manda um **POST** com o campo
+escondido `_method=put`, e o `Plug.MethodOverride` o reescreve para `PUT` — caindo na ação
+`update`. É o mesmo mecanismo dos campos escondidos que vimos acima. Um único form, dois donos:
+`new` e `edit`.
+
+:::tip[Vindo de POO]
+O `<.form for={@form}>` com `<.input field={@form[:nome]}>` é o equivalente ao **model
+binding** que você conhece de outros frameworks: o `th:field="*{nome}"` do Spring/Thymeleaf,
+o `form_with model: @produto` do Rails, ou o `asp-for` do ASP.NET MVC. Em todos eles, o
+framework liga um campo do formulário a um campo do modelo e reaproveita o valor e os erros
+de validação. A diferença no Phoenix é **onde** mora a validação: não em anotações no modelo
+(`@NotNull`, `@Size`), mas em um **changeset explícito**, que é só um dado que você passa
+pelo pipe. Os erros não "aparecem por mágica" — eles estão no changeset, e o `<.input>`
+apenas os lê.
+:::
+
+## 📖 E no LiveView? Validação enquanto digita
+
+O mesmo `<.form>` e `<.input>` funcionam dentro de um LiveView, mas lá o form ganha um
+superpoder: validar **a cada tecla**, sem recarregar a página. Isso é só uma prévia (o
+LiveView tem sua própria lição), mas o ponto é mostrar que **o componente é o mesmo** — muda
+só quem dispara a validação.
+
+```heex
+<.form for={@form} phx-change="validate" phx-submit="save">
+  <.input field={@form[:nome]} label="Nome" />
+  <.input field={@form[:preco]} type="number" label="Preço" />
+  <.button>Salvar</.button>
+</.form>
+```
+
+```elixir
+# Dentro do LiveView
+def handle_event("validate", %{"produto" => params}, socket) do
+  changeset =
+    %Produto{}
+    |> Catalogo.change_produto(params)
+    |> Map.put(:action, :validate)
+
+  {:noreply, assign(socket, form: to_form(changeset))}
+end
+```
+
+O `Map.put(:action, :validate)` é o que destrava a exibição dos erros: por padrão, um
+changeset "limpo" (sem `:action`) não mostra erros, para não encher a tela de vermelho antes
+de o usuário sequer interagir. Ao definir uma `:action`, você diz "pode mostrar".
+
+## ⚠️ Erros comuns
+
+:::warning
+**Passar o changeset direto para `<.form for={...}>` em vez de um form.** No Phoenix 1.7+, o
+`for` espera um `Phoenix.HTML.Form`, não um `Ecto.Changeset`. Sempre converta antes com
+`to_form/1`:
+
+```elixir
+# ❌ Erro: passando o changeset cru
+render(conn, :new, changeset: Catalogo.change_produto(%Produto{}))
+
+# ✅ Certo: converta com to_form/1 e use o assign :form
+render(conn, :new, form: to_form(Catalogo.change_produto(%Produto{})))
+```
+:::
+
+Outros tropeços frequentes:
+
+- **Não re-renderizar com o changeset inválido no ramo de erro.** Se no `{:error, changeset}`
+  você esquecer de chamar `to_form(changeset)` e renderizar de novo, o usuário perde os valores
+  digitados **e** não vê erro nenhum. O ramo de erro deve sempre devolver o form do changeset
+  inválido.
+- **Esperar que os erros apareçam num changeset sem `:action` (no LiveView).** Um changeset
+  recém-criado tem `valid?: false` mas **não** mostra erros na tela até receber uma `:action`
+  (`:validate`, `:insert`, etc.). No fluxo de controller isso é automático porque o
+  `Repo.insert` já marca a action; no LiveView, marque com `Map.put(changeset, :action, :validate)`.
+- **Construir o nome do campo na mão** (algo como `name="produto[nome]"` escrito por você).
+  Não faça isso: use `<.input field={@form[:nome]}>` e deixe o componente gerar o nome certo.
+  Nome manual quebra o casamento com `produto_params` no controller.
+- **Usar `<.input>` sem `field`.** O `<.input>` precisa do `field={@form[:campo]}` para saber
+  nome, valor e erros. Sem ele, você tem um input "burro" que não se liga ao changeset.
+
+## ✏️ Exercícios
+
+Pense em cada um (ou rode num projeto Phoenix) **antes** de abrir a solução.
+
+**1. 🟢** Escreva um function component `alerta(assigns)` que receba um `attr :mensagem`
+(string, obrigatório) e renderize um `<div>` com a classe `"alerta"` e a mensagem dentro.
+Mostre também como ele seria usado no template.
+
+**2. 🟢** Dado um changeset `cs = Catalogo.change_produto(%Produto{})`, escreva a linha que o
+transforma num form pronto para o `<.form>`. Em seguida, escreva o `<.input>` do campo `:nome`
+com o label "Nome".
+
+**3. 🟡** Crie um component `painel(assigns)` que receba `attr :titulo` (obrigatório) e um
+`slot :inner_block` (obrigatório), renderizando o título num `<h2>` e o conteúdo do slot
+abaixo. Mostre o uso passando um parágrafo dentro dele.
+
+**4. 🟡** No controller, complete a ação `create` para o caso de **erro**: dado
+`{:error, %Ecto.Changeset{} = changeset}`, renderize de novo a página `:new` de forma que o
+usuário veja os erros e os valores preservados.
+
+**5. 🔴** No LiveView, escreva o `handle_event("validate", ...)` que recebe os params do
+formulário do produto, monta um changeset de validação que **mostra** os erros na tela e
+atualiza o `:form` no socket. Explique em uma frase por que o `Map.put` é necessário.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+attr :mensagem, :string, required: true
+
+def alerta(assigns) do
+  ~H"""
+  <div class="alerta">
+    {@mensagem}
+  </div>
+  """
+end
+```
+
+Uso no template:
+
+```heex
+<.alerta mensagem="Algo deu errado!" />
+```
+
+**2.**
+
+```elixir
+form = to_form(cs)
+```
+
+```heex
+<.input field={@form[:nome]} label="Nome" />
+```
+
+A linha `to_form(cs)` converte o changeset num `Phoenix.HTML.Form`; o `<.input>` lê nome,
+valor e erros de `@form[:nome]`.
+
+**3.**
+
+```elixir
+attr :titulo, :string, required: true
+slot :inner_block, required: true
+
+def painel(assigns) do
+  ~H"""
+  <section>
+    <h2>{@titulo}</h2>
+    <div>
+      {render_slot(@inner_block)}
+    </div>
+  </section>
+  """
+end
+```
+
+Uso:
+
+```heex
+<.painel titulo="Detalhes">
+  <p>Conteúdo do painel.</p>
+</.painel>
+```
+
+O conteúdo entre as tags chega como `@inner_block` e é injetado por `render_slot/1`.
+
+**4.**
+
+```elixir
+def create(conn, %{"produto" => produto_params}) do
+  case Catalogo.create_produto(produto_params) do
+    {:ok, produto} ->
+      conn
+      |> put_flash(:info, "Produto criado com sucesso.")
+      |> redirect(to: ~p"/produtos/#{produto}")
+
+    {:error, %Ecto.Changeset{} = changeset} ->
+      render(conn, :new, form: to_form(changeset))
+  end
+end
+```
+
+No ramo de erro, `to_form(changeset)` reconstrói o form a partir do changeset **inválido**:
+como ele carrega os valores digitados e os erros, o template `:new` os exibe sem código extra.
+
+**5.**
+
+```elixir
+def handle_event("validate", %{"produto" => params}, socket) do
+  changeset =
+    %Produto{}
+    |> Catalogo.change_produto(params)
+    |> Map.put(:action, :validate)
+
+  {:noreply, assign(socket, form: to_form(changeset))}
+end
+```
+
+O `Map.put(changeset, :action, :validate)` é necessário porque um changeset sem `:action`
+não exibe erros na tela — definir a action `:validate` autoriza o `<.input>` a mostrar as
+mensagens enquanto o usuário digita.
+
+</details>
+
+## 📎 Resumo
+
+- Um **function component** é uma função que recebe `assigns` e devolve HEEx com `~H`; você o
+  usa como uma tag, com ponto na frente (`<.badge />`).
+- **`attr`** declara os atributos aceitos (com validação em tempo de compilação) e **`slot`**
+  declara blocos de conteúdo; `render_slot/1` injeta o conteúdo do slot.
+- Os **core_components** (`<.button>`, `<.input>`, `<.table>`, `<.form>`) já vêm prontos no
+  projeto e são importados automaticamente.
+- **`to_form/1`** transforma um **changeset** (ou um map) num `Phoenix.HTML.Form`, que carrega
+  nome, valor e **erros** de cada campo.
+- No `<.form for={@form}>`, cada `<.input field={@form[:campo]}>` se liga ao changeset e
+  **mostra os erros sozinho** — sem `if` por campo.
+- O ciclo do form é `{:ok, _}` (redireciona) / `{:error, changeset}` (renderiza de novo com
+  o form do changeset inválido) — o mesmo padrão de tuplas de sempre.
+
+## ➡️ Próximos passos
+
+Você já sabe escrever componentes e ligar formulários a changesets — as duas peças que mais
+aparecem em qualquer tela de cadastro. Antes de juntar tudo num projeto, faltam dois temas
+muito práticos de formulários reais: **traduzir** as mensagens de erro (e a UI) para outros
+idiomas, e **receber arquivos** que o usuário envia. Vamos por partes.
+
+👉 [Internacionalização com Gettext](./gettext-i18n)

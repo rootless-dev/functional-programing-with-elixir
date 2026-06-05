@@ -1,0 +1,434 @@
+---
+sidebar_position: 2
+title: "Introdução ao Phoenix"
+description: "O que é o Phoenix, como instalar, criar um projeto com mix phx.new e a estrutura de pastas."
+---
+
+# Introdução ao Phoenix
+
+Você já conhece a linguagem; agora vamos colocá-la para servir páginas e APIs na web. O
+**Phoenix** é o framework web do ecossistema Elixir — o equivalente, no mundo deles, ao que
+Spring Boot é para Java ou Rails é para Ruby. Nesta lição não vamos escrever uma aplicação
+completa ainda: o objetivo é **instalar**, **criar** um projeto e **entender o que cada pasta
+faz**, para que daqui em diante você se sinta em casa.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Phoenix** e qual é a **stack** por baixo dele (Plug, servidor, LiveView).
+- Como **instalar o gerador** de projetos com `mix archive.install hex phx_new`.
+- Como **criar um projeto** com `mix phx.new` e as opções mais úteis (`--no-ecto`, `--database`).
+- A **estrutura de pastas** gerada e o que vive em cada uma.
+- Como **rodar o servidor** com `mix phx.server` e abrir `localhost:4000`.
+
+## 📖 O que é o Phoenix
+
+O Phoenix (versão 1.7+/1.8) é um **framework web** escrito em Elixir. Ele organiza para você
+as peças que toda aplicação web precisa: receber uma requisição HTTP, roteá-la para o código
+certo, renderizar HTML (ou devolver JSON), conversar com o banco de dados e responder. Tudo
+isso aproveitando o que a BEAM (a máquina virtual do Elixir) faz de melhor: lidar com
+**muitas conexões simultâneas** com baixíssima latência.
+
+A grande diferença em relação aos frameworks que você talvez conheça é o **LiveView**: a
+capacidade de construir interfaces interativas e em tempo real **sem escrever JavaScript**, com
+o servidor enviando atualizações para o navegador por uma conexão persistente. Mas calma —
+isso vem mais para frente. Por ora, basta saber que ele **já vem incluso** no projeto que
+geraremos.
+
+### A stack por baixo
+
+Quando uma requisição chega, ela passa por uma pilha de camadas. Conhecer os nomes ajuda a
+ler a documentação:
+
+- **Servidor HTTP** — quem realmente abre o socket e fala HTTP. No Phoenix 1.8 o padrão é o
+  **Bandit**, um servidor escrito em Elixir puro (versões mais antigas usavam o Cowboy).
+- **Plug** — a especificação que descreve "uma função que recebe uma conexão e devolve uma
+  conexão". Cada etapa do processamento (logar, parsear o corpo, autenticar, rotear) é um
+  _plug_. Pense em _plugs_ como o equivalente aos **middlewares** do Express ou aos _filters_
+  do Spring/ASP.NET. Vamos detalhá-los na próxima lição.
+- **Phoenix** — em cima do Plug, oferece roteador, controllers, componentes de view e o
+  LiveView.
+
+Você não precisa decorar isso agora. O ponto é que **não existe mágica**: é Elixir empilhado
+sobre Elixir, e mais adiante abriremos cada camada.
+
+:::tip[Vindo de POO]
+Se você vem de Spring Boot, ASP.NET ou Rails, vai reconhecer **muita coisa**: um comando de
+_scaffolding_ que cria a estrutura inteira do projeto, **convenção sobre configuração** (as
+pastas e nomes seguem um padrão que o framework conhece), geradores de código e um servidor
+de desenvolvimento que recarrega ao salvar.
+
+A diferença mental mais importante: aqui **não há objetos com estado nem injeção de
+dependência via container**. O Phoenix é, no fundo, uma sequência de **funções puras
+transformando dados** — a requisição entra como um dado (a `conn`), passa por funções que a
+transformam, e sai como resposta. Guarde essa imagem; ela explica quase tudo no Phoenix.
+:::
+
+## 📖 Instalando o gerador `phx_new`
+
+O Elixir já vem com o **Mix**, a ferramenta de build e gerenciamento de projetos (o análogo
+ao Maven/Gradle, ao `dotnet`/NuGet ou ao Bundler). Para criar projetos Phoenix, instalamos um
+**archive** chamado `phx_new`, que adiciona o comando `mix phx.new` ao seu Mix.
+
+```bash
+# Instala (ou atualiza) o gerador de projetos do Phoenix
+mix archive.install hex phx_new
+```
+
+Esse comando é executado **uma vez por máquina**, não por projeto. Para conferir se deu certo:
+
+```bash
+mix help phx.new
+```
+
+Se aparecer a ajuda do comando, o gerador está instalado.
+
+:::note
+O gerador `phx_new` é **independente** da versão do Phoenix que cada projeto usa. O archive
+serve para criar o esqueleto inicial; a versão exata do Phoenix fica registrada no
+`mix.exs` do projeto e é baixada com `mix deps.get`. Para garantir uma versão específica do
+gerador, você pode rodar `mix archive.install hex phx_new 1.8.0`.
+:::
+
+## 📖 Criando um projeto com `mix phx.new`
+
+Com o gerador instalado, criar uma aplicação é um único comando:
+
+```bash
+mix phx.new minha_app
+```
+
+O nome (`minha_app`) deve estar em **snake_case** — é o nome da aplicação OTP e também o da
+pasta criada. O gerador vai listar tudo que pretende criar e perguntar se pode **buscar e
+instalar as dependências**. Responda `Y` (ou `yes`). Por baixo, isso roda dois passos que você
+também pode executar à mão:
+
+```bash
+mix deps.get      # baixa as dependências listadas no mix.exs
+mix assets.setup  # prepara o Tailwind e o esbuild (CSS e JS)
+```
+
+### Opções úteis
+
+O `mix phx.new` aceita _flags_ que mudam o que é gerado. As mais comuns:
+
+```bash
+# Projeto sem banco de dados (sem Ecto) — ótimo para uma API simples ou um experimento
+mix phx.new minha_app --no-ecto
+
+# Escolhendo o banco (o padrão já é postgres; mysql e sqlite3 também existem)
+mix phx.new minha_app --database postgres
+
+# Sem assets de front-end (sem Tailwind/esbuild) — útil para uma API pura
+mix phx.new minha_api --no-assets
+
+# Combinando: uma API JSON, sem HTML e sem banco
+mix phx.new minha_api --no-assets --no-ecto
+```
+
+Por padrão (sem `--no-ecto`), o projeto já vem configurado para **PostgreSQL** via **Ecto**,
+a biblioteca de acesso a banco do Elixir. Isso significa que, para o servidor subir
+completamente, você vai precisar de um Postgres rodando — falaremos disso em "Erros comuns" e
+na seção "Na prática".
+
+:::tip[Vindo de POO]
+O `mix phx.new` é o irmão do `spring init` / Spring Initializr, do `dotnet new webapp` e do
+`rails new`. As _flags_ `--no-ecto` e `--no-assets` lembram os "starters" que você marca ou
+desmarca no Initializr: você liga só as camadas que vai usar. A diferença é que aqui o
+resultado é um projeto Elixir idiomático, com tudo explícito em arquivos `.ex` que você pode
+ler e entender — sem anotações "mágicas" escondendo o comportamento.
+:::
+
+## 📖 A estrutura de pastas
+
+Depois de gerar `minha_app`, você terá algo assim (mostrando o que mais importa):
+
+```bash
+minha_app/
+├── lib/
+│   ├── minha_app/              # o "núcleo" da aplicação (lógica de negócio)
+│   │   ├── application.ex       # inicia a árvore de supervisão (OTP)
+│   │   ├── repo.ex              # o Repo do Ecto (acesso ao banco)
+│   │   └── mailer.ex           # envio de e-mails
+│   ├── minha_app_web/          # tudo que é "web" (HTTP, HTML, sockets)
+│   │   ├── components/         # function components e core_components.ex
+│   │   ├── controllers/        # controllers e templates HEEx
+│   │   ├── endpoint.ex         # a porta de entrada (a pilha de plugs)
+│   │   ├── router.ex           # as rotas
+│   │   └── telemetry.ex        # métricas
+│   ├── minha_app.ex            # módulo "documentação" do contexto da app
+│   └── minha_app_web.ex        # define `use MinhaAppWeb, :controller` etc.
+├── config/                     # configuração por ambiente
+│   ├── config.exs              # config comum a todos os ambientes
+│   ├── dev.exs                 # desenvolvimento
+│   ├── prod.exs / runtime.exs  # produção
+│   └── test.exs                # testes
+├── assets/                     # front-end (CSS, JS) processados por Tailwind/esbuild
+│   ├── css/
+│   └── js/
+├── priv/                       # arquivos estáticos e de banco
+│   ├── repo/migrations/        # migrations do Ecto
+│   └── static/                 # arquivos públicos servidos como estão
+├── test/                       # testes
+└── mix.exs                     # nome, versão e dependências do projeto
+```
+
+A divisão mais importante de entender é entre as duas pastas dentro de `lib/`:
+
+- **`lib/minha_app/`** — é o **coração** da aplicação, **sem nada de web**. Aqui moram as
+  regras de negócio, os _contexts_, o acesso ao banco. Em teoria, você poderia trocar o
+  Phoenix por outra interface (uma CLI, por exemplo) e este código continuaria valendo.
+- **`lib/minha_app_web/`** — é a **camada web**: o que sabe falar HTTP, renderizar HTML,
+  abrir sockets de LiveView. Tudo que é específico de "ser um site/API" fica aqui.
+
+Essa separação é deliberada: ela mantém a lógica de domínio **isolada** dos detalhes de
+entrega. Se você já tentou separar "camada de serviço" de "camada de controller" em projetos
+POO, é exatamente a mesma intenção — só que aqui o framework já entrega essa divisão pronta.
+
+Dois arquivos merecem um destaque desde já, porque vamos voltar a eles:
+
+```elixir
+# lib/minha_app_web/endpoint.ex
+# É a "porta de entrada" HTTP: uma sequência de plugs que toda
+# requisição atravessa antes de chegar ao roteador.
+defmodule MinhaAppWeb.Endpoint do
+  use Phoenix.Endpoint, otp_app: :minha_app
+  # ... plugs: logger, parsers, static, session, e por fim o Router
+end
+```
+
+```elixir
+# lib/minha_app_web/router.ex
+# Mapeia método + caminho para o código que responde.
+defmodule MinhaAppWeb.Router do
+  use MinhaAppWeb, :router
+
+  scope "/", MinhaAppWeb do
+    pipe_through :browser
+    get "/", PageController, :home
+  end
+end
+```
+
+Não se preocupe em entender cada linha agora — `Endpoint` e `Router` são justamente o tema
+das próximas lições. Por enquanto, basta localizar **onde** eles ficam.
+
+### Um espião no `mix.exs`
+
+O `mix.exs` é onde as dependências do projeto são declaradas. Logo após gerar o projeto, a
+lista já inclui o Phoenix, o LiveView, o Ecto e o servidor:
+
+```elixir
+# trecho de mix.exs (a lista exata varia com a versão e as flags)
+defp deps do
+  [
+    {:phoenix, "~> 1.8.0"},
+    {:phoenix_ecto, "~> 4.5"},
+    {:ecto_sql, "~> 3.10"},
+    {:postgrex, ">= 0.0.0"},
+    {:phoenix_live_view, "~> 1.0"},
+    {:bandit, "~> 1.5"}
+    # ... entre outras
+  ]
+end
+```
+
+Repare no `{:bandit, ...}` (o servidor HTTP) e no `{:phoenix_live_view, ...}` (o LiveView, já
+incluído). Sempre que você adicionar uma dependência nova aqui, rode `mix deps.get` para
+baixá-la.
+
+## 📖 Rodando o servidor
+
+Com o projeto criado e as dependências baixadas, suba o servidor de desenvolvimento:
+
+```bash
+# (com o terminal dentro da pasta minha_app)
+mix phx.server
+```
+
+Você verá uma mensagem indicando que o Bandit está ouvindo na porta **4000**. Abra o
+navegador em:
+
+```bash
+http://localhost:4000
+```
+
+A página inicial padrão do Phoenix deve aparecer. O servidor de desenvolvimento recompila o
+código **automaticamente** ao salvar — basta atualizar a página para ver as mudanças.
+
+Uma variação muito útil é subir o servidor **dentro do IEx**, ganhando um console interativo
+junto:
+
+```bash
+iex -S mix phx.server
+```
+
+Assim você tem o servidor rodando **e** um `iex>` aberto para inspecionar o sistema vivo —
+algo que, vindo de POO, lembra um "debugger sempre ligado" colado na aplicação em execução.
+
+## ⚠️ Erros comuns
+
+:::warning
+**`(DBConnection.ConnectionError) connection refused` ou erro de conexão ao subir o
+servidor.** Isso quase sempre significa que o **PostgreSQL não está rodando** (ou está em
+outra porta/credenciais diferentes das do `config/dev.exs`). Como o projeto padrão usa Ecto, o
+Repo tenta conectar ao banco na inicialização.
+
+O que fazer:
+
+```bash
+# 1. Garanta que o Postgres está no ar (exemplos por sistema):
+brew services start postgresql     # macOS via Homebrew
+sudo service postgresql start      # Linux
+
+# 2. Crie o banco do projeto (lê as credenciais de config/dev.exs):
+mix ecto.create
+```
+
+Se você **não** vai usar banco neste projeto, gere-o com `--no-ecto` desde o início — aí não
+há Postgres para subir.
+:::
+
+:::warning
+**`(RuntimeError) ... address already in use` / a porta 4000 está ocupada.** Já existe algo
+escutando na 4000 — provavelmente **outro `mix phx.server`** que você esqueceu aberto em outro
+terminal.
+
+```bash
+# Descobrir quem está usando a porta 4000 (macOS/Linux)
+lsof -i :4000
+
+# Encerrar o processo pelo PID informado
+kill -9 <PID>
+```
+
+Alternativamente, mude a porta no `config/dev.exs` (a chave `http: [port: 4000]`) ou suba com
+`PORT=4001 mix phx.server` se o seu projeto lê a porta de uma variável de ambiente.
+:::
+
+Outros tropeços frequentes:
+
+- **`mix phx.new` não encontrado.** Você pulou o passo do `mix archive.install hex phx_new`,
+  ou está usando outro terminal/usuário que não tem o archive instalado. Reinstale.
+- **Esquecer o `mix deps.get`.** Se você baixou um projeto pronto (clonou de um repositório), as
+  dependências ainda não estão na máquina. Rode `mix deps.get` antes de `mix phx.server`.
+- **Nome do projeto em CamelCase.** Use `snake_case` (`minha_app`), não `MinhaApp`. O módulo
+  raiz vira `MinhaApp` automaticamente; o argumento do comando é o nome em snake_case.
+
+## ✏️ Exercícios
+
+Estes exercícios são de **setup e exploração** — você precisa do Elixir instalado e, para os
+que envolvem banco, do PostgreSQL disponível.
+
+**1. 🟢** Instale o gerador do Phoenix e confirme que ele ficou disponível. Que comando você
+usa para instalar e qual você usa para checar?
+
+**2. 🟢** Crie um projeto chamado `blog` **sem banco de dados** e suba o servidor. Em que
+endereço você abre o navegador para ver a página inicial?
+
+**3. 🟡** Sem olhar a resposta, diga em qual pasta (`lib/blog/` ou `lib/blog_web/`) você
+esperaria encontrar cada um dos arquivos: o **roteador**, o **Repo do Ecto**, o arquivo que
+**inicia a aplicação** (supervisão) e os **componentes de UI**.
+
+**4. 🟡** Crie um projeto `loja` com PostgreSQL, garanta o banco criado e suba o servidor pelo
+IEx. Liste os comandos, na ordem, do zero (projeto inexistente) até o servidor no ar com um
+`iex>` aberto.
+
+**5. 🔴** Você rodou `mix phx.server` e recebeu um erro de conexão recusada com o banco. Em
+seguida, ao tentar de novo, recebeu um erro dizendo que a porta 4000 já está em uso. Explique
+a causa **provável** de cada erro e o comando que resolve cada um.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```bash
+# Instalar (uma vez por máquina)
+mix archive.install hex phx_new
+
+# Checar que o comando existe
+mix help phx.new
+```
+
+Se a ajuda do `phx.new` aparecer, está instalado.
+
+**2.**
+
+```bash
+mix phx.new blog --no-ecto
+cd blog
+mix deps.get        # se você não deixou o gerador instalar automaticamente
+mix phx.server
+```
+
+A página fica em `http://localhost:4000`. Como usamos `--no-ecto`, **não** é preciso ter o
+Postgres rodando.
+
+**3.**
+
+- **Roteador** (`router.ex`) → `lib/blog_web/` (é camada web).
+- **Repo do Ecto** (`repo.ex`) → `lib/blog/` (é o núcleo/negócio, acesso a dados).
+- **Início da aplicação** (`application.ex`) → `lib/blog/` (a árvore de supervisão OTP).
+- **Componentes de UI** (`components/`) → `lib/blog_web/` (é apresentação/web).
+
+Regra mental: **`lib/blog/`** é o coração sem web; **`lib/blog_web/`** é tudo que sabe falar
+HTTP/HTML.
+
+**4.**
+
+```bash
+mix phx.new loja --database postgres
+cd loja
+mix deps.get
+mix ecto.create        # cria o banco usando as credenciais de config/dev.exs
+iex -S mix phx.server  # servidor no ar + console iex> aberto
+```
+
+(Se você deixou o gerador instalar as dependências ao criar o projeto, pode pular o
+`mix deps.get`.)
+
+**5.**
+
+- **Conexão recusada com o banco** — o **PostgreSQL não está rodando** (ou está com
+  credenciais/porta diferentes do `config/dev.exs`). Resolve subindo o Postgres e criando o
+  banco:
+
+  ```bash
+  brew services start postgresql   # ou: sudo service postgresql start
+  mix ecto.create
+  ```
+
+- **Porta 4000 já em uso** — **outra instância do servidor** ficou aberta. Descubra e encerre
+  o processo:
+
+  ```bash
+  lsof -i :4000
+  kill -9 <PID>
+  ```
+
+  (ou mude a porta em `config/dev.exs`).
+
+</details>
+
+## 📎 Resumo
+
+- O **Phoenix** é o framework web do Elixir; no 1.8 ele roda sobre o servidor **Bandit**, usa
+  a especificação **Plug** para a pilha de processamento e já traz **LiveView** incluso.
+- Instale o gerador **uma vez** com `mix archive.install hex phx_new`; crie projetos com
+  `mix phx.new minha_app` e ajuste o escopo com `--no-ecto`, `--database` e `--no-assets`.
+- A estrutura separa **`lib/minha_app/`** (núcleo/negócio, sem web) de
+  **`lib/minha_app_web/`** (HTTP, HTML, sockets); `config/` guarda configuração por ambiente,
+  `assets/` o front-end e `priv/` arquivos estáticos e migrations.
+- Suba o servidor com `mix phx.server` (ou `iex -S mix phx.server`) e abra
+  `http://localhost:4000`.
+- O projeto padrão precisa de **PostgreSQL** rodando; os erros mais comuns são **banco
+  fora do ar** (`mix ecto.create` após subir o Postgres) e **porta 4000 ocupada**
+  (`lsof -i :4000` + `kill`).
+
+## ➡️ Próximos passos
+
+Agora que o projeto está de pé, vamos abrir a **porta de entrada** de toda requisição: o
+`Endpoint` e a especificação **Plug** que define como as camadas se encadeiam. É ali que a
+imagem de "funções transformando a `conn`" fica concreta.
+
+👉 [Plug e o Endpoint](./plug-e-endpoint)

@@ -1,0 +1,693 @@
+---
+sidebar_position: 7
+title: "Mini-projeto: chat em tempo real"
+description: "Construa um chat com Channels e Presence: salas, mensagens ao vivo e lista de quem está online."
+---
+
+# Mini-projeto: chat em tempo real
+
+Chegou a hora de costurar tudo o que você viu neste módulo em uma aplicação de verdade.
+Vamos construir um **chat em tempo real**: um usuário entra numa sala, manda uma mensagem e
+ela aparece **na hora** na tela de todo mundo — e, de quebra, todos veem **quem** está online
+ali dentro. É o mesmo motor que poderia virar o chat de comentários de um projeto no nosso
+**TaskFlow**.
+
+Cada peça que vamos escrever — o `Socket`, o `Channel`, o módulo de `Presence` e o cliente
+JavaScript — você já conhece isoladamente. Aqui elas finalmente conversam entre si.
+
+## 🎯 O que você vai aprender
+
+- Como montar um **`Socket` autenticado**, que valida o usuário **antes** de abrir a conexão.
+- Como escrever um **`Channel` de sala**: autorizar o `join`, receber mensagens com
+  `handle_in` e **difundir** (_broadcast_) para todos os participantes.
+- Como usar o **`Presence`** para mostrar, em tempo real, **quem está online** na sala.
+- Como conectar o **cliente JavaScript** que envia mensagens e renderiza o que chega.
+- Como juntar todas as peças em uma única funcionalidade que **realmente funciona**.
+
+## 📖 O setup: do que precisamos
+
+Este mini-projeto **roda dentro de um projeto Phoenix**. Se você está acompanhando o
+TaskFlow, já tem tudo. Se quiser começar do zero só para o chat, crie um projeto novo:
+
+```bash
+mix phx.new task_flow
+cd task_flow
+mix ecto.create
+```
+
+Um projeto Phoenix recém-criado **já vem** com o `Phoenix.PubSub` configurado (é ele que faz
+o _broadcast_ funcionar entre processos e nós) e com a biblioteca JavaScript `phoenix`
+instalada em `assets/`. Não precisamos de nenhuma dependência extra para o chat básico — o
+`Channel` e o `Presence` fazem parte do próprio Phoenix.
+
+:::tip[Vindo de POO]
+No mundo Spring você provavelmente puxaria `spring-boot-starter-websocket`, configuraria um
+_message broker_ STOMP e, para escalar entre instâncias, plugaria um Redis. No Rails seria o
+Action Cable com um adaptador Redis. Aqui, **difusão entre nós do cluster já vem de fábrica**
+via PubSub — sem broker externo, sem _sticky sessions_. Você escreve a lógica, o BEAM cuida
+da distribuição.
+:::
+
+A arquitetura que vamos montar tem quatro camadas, e o fluxo de uma mensagem percorre todas
+elas:
+
+```text
+Navegador (JS)  --WebSocket-->  UserSocket  -->  RoomChannel  -->  PubSub
+     ^                                                                |
+     |________________ broadcast para todos os assinantes ___________|
+```
+
+## 📖 Passo 1 — o `Socket` autenticado
+
+O `Socket` é a **porta de entrada**. Toda conexão em tempo real passa por ele, e é aqui que
+fazemos a **autenticação**: só quem provar quem é consegue abrir a conexão. Diferente de uma
+requisição HTTP, um WebSocket **não** carrega cookies de sessão automaticamente de forma
+confiável, então o padrão é passar um **token** assinado.
+
+Crie o arquivo `lib/task_flow_web/channels/user_socket.ex`:
+
+```elixir
+defmodule TaskFlowWeb.UserSocket do
+  use Phoenix.Socket
+
+  # Contexto de contas, de onde carregamos o usuário pelo id.
+  alias TaskFlow.Accounts
+
+  # Cada conjunto de tópicos é roteado para um Channel.
+  # Tudo que começar com "sala:" vai para o RoomChannel.
+  channel "sala:*", TaskFlowWeb.RoomChannel
+
+  # `connect/3` é chamado UMA vez, quando o WebSocket abre.
+  # Validamos o token e, se for válido, CARREGAMOS o usuário e o
+  # guardamos INTEIRO em :current_user — a mesma identidade que todos
+  # os Channels e o Presence desta conexão vão ler.
+  @impl true
+  def connect(%{"token" => token}, socket, _connect_info) do
+    case verificar_token(token) do
+      {:ok, user_id} ->
+        user = Accounts.get_user!(user_id)
+        {:ok, assign(socket, :current_user, user)}
+
+      {:error, _motivo} ->
+        # Devolver :error recusa a conexão antes mesmo de abrir.
+        :error
+    end
+  end
+
+  # Sem token: conexão recusada.
+  def connect(_params, _socket, _connect_info) do
+    :error
+  end
+
+  # Identifica o socket para que possamos, no futuro, desconectar
+  # todas as conexões de um usuário (ex.: logout, troca de senha).
+  @impl true
+  def id(socket), do: "user_socket:#{socket.assigns.current_user.id}"
+
+  defp verificar_token(token) do
+    # `max_age` em segundos: o token expira depois de 1 dia.
+    Phoenix.Token.verify(TaskFlowWeb.Endpoint, "user socket", token, max_age: 86_400)
+  end
+end
+```
+
+Repare em três decisões importantes:
+
+- **`channel "sala:*"`** roteia todos os tópicos `"sala:lobby"`, `"sala:42"` etc. para o
+  mesmo `RoomChannel`. O `*` é um curinga para o nome da sala.
+- **`connect/3`** usa pattern matching: a primeira cláusula só casa quando vem um `"token"`;
+  qualquer outra coisa cai na segunda cláusula e é recusada.
+- **`assign(socket, :current_user, user)`** guarda o usuário autenticado **inteiro** no
+  socket. Carregar o usuário custa **uma** consulta no handshake, mas em troca todos os
+  channels daquela conexão leem `socket.assigns.current_user.id`,
+  `socket.assigns.current_user.name` etc. sem ir ao banco de novo — é a nossa identidade
+  confiável, idêntica à que vimos em [WebSockets e Sockets](./websockets-e-sockets). (Se o
+  seu schema `Accounts.User` usa `nome` em vez de `name`, leia `current_user.nome`.)
+
+Esse socket precisa estar plugado no `Endpoint`. Em
+`lib/task_flow_web/endpoint.ex`, confira (ou adicione) a linha:
+
+```elixir
+defmodule TaskFlowWeb.Endpoint do
+  use Phoenix.Endpoint, otp_app: :task_flow
+
+  socket "/socket", TaskFlowWeb.UserSocket,
+    websocket: true,
+    longpoll: false
+
+  # ... resto do endpoint
+end
+```
+
+### De onde vem o token?
+
+O token é gerado no **servidor**, durante uma requisição HTTP normal (quando o usuário já
+está logado), e entregue ao JavaScript. O lugar idiomático é o _layout_ raiz. Em um
+controller ou plug, você assina:
+
+```elixir
+# Em algum ponto onde você TEM o usuário logado (conn.assigns.current_user):
+token = Phoenix.Token.sign(TaskFlowWeb.Endpoint, "user socket", current_user.id)
+```
+
+E injeta esse token no HTML que vai para o navegador, numa `<meta name="user-token">` no
+_layout raiz_ (`root.html.heex`), lida depois pelo JavaScript com `document.querySelector`. O
+caminho **completo** desse trajeto — plug que assina → `conn.assigns` → `<meta>` no
+`root.html.heex` → leitura no JS — está detalhado na lição de
+[WebSockets e Sockets](./websockets-e-sockets); aqui reaproveitamos exatamente aquele padrão.
+O `"user socket"` é apenas um _namespace_ (salt) do token: ele precisa ser **idêntico** na
+assinatura e na verificação.
+
+## 📖 Passo 2 — o `Channel` da sala
+
+O `Channel` é o **coração** do chat. Cada sala é um **tópico** (`"sala:lobby"`), e cada
+cliente conectado àquele tópico tem **seu próprio processo** de channel no servidor. Quando
+alguém manda uma mensagem, nós a **difundimos** para todos os processos inscritos no mesmo
+tópico.
+
+Crie `lib/task_flow_web/channels/room_channel.ex`:
+
+```elixir
+defmodule TaskFlowWeb.RoomChannel do
+  use TaskFlowWeb, :channel
+
+  alias TaskFlowWeb.Presence
+
+  # `join/3` autoriza (ou recusa) a entrada na sala.
+  # O nome da sala vem casado pelo curinga "sala:*".
+  @impl true
+  def join("sala:" <> _nome_sala, _params, socket) do
+    # `send(self(), :after_join)` agenda um trabalho para LOGO DEPOIS
+    # do join concluir — bom para tarefas que não devem atrasar a entrada.
+    send(self(), :after_join)
+    {:ok, socket}
+  end
+
+  # Disparado logo após o join. Registramos a presença do usuário
+  # e mandamos para ELE a lista atual de quem já está online.
+  @impl true
+  def handle_info(:after_join, socket) do
+    # A identidade vem do :current_user que o connect/3 guardou.
+    user = socket.assigns.current_user
+
+    {:ok, _ref} =
+      Presence.track(socket, "user:#{user.id}", %{
+        nome: user.name,
+        online_at: System.system_time(:second)
+      })
+
+    push(socket, "presence_state", Presence.list(socket))
+    {:noreply, socket}
+  end
+
+  # `handle_in/3` recebe eventos vindos do cliente.
+  # Aqui tratamos o evento "nova_msg" que o JavaScript dispara.
+  @impl true
+  def handle_in("nova_msg", %{"texto" => texto}, socket) do
+    user = socket.assigns.current_user
+
+    # `broadcast!/3` envia para TODOS os inscritos no tópico,
+    # inclusive quem mandou (para ele ver a própria mensagem).
+    # Mandamos o nome do autor a partir do :current_user — nunca do
+    # payload do cliente, que poderia mentir sobre quem é.
+    broadcast!(socket, "nova_msg", %{
+      user_id: user.id,
+      autor: user.name,
+      texto: texto,
+      enviado_em: System.system_time(:second)
+    })
+
+    {:reply, :ok, socket}
+  end
+end
+```
+
+Vale destacar o ritmo das funções:
+
+- **`join/3`** decide se o usuário pode entrar. Devolver `{:ok, socket}` autoriza; devolver
+  `{:error, motivo}` recusa. Como o `Socket` já autenticou, aqui poderíamos checar
+  **autorização** mais fina (ex.: "esse usuário pode entrar nesta sala?").
+- **`send(self(), :after_join)`** é um padrão clássico: não faça trabalho pesado **dentro**
+  do `join`, porque ele bloqueia a entrada. Agende para depois com uma mensagem para o
+  próprio processo, tratada em `handle_info`.
+- **`handle_in/3`** é o ponto de entrada das mensagens do cliente. O `broadcast!/3` é o que
+  faz a mágica do tempo real: ele publica no PubSub e **todos** os processos de channel
+  daquele tópico recebem o evento e o repassam para seus respectivos navegadores.
+
+:::tip[Vindo de POO]
+Se você pensa nisso como um controller, cuidado: um controller HTTP é **sem estado** e morre
+ao fim da requisição. Um processo de `Channel` é **vivo e com estado** — ele existe enquanto
+a conexão durar, lembra de quem é o usuário (`socket.assigns`) e pode receber mensagens a
+qualquer momento (de clientes, via `handle_in`, ou de outros processos, via `handle_info`).
+É mais parecido com um objeto de longa duração por conexão do que com um endpoint REST.
+:::
+
+## 📖 Passo 3 — o `Presence`: quem está online
+
+O `Presence` é o que transforma "um chat" em "um chat com gente visível". Ele rastreia, de
+forma **distribuída** (funciona mesmo com vários nós do cluster), quem está em cada tópico —
+e avisa automaticamente quando alguém entra ou sai.
+
+Primeiro, o módulo de presença. Crie `lib/task_flow_web/channels/presence.ex`:
+
+```elixir
+defmodule TaskFlowWeb.Presence do
+  use Phoenix.Presence,
+    otp_app: :task_flow,
+    pubsub_server: TaskFlow.PubSub
+end
+```
+
+São só essas linhas — o `Phoenix.Presence` gera todo o resto. O `pubsub_server` aponta para
+o mesmo PubSub que o projeto já configurou na árvore de supervisão.
+
+Agora, adicione o `Presence` à árvore de supervisão, em
+`lib/task_flow/application.ex`, **depois** do PubSub:
+
+```elixir
+defmodule TaskFlow.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      TaskFlow.Repo,
+      {Phoenix.PubSub, name: TaskFlow.PubSub},
+      TaskFlowWeb.Presence,
+      TaskFlowWeb.Endpoint
+      # ... outros filhos
+    ]
+
+    opts = [strategy: :one_for_one, name: TaskFlow.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+No `RoomChannel` que escrevemos no passo 2, já usamos as duas funções centrais do `Presence`:
+
+- **`Presence.track(socket, chave, metadados)`** registra que aquele `socket` está presente,
+  sob uma **chave** (usamos `"user:#{user.id}"`, derivada de `socket.assigns.current_user.id`)
+  e com os **metadados** que quisermos (aqui, o nome e a hora em que ficou online). Usar o id
+  do **usuário** como chave faz três abas da mesma pessoa contarem como **um** usuário. Ao
+  registrar, o `Presence` **difunde automaticamente** um evento `"presence_diff"` para todos
+  no tópico.
+- **`Presence.list(socket)`** devolve o estado atual: um mapa de quem está presente. Mandamos
+  isso só para quem acabou de entrar (com `push`), para ele montar a lista inicial. Daí em
+  diante, o cliente vai mantendo a lista atualizada com os `"presence_diff"`.
+
+E o melhor: quando o usuário **fecha** a aba, o processo do channel morre, o `Presence`
+percebe e **avisa todo mundo** que ele saiu — sem que você escreva uma linha sequer de
+"detecção de saída".
+
+## 📖 Passo 4 — o cliente JavaScript
+
+Falta o outro lado da linha. O JavaScript **conecta** o socket, **entra** na sala, **envia**
+mensagens e **renderiza** o que chega. Vamos usar a biblioteca oficial `phoenix`, que já vem
+instalada em `assets/`.
+
+Para o exemplo, suponha um HTML mínimo na página do chat:
+
+```heex
+<div id="chat">
+  <ul id="quem-esta-online"></ul>
+  <ul id="mensagens"></ul>
+
+  <form id="form-msg">
+    <input id="input-msg" type="text" placeholder="Digite e tecle Enter..." autocomplete="off" />
+  </form>
+</div>
+```
+
+E o token do usuário disponível numa `<meta>` no layout raiz, escrita pelo servidor:
+
+```heex
+<meta name="user-token" content={@user_token} />
+```
+
+Agora o JavaScript. Em `assets/js/chat.js`:
+
+```js
+import { Socket, Presence } from "phoenix"
+
+// Lê o token que o servidor injetou na <meta>.
+const token = document.querySelector("meta[name='user-token']").getAttribute("content")
+
+// Abre o socket passando o token: ele chega no connect/3 do servidor.
+const socket = new Socket("/socket", { params: { token } })
+socket.connect()
+
+// Entra no tópico da sala. O nome casa com "sala:*" no UserSocket.
+const channel = socket.channel("sala:lobby", {})
+
+// --- Mensagens ---
+const listaMensagens = document.getElementById("mensagens")
+
+channel.on("nova_msg", (payload) => {
+  const li = document.createElement("li")
+  li.innerText = `${payload.autor}: ${payload.texto}`
+  listaMensagens.appendChild(li)
+})
+
+// --- Presence: quem está online ---
+const presence = new Presence(channel)
+const listaOnline = document.getElementById("quem-esta-online")
+
+presence.onSync(() => {
+  listaOnline.innerHTML = ""
+  // A chave (id) chega como "user:1"; o nome vem dos metas que enviamos no track.
+  presence.list((id, { metas }) => {
+    const nome = metas[0].nome
+    const li = document.createElement("li")
+    li.innerText = `${nome} (${metas.length} aba(s))`
+    listaOnline.appendChild(li)
+  })
+})
+
+// Entra na sala. .receive trata o resultado do join/3 do servidor.
+channel.join()
+  .receive("ok", () => console.log("entrou na sala"))
+  .receive("error", (resp) => console.error("falhou ao entrar", resp))
+
+// --- Enviar mensagem ---
+const form = document.getElementById("form-msg")
+const input = document.getElementById("input-msg")
+
+form.addEventListener("submit", (e) => {
+  e.preventDefault()
+  const texto = input.value.trim()
+  if (texto === "") return
+
+  // Dispara o evento "nova_msg", tratado pelo handle_in/3 do servidor.
+  channel.push("nova_msg", { texto })
+  input.value = ""
+})
+```
+
+Por fim, garanta que esse arquivo é carregado. Em `assets/js/app.js`, importe-o:
+
+```js
+import "./chat.js"
+```
+
+O que cada parte faz, no ritmo do tempo real:
+
+- **`new Presence(channel)`** é o ajudante do lado do cliente. Ele escuta sozinho os eventos
+  `"presence_state"` e `"presence_diff"` que o servidor envia e mantém uma cópia local da
+  lista de presença. Você só reage no **`onSync`**, que dispara sempre que essa lista muda.
+- **`channel.on("nova_msg", ...)`** registra o que fazer quando o servidor **difunde** uma
+  mensagem. É o espelho do `broadcast!` do channel.
+- **`channel.push("nova_msg", { texto })`** envia um evento **para** o servidor — ele cai no
+  `handle_in("nova_msg", ...)`. O fluxo fecha o círculo: o push do remetente vira um
+  broadcast que volta para **todos**, inclusive ele.
+
+:::tip[Vindo de POO]
+Quem vem de um SPA em React/Vue vai reconhecer o padrão: o cliente **assina** eventos
+(`channel.on`) e **emite** eventos (`channel.push`), exatamente como um `socket.on` /
+`socket.emit` do Socket.IO. A diferença é que, do lado do servidor, em vez de _handlers_
+soltos você tem um **processo supervisionado por conexão**, com pattern matching nos eventos
+e o PubSub cuidando da distribuição. O `Presence` é um luxo que você normalmente teria que
+montar na mão.
+:::
+
+## 📖 Na prática: rodando o chat
+
+Com tudo no lugar, suba o servidor:
+
+```bash
+mix deps.get
+mix phx.server
+```
+
+Abra a página do chat em **duas abas** (ou dois navegadores). Digite uma mensagem em uma e
+veja-a aparecer **instantaneamente** na outra. Repare na lista "quem está online": ela ganha
+um item quando uma aba abre e **perde** quando você fecha — tudo de graça, cortesia do
+`Presence`.
+
+Um detalhe útil para enxergar o tempo real: deixe o console do navegador aberto. Você verá os
+`console.log("entrou na sala")` e poderá inspecionar os _payloads_ que chegam.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de plugar o socket no `Endpoint`.** Se você escreveu o `UserSocket` mas não
+adicionou a linha `socket "/socket", TaskFlowWeb.UserSocket, ...` no `Endpoint`, o cliente
+tenta conectar em `/socket` e simplesmente **não acontece nada** — nenhuma conexão abre.
+Confira o `Endpoint` primeiro.
+:::
+
+Outros tropeços frequentes:
+
+- **`namespace` do token diferente.** O segundo argumento de `Phoenix.Token.sign` e de
+  `Phoenix.Token.verify` precisa ser **a mesma string** (`"user socket"`). Se forem
+  diferentes, a verificação falha e a conexão é recusada — sem erro óbvio no cliente.
+- **Esquecer o `Presence` na árvore de supervisão.** Sem adicionar `TaskFlowWeb.Presence` aos
+  `children` da `Application`, qualquer chamada a `Presence.track` ou `Presence.list` quebra,
+  porque o processo de presença nem está rodando.
+- **Confundir `push` com `broadcast`.** `push(socket, ...)` envia **só para aquele** cliente;
+  `broadcast!(socket, ...)` envia para **todos** no tópico. Se uma mensagem só aparece para
+  quem enviou, é quase sempre um `push` onde deveria haver um `broadcast`.
+- **Não tratar o `join` no cliente.** Se você não encadeia `.receive("error", ...)`, uma
+  recusa de entrada (token inválido, autorização negada) passa **silenciosa**. Sempre logue o
+  erro durante o desenvolvimento.
+- **Bloquear o `join/3` com trabalho pesado.** Buscar histórico no banco **dentro** do `join`
+  atrasa a entrada de todos. Faça isso no `handle_info(:after_join, ...)`, como mostramos.
+
+## ✏️ Desafios extras
+
+O chat básico funciona, mas dá para ir além. Tente cada desafio **antes** de abrir a solução.
+
+**1. 🟢** Adicione um evento de "entrou na sala": quando alguém faz `join`, difunda uma
+mensagem de sistema (`"usuário X entrou"`) para todos. Dica: o lugar natural é o
+`handle_info(:after_join, ...)`.
+
+**2. 🟡** Implemente o indicador de **"digitando..."**. O cliente deve avisar o servidor
+quando o usuário está digitando, e o servidor difunde isso para os **outros** participantes
+(não para quem digita). Dica: um novo evento `"digitando"` e o `broadcast_from!/3`, que
+difunde para todos **menos** o remetente.
+
+**3. 🔴** Persista o **histórico de mensagens** com Ecto. Cada mensagem enviada deve ser
+salva no banco, e quem entra na sala deve receber as **últimas N mensagens**. Pense em: um
+schema `Message`, um contexto `Chat`, salvar no `handle_in` e carregar no `after_join`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Basta difundir uma mensagem de sistema logo depois de registrar a presença:
+
+```elixir
+@impl true
+def handle_info(:after_join, socket) do
+  user = socket.assigns.current_user
+
+  {:ok, _ref} =
+    Presence.track(socket, "user:#{user.id}", %{
+      nome: user.name,
+      online_at: System.system_time(:second)
+    })
+
+  push(socket, "presence_state", Presence.list(socket))
+
+  # Avisa todos que alguém entrou.
+  broadcast!(socket, "sistema", %{
+    texto: "#{user.name} entrou na sala"
+  })
+
+  {:noreply, socket}
+end
+```
+
+No cliente, trate o novo evento como uma mensagem destacada:
+
+```js
+channel.on("sistema", (payload) => {
+  const li = document.createElement("li")
+  li.style.fontStyle = "italic"
+  li.innerText = payload.texto
+  listaMensagens.appendChild(li)
+})
+```
+
+**2.** No servidor, um `handle_in` que usa `broadcast_from!` para **excluir o remetente**:
+
+```elixir
+@impl true
+def handle_in("digitando", _params, socket) do
+  # broadcast_from! envia para todos no tópico, MENOS este socket.
+  broadcast_from!(socket, "digitando", %{autor: socket.assigns.current_user.name})
+  {:noreply, socket}
+end
+```
+
+No cliente, avise ao digitar e mostre/esconda o indicador:
+
+```js
+const indicador = document.getElementById("indicador-digitando") // um <div> na página
+
+input.addEventListener("input", () => {
+  channel.push("digitando", {})
+})
+
+let timeoutId
+channel.on("digitando", (payload) => {
+  indicador.innerText = `${payload.autor} está digitando...`
+  clearTimeout(timeoutId)
+  // Some sozinho depois de 2s sem novos avisos.
+  timeoutId = setTimeout(() => { indicador.innerText = "" }, 2000)
+})
+```
+
+**3.** Primeiro, o schema e a migration. O schema em `lib/task_flow/chat/message.ex`:
+
+```elixir
+defmodule TaskFlow.Chat.Message do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "messages" do
+    field :sala, :string
+    field :user_id, :integer
+    field :texto, :string
+
+    timestamps()
+  end
+
+  def changeset(message, attrs) do
+    message
+    |> cast(attrs, [:sala, :user_id, :texto])
+    |> validate_required([:sala, :user_id, :texto])
+  end
+end
+```
+
+Gere a migration e rode:
+
+```bash
+mix ecto.gen.migration create_messages
+# preencha a migration:
+#   create table(:messages) do
+#     add :sala, :string, null: false
+#     add :user_id, :integer, null: false
+#     add :texto, :text, null: false
+#     timestamps()
+#   end
+mix ecto.migrate
+```
+
+O contexto `lib/task_flow/chat.ex` concentra o acesso ao banco:
+
+```elixir
+defmodule TaskFlow.Chat do
+  import Ecto.Query
+
+  alias TaskFlow.Repo
+  alias TaskFlow.Chat.Message
+
+  def criar_mensagem(attrs) do
+    %Message{}
+    |> Message.changeset(attrs)
+    |> Repo.insert()
+  end
+
+  def ultimas_mensagens(sala, limite \\ 20) do
+    Message
+    |> where(sala: ^sala)
+    |> order_by(desc: :inserted_at)
+    |> limit(^limite)
+    |> Repo.all()
+    |> Enum.reverse()
+  end
+end
+```
+
+Por fim, o channel salva ao receber e carrega ao entrar:
+
+```elixir
+@impl true
+def join("sala:" <> nome_sala, _params, socket) do
+  send(self(), :after_join)
+  # Guarda o nome da sala para usar nas consultas.
+  {:ok, assign(socket, :sala, nome_sala)}
+end
+
+@impl true
+def handle_info(:after_join, socket) do
+  user = socket.assigns.current_user
+
+  {:ok, _ref} =
+    Presence.track(socket, "user:#{user.id}", %{
+      nome: user.name,
+      online_at: System.system_time(:second)
+    })
+
+  push(socket, "presence_state", Presence.list(socket))
+
+  # Manda o histórico só para quem acabou de entrar.
+  historico = TaskFlow.Chat.ultimas_mensagens("sala:" <> socket.assigns.sala)
+  push(socket, "historico", %{mensagens: historico})
+
+  {:noreply, socket}
+end
+
+@impl true
+def handle_in("nova_msg", %{"texto" => texto}, socket) do
+  user = socket.assigns.current_user
+
+  attrs = %{
+    sala: "sala:" <> socket.assigns.sala,
+    user_id: user.id,
+    texto: texto
+  }
+
+  {:ok, _msg} = TaskFlow.Chat.criar_mensagem(attrs)
+
+  broadcast!(socket, "nova_msg", %{
+    user_id: user.id,
+    autor: user.name,
+    texto: texto,
+    enviado_em: System.system_time(:second)
+  })
+
+  {:reply, :ok, socket}
+end
+```
+
+No cliente, renderize o histórico ao recebê-lo:
+
+```js
+channel.on("historico", (payload) => {
+  payload.mensagens.forEach((msg) => {
+    const li = document.createElement("li")
+    li.innerText = `usuário ${msg.user_id}: ${msg.texto}`
+    listaMensagens.appendChild(li)
+  })
+})
+```
+
+</details>
+
+## 📎 Resumo
+
+- Um chat em tempo real no Phoenix se monta em **quatro peças**: o **`Socket`** (autentica a
+  conexão), o **`Channel`** (autoriza salas e troca mensagens), o **`Presence`** (rastreia
+  quem está online) e o **cliente JavaScript** (conecta, envia e renderiza).
+- O **`Socket` autentica** com um **token assinado** (`Phoenix.Token`) e guarda a identidade
+  do usuário em `socket.assigns`, disponível em todos os channels da conexão.
+- No **`Channel`**, `join/3` autoriza a entrada, `handle_in/3` recebe eventos do cliente e
+  **`broadcast!/3`** difunde uma mensagem para **todos** os inscritos no tópico.
+- O **`Presence`** rastreia presença de forma **distribuída** com `track` e `list`, e avisa
+  automaticamente quando alguém entra ou **sai** — inclusive ao fechar a aba.
+- No **cliente**, `channel.on` **assina** eventos, `channel.push` **emite** eventos, e o
+  ajudante `Presence` mantém a lista de online sincronizada via `onSync`.
+- Cuidado com os clássicos: plugar o socket no `Endpoint`, manter o mesmo _namespace_ de
+  token, registrar o `Presence` na supervisão e não confundir `push` (um cliente) com
+  `broadcast` (todos).
+
+## ➡️ Próximos passos
+
+Você fechou o módulo de tempo real construindo algo de ponta a ponta. No próximo módulo,
+mudamos de assunto e de protocolo: vamos expor dados de forma flexível com **GraphQL**,
+usando o **Absinthe** — onde o cliente pede exatamente os campos que quer, em uma única
+requisição.
+
+👉 [GraphQL com Absinthe](/docs/graphql-absinthe)

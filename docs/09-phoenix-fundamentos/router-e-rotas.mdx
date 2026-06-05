@@ -1,0 +1,515 @@
+---
+sidebar_position: 4
+title: "Router e rotas"
+description: "Mapear URLs para ações: scopes, pipelines, rotas REST com resources e as rotas verificadas."
+---
+
+# Router e rotas
+
+Toda requisição que chega ao seu aplicativo Phoenix passa primeiro pelo **router**. Ele é o
+"mapa" que decide: para esta URL e este método HTTP, **qual** código deve rodar? Entender o
+router é entender a porta de entrada de tudo. Vamos com calma, do `get` simples até as
+**rotas verificadas** do Phoenix 1.7+.
+
+## 🎯 O que você vai aprender
+
+- Como **definir rotas** (`get`, `post`, `put`, `patch`, `delete`) e mapeá-las para
+  `{Controller, :action}`.
+- O papel do **`scope`** e das **pipelines** (`:browser` e `:api`) com `pipe_through`.
+- Como o helper **`resources`** gera as sete rotas REST de um recurso de uma vez.
+- Como **inspecionar** todas as rotas com `mix phx.routes`.
+- As **rotas verificadas** (`~p"/caminho"`) — links checados em **tempo de compilação**.
+
+## 📖 Onde mora o router
+
+Num projeto criado com `mix phx.new minha_loja`, o arquivo fica em
+`lib/minha_loja_web/router.ex`. Ele é um módulo comum que usa o macro `Phoenix.Router` por
+baixo dos panos:
+
+```elixir
+defmodule MinhaLojaWeb.Router do
+  use MinhaLojaWeb, :router
+
+  scope "/", MinhaLojaWeb do
+    pipe_through :browser
+
+    get "/", PageController, :home
+  end
+end
+```
+
+Esse `get "/"` lê-se assim: **quando** chegar um `GET` na raiz (`/`), chame a função
+`home/2` do módulo `MinhaLojaWeb.PageController`. Toda rota segue essa fórmula: um
+**método HTTP**, um **caminho**, um **controller** e uma **action** (o átomo do final).
+
+## 📖 Os verbos: `get`, `post`, `put`, `patch`, `delete`
+
+Cada macro corresponde a um método HTTP. O padrão é sempre o mesmo —
+`verbo "/caminho", Controller, :action`:
+
+```elixir
+scope "/", MinhaLojaWeb do
+  pipe_through :browser
+
+  get    "/produtos",          ProdutoController, :index
+  get    "/produtos/novo",     ProdutoController, :new
+  get    "/produtos/:id",      ProdutoController, :show
+  post   "/produtos",          ProdutoController, :create
+  put    "/produtos/:id",      ProdutoController, :update
+  patch  "/produtos/:id",      ProdutoController, :update
+  delete "/produtos/:id",      ProdutoController, :delete
+end
+```
+
+Repare no `:id` no meio do caminho: ele é um **parâmetro dinâmico**. Quando chegar
+`GET /produtos/42`, o Phoenix entrega `%{"id" => "42"}` ao controller (sempre como string).
+A action enxerga isso através do segundo argumento, `params`:
+
+```elixir
+def show(conn, %{"id" => id}) do
+  # `id` vale "42"
+  # ... busca o produto e renderiza
+end
+```
+
+:::tip[Vindo de POO]
+Se você vem de **Spring**, o router faz o trabalho de uma porção de anotações
+`@GetMapping("/produtos/{id}")` espalhadas pelos controllers. Em **ASP.NET**, é o
+equivalente aos atributos `[Route("produtos/{id}")]` ou ao `MapControllers`. No **Rails**,
+é literalmente o mesmo conceito do `config/routes.rb`.
+
+A grande diferença: aqui as rotas vivem **todas em um arquivo só**, declaradas de forma
+explícita. Não há descoberta por convenção escondida nem anotações grudadas no método —
+você abre `router.ex` e vê o mapa **inteiro** do aplicativo de uma vez.
+:::
+
+## 📖 `scope`: agrupando rotas e injetando o prefixo
+
+O `scope` faz duas coisas. Primeiro, ele acrescenta um **prefixo de caminho** a todas as
+rotas que estão dentro dele. Segundo, ele injeta um **prefixo de módulo**, para você não
+repetir `MinhaLojaWeb` em cada linha:
+
+```elixir
+scope "/admin", MinhaLojaWeb.Admin do
+  pipe_through :browser
+
+  get "/dashboard", DashboardController, :index
+  # vira: GET /admin/dashboard -> MinhaLojaWeb.Admin.DashboardController.index/2
+end
+```
+
+O caminho final é `"/admin"` + `"/dashboard"` = `"/admin/dashboard"`, e o controller é
+`MinhaLojaWeb.Admin.DashboardController`. O `scope` evita repetição e mantém grupos de
+rotas relacionadas juntos — por exemplo, separar a área pública da área administrativa.
+
+## 📖 Pipelines: o pré-processamento de cada requisição
+
+Antes de chegar ao controller, a requisição costuma passar por uma série de etapas: parsear
+o corpo, verificar CSRF, definir o formato de resposta, buscar a sessão. No Phoenix, essas
+etapas são **plugs** agrupados em uma **pipeline**. O projeto novo já vem com duas:
+
+```elixir
+pipeline :browser do
+  plug :accepts, ["html"]
+  plug :fetch_session
+  plug :fetch_live_flash
+  plug :put_root_layout, html: {MinhaLojaWeb.Layouts, :root}
+  plug :protect_from_forgery
+  plug :put_secure_browser_headers
+end
+
+pipeline :api do
+  plug :accepts, ["json"]
+end
+```
+
+A pipeline `:browser` prepara tudo o que uma página HTML precisa: sessão, layout, proteção
+contra CSRF, headers de segurança. A `:api` é enxuta — só aceita JSON, sem sessão nem CSRF,
+porque uma API costuma ser stateless.
+
+Uma pipeline **não roda sozinha**. Você a "liga" dentro de um `scope` com `pipe_through`:
+
+```elixir
+scope "/", MinhaLojaWeb do
+  pipe_through :browser          # rotas de página, com sessão e CSRF
+  get "/", PageController, :home
+end
+
+scope "/api", MinhaLojaWeb do
+  pipe_through :api              # rotas de API, só JSON
+  get "/produtos", Api.ProdutoController, :index
+end
+```
+
+Você pode encadear mais de uma pipeline: `pipe_through [:browser, :require_auth]` faz a
+requisição passar pela `:browser` e **depois** pela `:require_auth` (uma pipeline sua que
+exige login, por exemplo). É assim que se compõem camadas de pré-processamento.
+
+:::tip[Vindo de POO]
+Pipelines são o que o **Spring** chama de _filter chain_ (ou os _interceptors_), e o que o
+**ASP.NET** chama de _middleware_. No **Rails**, equivalem aos `before_action` e à pilha de
+_Rack middleware_. A diferença é que aqui a cadeia é **explícita e declarativa**: você lê o
+`pipe_through` e sabe, na hora, exatamente por quais etapas a requisição vai passar — sem
+ordem mágica escondida em configuração global.
+:::
+
+## 📖 `resources`: as sete rotas REST de uma vez
+
+Quase todo recurso web (produtos, usuários, pedidos) precisa do mesmo conjunto de rotas
+REST. Digitá-las à mão, uma a uma, é repetitivo e fácil de errar. O macro `resources`
+gera todas de uma vez:
+
+```elixir
+scope "/", MinhaLojaWeb do
+  pipe_through :browser
+
+  resources "/produtos", ProdutoController
+end
+```
+
+Essa única linha cria **sete** rotas, cada uma já apontando para a action convencional:
+
+| Método | Caminho               | Action    | Para quê                       |
+| ------ | --------------------- | --------- | ------------------------------ |
+| GET    | `/produtos`           | `:index`  | listar todos                   |
+| GET    | `/produtos/new`       | `:new`    | formulário de criação          |
+| POST   | `/produtos`           | `:create` | gravar o novo                  |
+| GET    | `/produtos/:id`       | `:show`   | exibir um                      |
+| GET    | `/produtos/:id/edit`  | `:edit`   | formulário de edição           |
+| PATCH/PUT | `/produtos/:id`    | `:update` | gravar a alteração             |
+| DELETE | `/produtos/:id`       | `:delete` | remover                        |
+
+Se você só precisa de algumas, use `:only` ou `:except`:
+
+```elixir
+# Apenas listar e exibir
+resources "/categorias", CategoriaController, only: [:index, :show]
+
+# Tudo menos remover
+resources "/usuarios", UsuarioController, except: [:delete]
+```
+
+Dá até para **aninhar** recursos, quando um pertence a outro (um produto tem várias
+avaliações):
+
+```elixir
+resources "/produtos", ProdutoController do
+  resources "/avaliacoes", AvaliacaoController
+end
+# gera, por exemplo: GET /produtos/:produto_id/avaliacoes
+```
+
+:::tip[Vindo de POO]
+Se você usou **Rails**, vai reconhecer `resources` na hora — é o irmão gêmeo do
+`resources :produtos` do `routes.rb`, com as mesmas sete rotas e as mesmas convenções de
+nomes de action. O Phoenix herdou essa ideia de propósito. No mundo Spring/ASP.NET não há
+um equivalente direto: lá você normalmente declara cada endpoint REST à mão, anotação por
+anotação.
+:::
+
+## 📖 Inspecionando tudo com `mix phx.routes`
+
+À medida que o aplicativo cresce, fica difícil acompanhar todas as rotas só lendo o arquivo.
+O Phoenix tem um comando que lista o mapa completo, já resolvido:
+
+```bash
+mix phx.routes
+```
+
+A saída tem uma coluna por informação — nome do helper, método, caminho e o
+`Controller :action` de destino:
+
+```bash
+   GET     /produtos           MinhaLojaWeb.ProdutoController :index
+   GET     /produtos/new       MinhaLojaWeb.ProdutoController :new
+   POST    /produtos           MinhaLojaWeb.ProdutoController :create
+   GET     /produtos/:id       MinhaLojaWeb.ProdutoController :show
+   GET     /produtos/:id/edit  MinhaLojaWeb.ProdutoController :edit
+   PATCH   /produtos/:id       MinhaLojaWeb.ProdutoController :update
+   PUT     /produtos/:id       MinhaLojaWeb.ProdutoController :update
+   DELETE  /produtos/:id       MinhaLojaWeb.ProdutoController :delete
+```
+
+Esse comando é seu melhor amigo para responder "essa rota existe mesmo?" ou "para qual
+action ela vai?". Use-o sempre que uma URL não estiver se comportando como você esperava.
+
+## 📖 Rotas verificadas: o sigil `~p`
+
+Aqui está uma das melhores novidades do Phoenix 1.7. Em vez de escrever caminhos como
+strings cruas espalhadas pelo código (`"/produtos/#{id}"`), você usa o sigil `~p`, que cria
+uma **rota verificada**:
+
+```heex
+<.link href={~p"/produtos"}>Ver produtos</.link>
+<.link navigate={~p"/produtos/#{produto.id}"}>Detalhes</.link>
+```
+
+O `~p` parece só uma string interpolada, mas tem um superpoder: o Phoenix **confere, em
+tempo de compilação**, se aquele caminho corresponde a uma rota realmente declarada no
+router. Se você escrever `~p"/produtoss"` (com a letra a mais) ou apontar para uma rota
+que não existe, o **build emite um aviso** — antes de o usuário clicar em qualquer link
+quebrado.
+
+Você também usa `~p` para redirecionar dentro de um controller:
+
+```elixir
+def create(conn, %{"produto" => params}) do
+  # ... cria o produto ...
+  conn
+  |> put_flash(:info, "Produto criado!")
+  |> redirect(to: ~p"/produtos/#{produto.id}")
+end
+```
+
+:::tip[Vindo de POO]
+Em **Rails**, você tem os _path helpers_ (`produtos_path`, `produto_path(produto)`) que
+evitam escrever URLs na mão, mas eles só falham em **tempo de execução**, quando a página é
+acessada. As rotas verificadas do Phoenix vão além: o caminho é validado quando você
+**compila** o projeto. É como ter o compilador checando seus links, algo que poucos
+frameworks oferecem. Em **Spring**/**ASP.NET**, o mais próximo é gerar URLs por nome de
+rota, mas sem essa verificação em compilação.
+:::
+
+## 📖 Juntando tudo: um router de exemplo
+
+Veja como um `router.ex` realista combina scopes, pipelines e `resources`:
+
+```elixir
+defmodule MinhaLojaWeb.Router do
+  use MinhaLojaWeb, :router
+
+  pipeline :browser do
+    plug :accepts, ["html"]
+    plug :fetch_session
+    plug :fetch_live_flash
+    plug :put_root_layout, html: {MinhaLojaWeb.Layouts, :root}
+    plug :protect_from_forgery
+    plug :put_secure_browser_headers
+  end
+
+  pipeline :api do
+    plug :accepts, ["json"]
+  end
+
+  # Site público (HTML)
+  scope "/", MinhaLojaWeb do
+    pipe_through :browser
+
+    get "/", PageController, :home
+    resources "/produtos", ProdutoController
+  end
+
+  # API JSON
+  scope "/api", MinhaLojaWeb.Api do
+    pipe_through :api
+
+    resources "/produtos", ProdutoController, only: [:index, :show]
+  end
+end
+```
+
+Repare que existem **dois** `ProdutoController` diferentes: um em `MinhaLojaWeb` (devolve
+HTML) e outro em `MinhaLojaWeb.Api` (devolve JSON), graças ao prefixo de módulo de cada
+`scope`. As pipelines garantem que cada um receba o pré-processamento adequado.
+
+## 🛠️ Na prática
+
+Para experimentar de verdade, crie um projeto e inspecione o router:
+
+```bash
+# 1. Crie um projeto novo (sem LiveView, para focar no básico)
+mix phx.new minha_loja --no-live
+cd minha_loja
+
+# 2. Instale as dependências
+mix deps.get
+
+# 3. Gere um recurso completo (migração, controller, views e rotas)
+mix phx.gen.html Catalogo Produto produtos nome:string preco:decimal
+```
+
+O gerador imprime, no final, a linha que você deve **colar** no `router.ex`:
+
+```bash
+Add the resource to your browser scope in lib/minha_loja_web/router.ex:
+
+    resources "/produtos", ProdutoController
+```
+
+Adicione essa linha dentro do `scope "/"` que usa `pipe_through :browser`. Em seguida,
+confirme que as rotas surgiram e suba o servidor:
+
+```bash
+# 4. Veja as sete rotas REST que apareceram
+mix phx.routes
+
+# 5. (Opcional) rode as migrações e suba o servidor
+mix ecto.create
+mix ecto.migrate
+mix phx.server
+```
+
+Abra `http://localhost:4000/produtos` no navegador e você terá um CRUD funcionando — todo
+ele orquestrado pelas rotas que você acabou de declarar.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer o `pipe_through` em um `scope`.** Uma rota dentro de um `scope` **sem**
+`pipe_through` não passa por nenhuma pipeline — ela não terá sessão, nem proteção CSRF, nem
+o layout configurado. O sintoma mais comum é o erro **`InvalidCSRFTokenError`** ao enviar um
+formulário, ou um layout que simplesmente não aparece. Sempre coloque o `pipe_through`
+adequado:
+
+```elixir
+scope "/", MinhaLojaWeb do
+  pipe_through :browser    # <- não esqueça desta linha!
+
+  resources "/produtos", ProdutoController
+end
+```
+:::
+
+Outros tropeços frequentes:
+
+- **Conflito de rotas (ordem importa).** As rotas são testadas **de cima para baixo**, e a
+  **primeira** que casa vence. Se você declara `get "/produtos/novo"` **depois** de
+  `get "/produtos/:id"`, o caminho `/produtos/novo` vai casar com `:id` (com `id = "novo"`)
+  e nunca chegar na rota certa. Coloque as rotas **mais específicas antes** das que têm
+  parâmetros dinâmicos — ou deixe o `resources` cuidar da ordem por você, que ele já põe o
+  `/new` antes do `/:id`.
+
+- **Usar `~p` para uma rota que não existe.** O `~p"/produtoss"` (com erro de digitação) ou
+  um caminho para uma rota não declarada faz o compilador **avisar**:
+
+  ```bash
+  warning: no route path for MinhaLojaWeb.Router matches "/produtoss"
+  ```
+
+  Não ignore esse aviso — ele está pegando um link quebrado **antes** de ir para produção.
+  Corrija o caminho ou declare a rota que falta.
+
+- **Esquecer que o `:id` chega como string.** Em `%{"id" => id}`, o `id` é sempre `"42"`,
+  nunca o inteiro `42`. As chaves de `params` também são **strings** (`"id"`, não `:id`),
+  porque vêm da URL.
+
+- **Trocar `scope`/pipeline de uma rota de API.** Se você declarar uma rota de API dentro do
+  `scope` da `:browser`, ela vai exigir token CSRF e tentar aplicar layout HTML — quebrando
+  clientes que mandam JSON. Mantenha cada tipo de rota no seu `scope`, com a pipeline certa.
+
+## ✏️ Exercícios
+
+Faça cada um no `router.ex` de um projeto Phoenix e confira com `mix phx.routes`
+**antes** de abrir a solução.
+
+**1. 🟢** Dentro de um `scope "/", MinhaLojaWeb` que usa `pipe_through :browser`, declare
+manualmente (sem `resources`) duas rotas: um `GET /sobre` apontando para
+`PageController :sobre` e um `GET /contato` apontando para `PageController :contato`.
+
+**2. 🟢** Substitua as rotas manuais de um recurso `Artigo` por uma única chamada de
+`resources` que gere **somente** as actions `:index`, `:show` e que **não** crie a rota de
+remoção. (Dica: use `only:`.)
+
+**3. 🟡** Crie um `scope "/api"` com prefixo de módulo `MinhaLojaWeb.Api` que use a pipeline
+`:api` e exponha `resources "/produtos"` apenas com `:index` e `:show`. Em seguida, diga
+qual será o **caminho completo** e o **módulo do controller** da rota de `:show`.
+
+**4. 🟡** Você tem estas duas rotas, nesta ordem, e o caminho `/usuarios/perfil` está caindo
+na action errada. Explique por quê e corrija:
+
+```elixir
+get "/usuarios/:id",     UsuarioController, :show
+get "/usuarios/perfil",  UsuarioController, :perfil
+```
+
+**5. 🔴** Em um template HEEx, escreva um link que **navegue** para a página de um produto
+usando rota verificada, a partir de uma variável `produto` que tem o campo `id`. Depois,
+explique em uma frase o que aconteceria, no build, se você escrevesse `~p"/produto/#{produto.id}"`
+(no singular, sem a rota declarada).
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+scope "/", MinhaLojaWeb do
+  pipe_through :browser
+
+  get "/sobre",   PageController, :sobre
+  get "/contato", PageController, :contato
+end
+```
+
+**2.**
+
+```elixir
+scope "/", MinhaLojaWeb do
+  pipe_through :browser
+
+  resources "/artigos", ArtigoController, only: [:index, :show]
+end
+```
+
+Com `only: [:index, :show]`, o Phoenix gera **apenas** `GET /artigos` e `GET /artigos/:id` —
+e a rota de `:delete` (assim como `:new`, `:create`, `:edit`, `:update`) nem chega a existir.
+
+**3.**
+
+```elixir
+scope "/api", MinhaLojaWeb.Api do
+  pipe_through :api
+
+  resources "/produtos", ProdutoController, only: [:index, :show]
+end
+```
+
+A rota de `:show` será `GET /api/produtos/:id` e o controller de destino é
+`MinhaLojaWeb.Api.ProdutoController` — o prefixo `/api` vem do `scope` e o sufixo de módulo
+`Api` também.
+
+**4.**
+
+O problema é a **ordem**. Como as rotas são testadas de cima para baixo, `/usuarios/perfil`
+casa **primeiro** com `get "/usuarios/:id"` (ligando `id = "perfil"`) e nunca alcança a rota
+`:perfil`. A correção é declarar a rota mais **específica antes** da que tem parâmetro
+dinâmico:
+
+```elixir
+get "/usuarios/perfil",  UsuarioController, :perfil   # específica primeiro
+get "/usuarios/:id",     UsuarioController, :show      # genérica depois
+```
+
+**5.**
+
+```heex
+<.link navigate={~p"/produtos/#{produto.id}"}>Ver produto</.link>
+```
+
+Se você escrevesse `~p"/produto/#{produto.id}"` (singular) e não houvesse rota declarada
+para esse caminho, o **compilador emitiria um aviso** de que nenhuma rota corresponde — ou
+seja, o link quebrado seria pego em tempo de compilação, não em produção.
+
+</details>
+
+## 📎 Resumo
+
+- O **router** (`lib/..._web/router.ex`) é a porta de entrada: ele mapeia
+  **método + caminho** para `{Controller, :action}`.
+- Os verbos `get`, `post`, `put`, `patch`, `delete` definem rotas; `:id` no caminho vira um
+  **parâmetro dinâmico** entregue em `params` (sempre como **string**).
+- **`scope`** adiciona prefixos de **caminho** e de **módulo**; **pipelines** (`:browser`,
+  `:api`) agrupam plugs e são ligadas com **`pipe_through`**.
+- **`resources`** gera as **sete rotas REST** de um recurso de uma vez; use `only:`/`except:`
+  para escolher subconjuntos.
+- **`mix phx.routes`** lista todas as rotas resolvidas — sua ferramenta de inspeção.
+- As **rotas verificadas** (`~p"/caminho"`) checam **em tempo de compilação** se o caminho
+  existe, pegando links quebrados antes de chegarem ao usuário.
+
+## ➡️ Próximos passos
+
+Já sabemos como uma URL encontra o código que deve rodar. Agora vamos do outro lado da
+seta: escrever os **controllers** que recebem a `conn`, tratam os `params` e devolvem uma
+resposta — seguindo as convenções REST que o `resources` espera.
+
+👉 [Controllers e REST](./controllers-e-rest)

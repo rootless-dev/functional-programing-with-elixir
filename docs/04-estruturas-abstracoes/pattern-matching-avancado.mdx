@@ -1,0 +1,593 @@
+---
+sidebar_position: 5
+title: "Pattern matching avançado"
+description: "Matching em cabeças de função, guards, binaries e estruturas aninhadas."
+---
+
+# Pattern matching avançado
+
+No Módulo 02 você viu o básico: o `=` é correspondência, e dá para desestruturar tuplas,
+listas e maps. Agora vamos levar essa ideia ao lugar onde ela realmente brilha em Elixir:
+**dentro das funções**. Quando o pattern matching encontra os _guards_, as _structs_ e os
+_binaries_, ele deixa de ser só um jeito de extrair dados e vira a sua principal ferramenta
+de **controle de fluxo**.
+
+## 🎯 O que você vai aprender
+
+- Como casar padrões **direto na cabeça da função**, com várias cláusulas.
+- Como restringir cláusulas com **guards** (`when`) e quais funções são permitidas neles.
+- Como casar **listas** com `[cabeça | cauda]` — a base da recursão idiomática.
+- Como casar **structs** e **estruturas aninhadas** (mapas dentro de mapas).
+- Como casar **strings e binaries** (`"Olá, " <> nome` e `<<a, b, resto::binary>>`).
+- Uma revisão do **pin `^`** dentro de cláusulas.
+
+## 📖 Matching nas cabeças de função
+
+A grande virada deste módulo: em vez de receber um argumento e _depois_ decidir o que fazer
+com `case`, você escreve **várias versões da mesma função** — cada uma com um padrão
+diferente na cabeça. O Elixir testa as cláusulas **de cima para baixo** e roda a primeira
+que casar.
+
+```elixir
+defmodule Resposta do
+  # Cláusula 1: casa quando o argumento tem a forma {:ok, valor}
+  def descrever({:ok, valor}), do: "Deu certo: #{inspect(valor)}"
+
+  # Cláusula 2: casa quando tem a forma {:error, motivo}
+  def descrever({:error, motivo}), do: "Falhou: #{inspect(motivo)}"
+end
+
+Resposta.descrever({:ok, 42})        # => "Deu certo: 42"
+Resposta.descrever({:error, :nope})  # => "Falhou: :nope"
+```
+
+Repare: as duas cláusulas têm o **mesmo nome e a mesma aridade** (`descrever/1`). Juntas,
+elas formam **uma** função com dois "ramos". Não há `if`, não há `case` — a forma do dado
+escolhe o caminho.
+
+E se nenhuma cláusula casar? Você recebe um `FunctionClauseError`:
+
+```elixir
+Resposta.descrever(:qualquer_coisa)
+# ** (FunctionClauseError) no function clause matching in Resposta.descrever/1
+```
+
+Esse erro é seu aliado: ele avisa, na hora, que chegou um dado com uma forma que você não
+previu — em vez de deixar passar silenciosamente.
+
+:::tip[Vindo de POO]
+Aquela cadeia de `if (x instanceof Ok) { ... } else if (x instanceof Error) { ... }` —
+ou um `switch` gigante checando tipos — vira **uma cláusula por caso**. Cada cláusula é
+pequena, isolada e lê quase como uma regra de negócio. Em vez de _um_ método cheio de
+ramificações, você tem várias definições curtas da mesma função, e o despacho é feito pela
+linguagem, não por `instanceof`.
+:::
+
+## 📖 Guards: refinando o padrão com `when`
+
+Padrões casam pela **forma**, mas às vezes você precisa de uma **condição** sobre o valor:
+"só se for um inteiro", "só se for positivo". Para isso existe o `when` — o **guard**:
+
+```elixir
+defmodule Faixa do
+  def classificar(idade) when idade < 0,  do: :invalida
+  def classificar(idade) when idade < 13, do: :crianca
+  def classificar(idade) when idade < 18, do: :adolescente
+  def classificar(_idade),                do: :adulto
+end
+
+Faixa.classificar(-1) # => :invalida
+Faixa.classificar(5)  # => :crianca
+Faixa.classificar(15) # => :adolescente
+Faixa.classificar(40) # => :adulto
+```
+
+A última cláusula não tem guard: ela é o "pega-tudo" e precisa vir **por último**, senão
+engoliria os casos anteriores.
+
+Guards são ótimos junto de funções de teste de tipo (as `is_*`):
+
+```elixir
+defmodule Classificador do
+  def tipo(n) when is_integer(n) and n < 0, do: :inteiro_negativo
+  def tipo(n) when is_integer(n),           do: :inteiro_nao_negativo
+  def tipo(n) when is_float(n),             do: :float
+  def tipo(_),                              do: :outro
+end
+
+Classificador.tipo(-3)  # => :inteiro_negativo
+Classificador.tipo(10)  # => :inteiro_nao_negativo
+Classificador.tipo(2.5) # => :float
+Classificador.tipo("x") # => :outro
+```
+
+### O que pode aparecer num guard
+
+Guards são propositalmente **limitados**: eles precisam ser rápidos e sem efeitos
+colaterais. O que é permitido:
+
+- **Comparações:** `==`, `!=`, `===`, `<`, `>`, `<=`, `>=`.
+- **Operadores booleanos:** `and`, `or`, `not` — **só estes**. Os primos de curto-circuito
+  `&&`, `||` e `!` **não** valem em guards (eles expandem para macros baseadas em `cond`/`if`,
+  que guards não aceitam).
+- **Aritmética:** `+`, `-`, `*`, `/`.
+- **Testes de tipo:** `is_integer/1`, `is_float/1`, `is_number/1`, `is_atom/1`,
+  `is_binary/1`, `is_list/1`, `is_map/1`, `is_tuple/1`, `is_nil/1`, entre outras.
+- **Algumas funções puras:** `abs/1`, `round/1`, `trunc/1`, `byte_size/1`, `tuple_size/1`,
+  `map_size/1`, `length/1`, `hd/1`, `tl/1`, `elem/2`.
+- **Pertencimento:** o operador `in` com uma lista literal ou faixa.
+
+Esse último é muito útil para enumerar opções:
+
+```elixir
+defmodule Dia do
+  def util?(d) when d in [:seg, :ter, :qua, :qui, :sex], do: true
+  def util?(_), do: false
+end
+
+Dia.util?(:seg) # => true
+Dia.util?(:sab) # => false
+```
+
+O que **não** pode: funções suas, e a maioria das funções de módulos como `String`, `Enum`,
+`Map`. Mais sobre isso na seção de erros comuns.
+
+## 📖 Matching em listas: `[cabeça | cauda]`
+
+Na lição de [listas e tuplas](./listas-e-tuplas) ficou um gancho: o caminho idiomático para
+percorrer uma lista não é "andar por índice", é **recursão sobre cabeça e cauda**. Agora você
+tem a ferramenta que torna isso natural — casar `[cabeça | cauda]` direto na cabeça da função.
+
+A ideia é descrever **duas formas possíveis** de uma lista: a **vazia** (`[]`) e a **não
+vazia** (`[primeiro | resto]`). Cada forma vira uma cláusula:
+
+```elixir
+defmodule Soma do
+  # Caso-base: a soma de uma lista vazia é 0.
+  def soma([]), do: 0
+
+  # Caso recursivo: cabeça + a soma do resto.
+  def soma([cabeca | cauda]), do: cabeca + soma(cauda)
+end
+
+Soma.soma([])        # => 0
+Soma.soma([1, 2, 3]) # => 6
+```
+
+Acompanhe o despacho: `[1, 2, 3]` casa a 2ª cláusula com `cabeca = 1` e `cauda = [2, 3]`, e
+chama `soma([2, 3])`; isso casa de novo com `cabeca = 2`, `cauda = [3]`; e assim por diante
+até chegar em `[]`, que casa a 1ª cláusula e devolve `0`. A forma do dado escolhe o caminho —
+sem `if`, sem índice.
+
+Você também pode casar **mais de um elemento no começo** de uma vez, deixando o `| resto`
+para o restante:
+
+```elixir
+defmodule Par do
+  # Casa quando há pelo menos DOIS elementos: liga os dois primeiros e o resto.
+  def primeiros_dois([primeiro, segundo | _resto]), do: {primeiro, segundo}
+  def primeiros_dois(_),                            do: :poucos_elementos
+end
+
+Par.primeiros_dois([10, 20, 30]) # => {10, 20}
+Par.primeiros_dois([10])         # => :poucos_elementos
+```
+
+`[primeiro, segundo | resto]` se lê como "o primeiro elemento, o segundo elemento, e `resto`
+é tudo o que sobrar (que pode até ser `[]`)". É o mesmo princípio do `<>` nas strings: a parte
+concreta (os elementos fixos) vem antes da variável que recolhe o resto.
+
+:::tip[Vindo de POO]
+Em Java/C# você escreveria um `for (int i = 0; i < lista.size(); i++)` e acessaria
+`lista.get(i)`. Em Elixir, esse laço some: você descreve o **caso-base** (lista vazia) e o
+**passo** (cabeça + resto), e a recursão percorre a estrutura. É a tradução direta do "andar
+pela lista" para uma linguagem onde a lista é uma corrente de células `[cabeça | cauda]`.
+:::
+
+## 📖 Matching em structs e estruturas aninhadas
+
+Uma _struct_ é um mapa com nome e campos conhecidos. Você pode casar a struct inteira, ou
+só os campos que interessam — exatamente como faz com mapas:
+
+```elixir
+defmodule Usuario do
+  defstruct nome: "", idade: 0, papel: :comum
+end
+
+defmodule Acesso do
+  # Casa apenas usuários cujo campo `papel` seja :admin
+  def pode_editar?(%Usuario{papel: :admin}), do: true
+  # Qualquer outro %Usuario{}
+  def pode_editar?(%Usuario{}), do: false
+end
+
+Acesso.pode_editar?(%Usuario{nome: "Ana", papel: :admin}) # => true
+Acesso.pode_editar?(%Usuario{nome: "Bia"})                # => false
+```
+
+Casar com `%Usuario{}` (sem citar campos) já garante que o argumento é **daquele tipo** —
+um `%Produto{}` não casaria. É polimorfismo por forma, decidido na cabeça da função.
+
+O matching também **desce** por estruturas aninhadas. Você descreve o caminho até o dado
+que quer e o Elixir o extrai de uma vez:
+
+```elixir
+pedido = %{
+  cliente: %{nome: "Ana", endereco: %{cidade: "Recife"}},
+  total: 250
+}
+
+%{cliente: %{endereco: %{cidade: cidade}}, total: total} = pedido
+
+cidade # => "Recife"
+total  # => 250
+```
+
+Sem pattern matching, isso seria `pedido.cliente.endereco.cidade` em uma linha, `pedido.total`
+em outra. Com ele, você diz a forma esperada **e** colhe os dois valores num único match —
+e ainda garante que o caminho `cliente -> endereco -> cidade` realmente existe.
+
+## 📖 Matching em strings e binaries
+
+Strings em Elixir são **binaries** (sequências de bytes), e isso abre dois jeitos poderosos
+de casá-las.
+
+### Prefixo com `<>`
+
+Você pode casar uma string que **começa com** um texto fixo e ligar o resto a uma variável:
+
+```elixir
+defmodule Saudacao do
+  def cumprimentar("Olá, " <> nome), do: "Olá para você também, #{nome}!"
+  def cumprimentar(outro),           do: "Não reconheci: #{outro}"
+end
+
+Saudacao.cumprimentar("Olá, Ana") # => "Olá para você também, Ana!"
+Saudacao.cumprimentar("Oi, Bia")  # => "Não reconheci: Oi, Bia"
+```
+
+Regra de ouro: a parte **fixa** (o prefixo) tem de vir antes da variável. Você pode casar
+`"prefixo" <> resto`, mas **não** `nome <> ", fim"` — o Elixir precisa saber onde o prefixo
+acaba para descobrir onde o resto começa.
+
+Isso é perfeito para roteamento e classificação:
+
+```elixir
+defmodule Url do
+  def protocolo("https://" <> _resto), do: :seguro
+  def protocolo("http://" <> _resto),  do: :inseguro
+  def protocolo(_),                    do: :desconhecido
+end
+
+Url.protocolo("https://exemplo.com") # => :seguro
+Url.protocolo("http://exemplo.com")  # => :inseguro
+Url.protocolo("ftp://exemplo.com")   # => :desconhecido
+```
+
+### Bytes com `<<...>>`
+
+A sintaxe `<<...>>` (binary) deixa você casar **byte a byte**. Use `::binary` para "o resto
+dos bytes":
+
+```elixir
+<<a, b, resto::binary>> = "Elixir"
+
+a     # => 69   (o byte do caractere "E")
+b     # => 108  (o byte do caractere "l")
+resto # => "ixir"
+```
+
+Por padrão, cada posição como `a` casa **um byte** (um inteiro de 0 a 255). O `resto::binary`
+recolhe tudo o que sobrou. Isso é a base para ler formatos e protocolos, mas mesmo no
+dia a dia ajuda a, por exemplo, separar o primeiro byte de uma mensagem.
+
+:::warning Isso casa **bytes**, não **caracteres**
+`<<a, b, resto::binary>>` separa **bytes**, e em UTF-8 (a codificação padrão das strings)
+uma letra acentuada — comum em português — ocupa **mais de um byte**. Em `"Água"`, o primeiro
+byte **não** é a letra `Á`: o `Á` sozinho são dois bytes. Por isso, casar o primeiro byte de
+`"Água"` te dá `195` (metade do `Á`), e não o caractere `Á`.
+
+Quando você quer trabalhar por **caractere** (grapheme), use as funções de `String`:
+`String.first/1`, `String.next_grapheme/1` ou `String.graphemes/1`. Reserve o casamento por
+byte para dados binários de verdade (arquivos, protocolos), não para "fatiar texto por letra".
+:::
+
+### Tamanho e modificadores nos segmentos
+
+Cada segmento de um binary pode declarar **quantos bits** ocupa e **como** interpretar os
+bytes. Os mais úteis no começo:
+
+```elixir
+# Inteiros de tamanho fixo: ::8 (1 byte), ::16 (2 bytes), ::32 (4 bytes)...
+<<a::8, b::8>> = <<10, 20>>
+a # => 10
+b # => 20
+
+# Ler 16 bits como um único número (útil em formatos binários):
+<<n::16, _resto::binary>> = <<1, 244, 99>>
+n # => 500   (1 * 256 + 244)
+
+# ::utf8 casa um codepoint inteiro, respeitando o UTF-8:
+<<primeiro::utf8, resto::binary>> = "Água"
+primeiro # => 193   (o codepoint de "Á", não um byte solto)
+resto    # => "gua"
+```
+
+`<<n::16>>` lê dois bytes como **um** inteiro; `<<c::utf8>>` lê os bytes de **um** caractere
+Unicode de uma vez. Sem modificador, o padrão é `::8` (um byte) — foi o que usamos até aqui.
+
+## 📖 Revisão do pin `^` dentro de cláusulas
+
+Lembre: numa cabeça de função (ou em `case`), uma variável **liga** um valor novo. Quando
+você quer **comparar** com o valor de uma variável que já existe, use o pin `^`:
+
+```elixir
+esperado = :ok
+
+resultado =
+  case {:ok, 42} do
+    {^esperado, valor} -> "casou com #{valor}"
+    _                  -> "não casou"
+  end
+
+resultado # => "casou com 42"
+```
+
+Sem o `^`, aquele `esperado` na cláusula seria uma variável **nova** que casaria com
+qualquer átomo no primeiro elemento. Com o pin, o padrão exige que o primeiro elemento seja
+**exatamente** o valor atual de `esperado` (`:ok`).
+
+## 🧪 Experimente no IEx
+
+Abra o `iex` e digite, observando cada resultado:
+
+```elixir
+# 1. Várias cláusulas + guard, em um módulo anônimo via fn? Use defmodule mesmo:
+iex> defmodule Sinal do
+...>   def de(n) when n > 0, do: :positivo
+...>   def de(n) when n < 0, do: :negativo
+...>   def de(0),            do: :zero
+...> end
+iex> Sinal.de(7)
+:positivo
+iex> Sinal.de(-3)
+:negativo
+iex> Sinal.de(0)
+:zero
+
+# 2. Prefixo de string
+iex> "Olá, " <> nome = "Olá, Carlos"
+"Olá, Carlos"
+iex> nome
+"Carlos"
+
+# 3. Binary byte a byte
+iex> <<primeiro, resto::binary>> = "BEAM"
+"BEAM"
+iex> primeiro
+66
+iex> resto
+"EAM"
+
+# 4. Pin comparando em vez de religar
+iex> chave = :ok
+:ok
+iex> {^chave, v} = {:ok, 99}
+{:ok, 99}
+iex> v
+99
+iex> {^chave, v} = {:erro, 99}
+** (MatchError) no match of right hand side value: {:erro, 99}
+
+# 5. Guard com `in`
+iex> 3 in 1..5
+true
+```
+
+## ⚠️ Erros comuns
+
+:::warning Funções não permitidas em guards
+Guards só aceitam um conjunto restrito de operações. Chamar `String.length/1`, `Enum.count/1`
+ou uma função sua dentro de um `when` gera erro **de compilação**:
+
+```elixir
+def saudacao(nome) when String.length(nome) > 3, do: :ok
+# ** (CompileError) cannot invoke remote function String.length/1 inside a guard
+```
+
+A saída: use uma alternativa permitida (aqui, `byte_size(nome) > 3`) ou tire a checagem do
+guard e faça-a no **corpo** da função com `if`/`case`.
+:::
+
+:::warning `&&`, `||` e `!` não funcionam em guards
+Dentro de um `when`, combine condições com `and`, `or` e `not` — **não** com `&&`, `||` e `!`.
+Estes últimos expandem para macros (baseadas em `cond`/`if`) que não são permitidas em
+contexto de guard e geram erro de compilação:
+
+```elixir
+def positivo_par?(n) when is_integer(n) && rem(n, 2) == 0, do: true
+# ** (CompileError) invalid expression in guard, && is not allowed in guards
+```
+
+Troque `&&` por `and` (e `||` por `or`, `!` por `not`) e o guard compila.
+:::
+
+:::warning Ordem das cláusulas importa
+As cláusulas são testadas **de cima para baixo**. Se a mais genérica vier primeiro, ela
+"engole" as específicas:
+
+```elixir
+# ERRADO: a 1ª cláusula casa com tudo, a 2ª nunca roda
+def classificar(_), do: :outro
+def classificar(n) when is_integer(n), do: :inteiro
+```
+
+Coloque sempre o **pega-tudo** (`_`, ou a cláusula sem guard) por **último**. O compilador
+costuma avisar com `this clause cannot match` — preste atenção nesses _warnings_.
+:::
+
+:::warning Variável à esquerda no `<>`
+Casar `"Olá, " <> nome` funciona porque o prefixo é fixo. Já `nome <> ", fim"` **não**
+compila: o Elixir não sabe onde a parte variável termina. A parte concreta tem de vir antes.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Escreva uma função `Resp.descrever/1` com três cláusulas que receba:
+- `{:ok, valor}` quando `valor` for um inteiro **positivo**, devolvendo `"ok positivo: <valor>"`;
+- `{:ok, valor}` em qualquer outro caso, devolvendo `"ok: <valor>"`;
+- `{:error, motivo}`, devolvendo `"erro: <motivo>"`.
+
+Use `inspect/1` para formatar valores. Teste com `{:ok, 5}`, `{:ok, -2}`, `{:ok, "txt"}` e
+`{:error, :timeout}`.
+
+**2. 🟢** Escreva `Roteador.rota/1` que use **prefixo de string** para devolver:
+- `{:get, caminho}` para entradas começando com `"GET /"`;
+- `{:post, caminho}` para `"POST /"`;
+- `:nao_reconhecido` para o resto.
+
+Em `caminho`, fique apenas com o que vem **depois** da barra. Teste com `"GET /usuarios"`,
+`"POST /pedidos"` e `"DELETE /x"`.
+
+**3. 🟡** Escreva `Lista.tamanho/1` usando **recursão sobre `[cabeça | cauda]`**, sem chamar
+`length/1`: a cláusula `[]` devolve `0` e a cláusula `[_cabeca | cauda]` devolve
+`1 + tamanho(cauda)`. Teste com `[]`, `[:a]` e `[1, 2, 3, 4]`.
+
+**4. 🟡** Escreva `Caixa.primeiro_byte/1` que receba um binary e devolva o **primeiro byte**
+(um inteiro). Se o binary for vazio, devolva `:vazia`. Dica: case `<<b, _::binary>>` e
+`<<>>`. Teste com `"AB"` e `""`.
+
+**5. 🔴** Defina uma struct `Conta` com campos `saldo` (padrão `0`) e `status` (padrão
+`:ativa`). Escreva `Conta.sacar/2`, recebendo a conta e um `valor`, com cláusulas que:
+- devolvam `{:error, :bloqueada}` se o `status` for `:bloqueada`;
+- devolvam `{:error, :saldo_insuficiente}` se `valor` for maior que o saldo;
+- devolvam `{:ok, nova_conta}` com o saldo abatido, caso contrário.
+
+Resolva tudo com **matching de struct + guards**, sem `if` no corpo. Teste com saldo 100
+sacando 30, sacando 200, e com uma conta `:bloqueada`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Resp do
+  def descrever({:ok, valor}) when is_integer(valor) and valor > 0,
+    do: "ok positivo: #{valor}"
+
+  def descrever({:ok, valor}), do: "ok: #{inspect(valor)}"
+  def descrever({:error, motivo}), do: "erro: #{inspect(motivo)}"
+end
+
+Resp.descrever({:ok, 5})        # => "ok positivo: 5"
+Resp.descrever({:ok, -2})       # => "ok: -2"
+Resp.descrever({:ok, "txt"})    # => "ok: \"txt\""
+Resp.descrever({:error, :timeout}) # => "erro: :timeout"
+```
+
+A cláusula com guard precisa vir **antes** da genérica `{:ok, valor}`, senão esta casaria
+primeiro e a do positivo nunca rodaria.
+
+**2.**
+
+```elixir
+defmodule Roteador do
+  def rota("GET /" <> resto),  do: {:get, resto}
+  def rota("POST /" <> resto), do: {:post, resto}
+  def rota(_),                 do: :nao_reconhecido
+end
+
+Roteador.rota("GET /usuarios") # => {:get, "usuarios"}
+Roteador.rota("POST /pedidos") # => {:post, "pedidos"}
+Roteador.rota("DELETE /x")     # => :nao_reconhecido
+```
+
+**3.**
+
+```elixir
+defmodule Lista do
+  def tamanho([]), do: 0
+  def tamanho([_cabeca | cauda]), do: 1 + tamanho(cauda)
+end
+
+Lista.tamanho([])           # => 0
+Lista.tamanho([:a])         # => 1
+Lista.tamanho([1, 2, 3, 4]) # => 4
+```
+
+O caso-base `[]` para a recursão; cada passo conta `1` e segue na `cauda` até esvaziar a
+lista. É exatamente o padrão `[cabeça | cauda]` aplicado à recursão.
+
+**4.**
+
+```elixir
+defmodule Caixa do
+  def primeiro_byte(<<b, _::binary>>), do: b
+  def primeiro_byte(<<>>), do: :vazia
+end
+
+Caixa.primeiro_byte("AB") # => 65   (byte de "A")
+Caixa.primeiro_byte("")   # => :vazia
+```
+
+**5.**
+
+```elixir
+defmodule Conta do
+  defstruct saldo: 0, status: :ativa
+
+  def sacar(%Conta{status: :bloqueada}, _valor), do: {:error, :bloqueada}
+
+  def sacar(%Conta{saldo: saldo}, valor) when valor > saldo,
+    do: {:error, :saldo_insuficiente}
+
+  def sacar(%Conta{saldo: saldo} = conta, valor),
+    do: {:ok, %Conta{conta | saldo: saldo - valor}}
+end
+
+Conta.sacar(%Conta{saldo: 100}, 30)
+# => {:ok, %Conta{saldo: 70, status: :ativa}}
+
+Conta.sacar(%Conta{saldo: 100}, 200)
+# => {:error, :saldo_insuficiente}
+
+Conta.sacar(%Conta{status: :bloqueada}, 1)
+# => {:error, :bloqueada}
+```
+
+A ordem é deliberada: primeiro a conta bloqueada, depois o saldo insuficiente, e por fim o
+caso de sucesso. Note `%Conta{saldo: saldo} = conta`: casamos o campo **e** mantemos a
+struct inteira ligada a `conta` para reaproveitá-la no `%Conta{conta | ...}`.
+
+</details>
+
+## 📌 Resumo
+
+- **Cláusulas de função** com padrões substituem cadeias de `if`/`switch`: cada forma de
+  dado tem sua própria definição, testada de cima para baixo.
+- **Guards** (`when`) refinam cláusulas com condições, mas só aceitam operações puras e
+  rápidas: comparações, `and`/`or`/`not` (e **não** `&&`/`||`/`!`), aritmética, funções
+  `is_*`, `in` e algumas poucas funções como `byte_size/1` e `length/1`.
+- **Listas** se casam por `[cabeça | cauda]` (e `[primeiro, segundo | resto]`): o caso vazio
+  `[]` mais o caso não vazio formam a base da recursão idiomática.
+- **Structs e estruturas aninhadas** são casadas como mapas — `%Usuario{papel: :admin}`
+  funciona como filtro de tipo e valor; padrões aninhados extraem dados profundos num match.
+- **Strings/binaries** se casam por **prefixo** (`"Olá, " <> nome`, parte fixa primeiro) ou
+  **byte a byte** (`<<a, b, resto::binary>>`); lembre que isso casa **bytes**, não caracteres
+  (use `::utf8` ou as funções de `String` para texto acentuado).
+- O **pin `^`** compara com o valor atual de uma variável dentro da cláusula, em vez de
+  religá-la.
+- Quando nenhuma cláusula casa, você recebe **`FunctionClauseError`** — um aviso útil de
+  que apareceu um dado com forma inesperada.
+
+## ➡️ Próximos passos
+
+Você já decide o comportamento pela **forma** dos dados na cabeça da função. O passo
+seguinte é o polimorfismo "de verdade": fazer uma mesma função se comportar de modos
+diferentes para tipos diferentes, de forma extensível — o equivalente funcional das
+interfaces que você conhecia da POO.
+
+👉 [Protocols](./protocols)

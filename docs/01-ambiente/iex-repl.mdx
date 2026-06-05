@@ -1,0 +1,401 @@
+---
+sidebar_position: 3
+title: "O REPL IEx"
+description: "Usando o console interativo do Elixir: avaliar expressões, helpers h e i, recompilar e autocompletar."
+---
+
+# O REPL IEx
+
+Antes de escrever qualquer programa "de verdade", você vai querer um lugar para **testar
+ideias rapidinho**: digitar uma expressão, apertar Enter e ver o resultado na hora. Esse
+lugar é o **IEx**, o console interativo do Elixir. É a ferramenta que você vai abrir mais
+vezes durante o curso inteiro.
+
+## 🎯 O que você vai aprender
+
+- O que é um **REPL** e como abrir o IEx.
+- Como **avaliar expressões** e ler os resultados.
+- Os helpers essenciais: **`h`** (ajuda) e **`i`** (informações sobre um valor).
+- Como usar **autocompletar** (Tab) e o **histórico** de comandos.
+- Como **sair** do IEx e como **recompilar** o projeto com `recompile()`.
+
+## 📖 O que é o IEx
+
+**IEx** quer dizer _Interactive Elixir_. Ele é um **REPL** — sigla para _Read–Eval–Print
+Loop_ (lê o que você digita, **avalia**, **imprime** o resultado e **repete**). Você digita
+uma expressão, o IEx a executa e mostra o valor que ela produziu.
+
+Para abrir, basta digitar `iex` no terminal:
+
+```bash
+iex
+```
+
+Você verá algo assim:
+
+```text
+Erlang/OTP 28 [erts-16.4] ...
+
+Interactive Elixir (1.19.5) - press Ctrl+C to exit (type h() ENTER for help)
+iex(1)>
+```
+
+Aquele `iex(1)>` é o **prompt**: ele está esperando você digitar. O número entre parênteses
+é só um contador de linhas — ele aumenta a cada comando.
+
+:::tip[Vindo de POO]
+Em Java ou C#, para testar um trecho de código você normalmente cria uma classe, escreve um
+`main`, compila o projeto e roda — só para ver o resultado de `2 + 2`. O IEx é um
+**playground**: você experimenta uma linha por vez, **sem** compilar um programa inteiro. É
+parecido com o console do navegador para JavaScript, ou o `jshell` mais recente do Java —
+um lugar para brincar e aprender antes de comprometer o código em um arquivo.
+:::
+
+## 📖 Avaliando expressões
+
+Digite uma expressão e aperte Enter. O IEx mostra o **valor** que ela produziu:
+
+```elixir
+iex(1)> 1 + 2
+3
+iex(2)> "olá" <> " mundo"
+"olá mundo"
+iex(3)> String.upcase("elixir")
+"ELIXIR"
+```
+
+Tudo em Elixir é uma **expressão** que devolve um valor — por isso o IEx sempre tem algo
+para mostrar de volta. Repare que não existe `print` nem `return`: o resultado da última
+expressão é exibido automaticamente.
+
+### Variáveis no IEx
+
+Você pode ligar variáveis normalmente, e elas continuam disponíveis nas próximas linhas:
+
+```elixir
+iex(1)> nome = "Carlos"
+"Carlos"
+iex(2)> "Olá, #{nome}!"
+"Olá, Carlos!"
+```
+
+As variáveis vivem **durante a sessão** do IEx. Quando você fecha e abre de novo, elas
+desaparecem — o playground recomeça limpo.
+
+### Funções anônimas precisam do ponto
+
+Um detalhe que pega muita gente: para **chamar** uma função anônima, você usa `.()`, com um
+**ponto** antes dos parênteses:
+
+```elixir
+iex(1)> dobro = fn n -> n * 2 end
+#Function<...>
+iex(2)> dobro.(21)
+42
+```
+
+O ponto é o que diferencia chamar uma função anônima (`dobro.(21)`) de chamar uma função
+nomeada de um módulo (`String.upcase("oi")`). Voltaremos a isso na lição de funções; por
+enquanto, só não esqueça o ponto.
+
+## 📖 Pedindo ajuda com `h`
+
+Não precisa decorar a biblioteca do Elixir. Dentro do IEx, o helper **`h`** mostra a
+documentação de um módulo ou função. Por exemplo, `h Enum.map`:
+
+```elixir
+iex(1)> h Enum.map
+
+                            def map(enumerable, fun)
+
+  @spec map(t(), (element() -> any())) :: list()
+
+Returns a list where each element is the result of invoking `fun` on each
+corresponding element of `enumerable`.
+
+## Examples
+
+    iex> Enum.map([1, 2, 3], fn x -> x * 2 end)
+    [2, 4, 6]
+```
+
+Você pode pedir a documentação de um módulo inteiro (`h String`) ou de uma função
+específica (`h String.upcase`). É a forma mais rápida de descobrir o que algo faz **sem sair
+do console**.
+
+## 📖 Inspecionando valores com `i`
+
+O helper **`i`** (de _information_) descreve **qualquer valor**: seu tipo, tamanho, módulos
+relacionados e mais. Ótimo quando você não tem certeza do que está olhando:
+
+```elixir
+iex(1)> i "elixir"
+Term
+  "elixir"
+Data type
+  BitString
+Byte size
+  6
+Description
+  This is a string: a UTF-8 encoded binary. ...
+Reference modules
+  String, :binary
+```
+
+Talvez você tenha estranhado o **Data type: BitString** para uma string — "então string não é
+um tipo próprio?". Em Elixir, uma string entre aspas duplas é exatamente isto: um **binário
+codificado em UTF-8**, e `BitString` é o nome interno desse tipo. Não há uma classe `String`
+separada como em Java ou C#; o módulo `String` apenas oferece funções que operam sobre esses
+binários. Voltaremos a esse ponto no módulo de tipos de dados — por ora, basta saber que ver
+`BitString` ao inspecionar `"texto"` é o esperado.
+
+Veja o mesmo helper aplicado a um átomo:
+
+```elixir
+iex(1)> i :ok
+Term
+  :ok
+Data type
+  Atom
+Reference modules
+  Atom
+```
+
+O campo **Data type** é o mais útil no começo: ele responde "que tipo de dado é esse,
+afinal?". Use `i` sempre que uma expressão devolver algo que você não reconhece.
+
+## 📖 Autocompletar e histórico
+
+Duas conveniências que economizam muito tempo:
+
+- **Autocompletar com Tab.** Comece a digitar e aperte Tab para o IEx completar nomes de
+  módulos e funções. Por exemplo, digite `Str` e Tab para ver `String`; digite
+  `String.up` e Tab para ver `upcase`. Se houver várias opções, o IEx **lista** todas.
+- **Histórico com as setas.** As setas ↑ e ↓ navegam pelos comandos que você já digitou.
+  Em vez de redigitar uma linha comprida, suba até ela com ↑ e edite.
+
+Esses dois recursos transformam o IEx de "console básico" em um ambiente confortável para
+explorar. Use Tab o tempo todo — é a melhor forma de descobrir o que um módulo oferece.
+
+## 📖 Saindo do IEx
+
+Para fechar o IEx, você tem duas opções:
+
+- Aperte **Ctrl+C** e depois **Ctrl+C** de novo (duas vezes). A primeira abre um menu; a
+  segunda confirma a saída.
+- Ou aperte **Ctrl+\\** (Ctrl + barra invertida), que encerra na hora.
+
+Você também pode digitar `System.halt()` e Enter, mas no dia a dia o Ctrl+C duplo é o mais
+comum.
+
+## 📖 Recompilando com `recompile()`
+
+Mais para a frente você vai abrir o IEx **dentro de um projeto Mix**, com o comando
+`iex -S mix`. Nesse modo, o console já carrega todos os módulos do seu projeto, prontos para
+usar.
+
+O detalhe importante: se você **editar** um arquivo do projeto enquanto o IEx está aberto,
+as mudanças **não** aparecem sozinhas. Para recarregar o código atualizado, digite:
+
+```elixir
+iex(1)> recompile()
+:ok
+```
+
+O `recompile()` recompila os arquivos que mudaram e deixa as novas versões disponíveis na
+sessão — sem precisar fechar e reabrir o IEx. Esse helper **só** existe quando você entrou
+com `iex -S mix`; em um `iex` "puro" não há projeto para recompilar. Veremos o `iex -S mix`
+em detalhe na próxima lição.
+
+### `recompile()` para o projeto, `r(Modulo)` para um módulo
+
+Há um helper mais cirúrgico: **`r(Modulo)`** recarrega **um único módulo**, em vez de
+recompilar o projeto inteiro. É útil quando você mexeu só num arquivo e quer recarregar
+exatamente ele:
+
+```elixir
+iex(1)> r(Saudacao)
+{:reloaded, [Saudacao]}
+```
+
+Regra de bolso: use **`recompile()`** no dia a dia (ele cuida de tudo que mudou no projeto) e
+**`r(Modulo)`** quando quiser recarregar só um módulo específico que você acabou de editar.
+
+:::note[Veremos adiante]
+O IEx tem ainda mais truques que você vai conhecer mais para a frente: o **`IEx.pry`** (que
+pausa a execução num ponto do código para você inspecionar variáveis, como um _breakpoint_) e
+o arquivo **`.iex.exs`** (executado automaticamente ao abrir o IEx, ótimo para deixar
+_aliases_ e dados de teste prontos). Por ora, `recompile()` e `r/1` já cobrem o que você
+precisa.
+:::
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite, linha por linha, observando cada resultado:
+
+```elixir
+# 1. Aritmética simples
+iex> 10 * 4 + 2
+42
+
+# 2. Concatenação de strings
+iex> "Elixir" <> " " <> "rocks"
+"Elixir rocks"
+
+# 3. Ligando uma variável e reutilizando
+iex> idade = 30
+30
+iex> idade + 5
+35
+
+# 4. Chamando uma função de módulo
+iex> String.length("interativo")
+10
+
+# 5. Definindo e chamando uma função anônima (repare no ponto!)
+iex> quadrado = fn n -> n * n end
+#Function<...>
+iex> quadrado.(9)
+81
+
+# 6. Descobrindo o tipo de um valor
+iex> i [1, 2, 3]
+# => mostra Data type: List, tamanho, etc.
+
+# 7. Lendo a documentação de uma função
+iex> h String.upcase
+# => mostra a doc de String.upcase
+```
+
+Tente também: digite `Enum.` e aperte **Tab** para ver tudo que o módulo `Enum` oferece.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer o ponto ao chamar uma função anônima.** Se você escreve `dobro(21)` em vez de
+  `dobro.(21)`, o IEx procura uma função **nomeada** chamada `dobro/1` e reclama com
+  `undefined function dobro/1`. Funções anônimas **sempre** se chamam com `.()`.
+- **Deixar uma expressão incompleta.** Se você abre um `[`, `(` ou `"` e aperta Enter sem
+  fechar, o prompt muda de `iex(1)>` para `...(1)>`, indicando que o IEx ainda **espera** o
+  fim da expressão. Termine de digitar (feche o que abriu) ou aperte Ctrl+C para cancelar.
+- **Achar que as variáveis persistem.** Ao fechar o IEx, tudo que você ligou some. Para
+  código que precisa durar, coloque em um arquivo `.ex` — não no console.
+- **Tentar `recompile()` em um `iex` puro.** Esse helper só existe dentro de `iex -S mix`.
+  Fora de um projeto, você verá `undefined function recompile/0`.
+:::
+
+## ✏️ Exercícios
+
+Faça cada um direto no IEx **antes** de abrir a solução.
+
+**1. 🟢** Abra o IEx e calcule quantos segundos há em um dia (`24 * 60 * 60`). Em seguida,
+ligue esse resultado a uma variável `segundos_no_dia` e some `1` a ela.
+
+**2. 🟢** Use o helper `i` para descobrir o **Data type** dos seguintes valores: `42`,
+`3.14`, `:elixir` e `"texto"`. Anote qual tipo aparece para cada um.
+
+**3. 🟡** Defina uma função anônima `saudacao` que receba um `nome` e devolva a string
+`"Olá, <nome>!"` (use interpolação `#{}`). Depois chame-a com o seu nome. Dica: cuidado com
+o **ponto** na hora de chamar.
+
+**4. 🟡** Use `h` para ler a documentação de `String.split`. Em seguida, com base no que leu,
+descubra no IEx o resultado de dividir a frase `"um dois tres"` em uma lista de palavras.
+
+**5. 🔴** Sem rodar, **preveja** o que acontece em cada linha abaixo e depois confira no IEx.
+Para a primeira, explique **por que** o erro aparece:
+
+```elixir
+dobro = fn n -> n * 2 end
+dobro(10)
+dobro.(10)
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+iex> 24 * 60 * 60
+86400
+iex> segundos_no_dia = 24 * 60 * 60
+86400
+iex> segundos_no_dia + 1
+86401
+```
+
+**2.**
+
+```elixir
+iex> i 42
+# Data type: Integer
+iex> i 3.14
+# Data type: Float
+iex> i :elixir
+# Data type: Atom
+iex> i "texto"
+# Data type: BitString  (é uma string, isto é, um binário UTF-8)
+```
+
+Resumo: `42` é `Integer`, `3.14` é `Float`, `:elixir` é `Atom` e `"texto"` é `BitString`.
+
+**3.**
+
+```elixir
+iex> saudacao = fn nome -> "Olá, #{nome}!" end
+#Function<...>
+iex> saudacao.("Carlos")
+"Olá, Carlos!"
+```
+
+Lembre: a chamada usa `saudacao.(...)`, com o ponto.
+
+**4.**
+
+```elixir
+iex> h String.split
+# (lê a documentação)
+iex> String.split("um dois tres")
+["um", "dois", "tres"]
+```
+
+Sem um separador explícito, `String.split/1` divide a string pelos espaços em branco.
+
+**5.**
+
+```elixir
+iex> dobro = fn n -> n * 2 end
+#Function<...>
+iex> dobro(10)
+** (CompileError) ... undefined function dobro/1
+iex> dobro.(10)
+20
+```
+
+A linha `dobro(10)` falha porque, sem o ponto, o Elixir procura uma função **nomeada**
+`dobro/1` definida em algum módulo — e ela não existe. `dobro` é uma **função anônima**
+guardada em uma variável, então a chamada correta é `dobro.(10)`, com o ponto, que devolve
+`20`.
+
+</details>
+
+## 📌 Resumo
+
+- O **IEx** é o REPL do Elixir: você abre com `iex`, digita expressões e vê o resultado na
+  hora — um **playground** para experimentar sem compilar um programa inteiro.
+- Toda expressão devolve um **valor**, que o IEx imprime automaticamente. Variáveis vivem
+  durante a sessão.
+- **`h`** mostra a documentação (ex.: `h Enum.map`); **`i`** descreve um valor (tipo,
+  tamanho, módulos relacionados).
+- **Tab** autocompleta nomes e as **setas** ↑/↓ navegam o histórico.
+- Saia com **Ctrl+C** duas vezes (ou **Ctrl+\\**). Dentro de `iex -S mix`, use
+  **`recompile()`** para recarregar o projeto, ou **`r(Modulo)`** para recarregar só um módulo.
+- Cuidado com o **ponto** ao chamar funções anônimas: `dobro.(10)`, não `dobro(10)`.
+
+## ➡️ Próximos passos
+
+Agora que você sabe experimentar código no console, vamos sair do playground e criar um
+**projeto de verdade** com o Mix — a ferramenta que organiza, compila e testa aplicações
+Elixir. É lá que o `iex -S mix` e o `recompile()` vão brilhar.
+
+👉 [Mix: seu primeiro projeto](./mix-primeiro-projeto)

@@ -1,0 +1,866 @@
+---
+sidebar_position: 9
+title: "Mini-projeto: quadro de tarefas ao vivo"
+description: "Construa o board interativo do TaskFlow com LiveView: adicionar e concluir tarefas em tempo real."
+---
+
+# Mini-projeto: quadro de tarefas ao vivo
+
+Chegou a hora de juntar tudo. Ao longo deste módulo você viu o `mount`, os _assigns_, os
+eventos, os formulários com validação ao vivo, os _function components_ e os streams. Agora
+vamos costurar essas peças em **uma tela só**: o **quadro de tarefas** do TaskFlow.
+
+A meta é construir uma página onde, **sem nunca recarregar**, o usuário lista as tarefas de um
+projeto, adiciona uma nova (com validação enquanto digita), marca uma como concluída com um
+clique e remove o que não quer mais. Tudo reativo, tudo no servidor.
+
+## 🎯 O que você vai aprender
+
+- Como montar um **LiveView completo** com `mount/3`, `render/1` e `handle_event/3`.
+- Como usar **streams** para exibir a lista de tarefas sem inchar a memória do servidor.
+- Como integrar um **formulário com changeset** para validar a nova tarefa **em tempo real**.
+- Como tratar **`phx-click`** para concluir e remover tarefas, atualizando a tela na hora.
+- Como ligar tudo ao **contexto** `TaskFlow.Tasks` e expor a tela com uma **rota `live`**.
+- Como sincronizar o board **entre usuários** com **Phoenix.PubSub** (`broadcast` no contexto,
+  `subscribe` no `mount`, `handle_info/2` no stream).
+- Como **testar** o LiveView com `Phoenix.LiveViewTest` (`live/2`, `render_submit`, `has_element?`).
+
+## 📖 O que vamos construir
+
+Lembre do TaskFlow que montamos no módulo de Ecto: temos o schema `TaskFlow.Tasks.Task` e o
+contexto `TaskFlow.Tasks`. O campo `:status` é um **`Ecto.Enum`** com os valores
+`[:todo, :doing, :done]` (padrão `:todo`) — isto é, **átomos**, não strings:
+
+```elixir
+# lib/task_flow/tasks/task.ex (trecho do schema)
+schema "tasks" do
+  field :title, :string
+  field :status, Ecto.Enum, values: [:todo, :doing, :done], default: :todo
+  belongs_to :project, TaskFlow.Projects.Project
+
+  timestamps()
+end
+```
+
+O `Ecto.Enum` garante que o status só assuma um dos três átomos: o banco guarda a string, mas no
+Elixir você lê e escreve `:todo`/`:doing`/`:done`. Por isso, ao comparar ou atualizar o status,
+sempre usamos o **átomo** (`task.status == :done`, `%{status: :done}`), nunca a string `"done"`.
+O LiveView vai ser a **cara** desse domínio: uma tela ligada a um projeto que mostra suas tarefas
+e deixa o usuário operá-las ao vivo.
+
+O fluxo, em quatro eventos:
+
+- **listar** — no `mount`, carregamos as tarefas do projeto e as colocamos num **stream**.
+- **adicionar** — um `<.form>` com validação ao vivo; ao enviar, inserimos a tarefa e a
+  **prependemos** ao stream.
+- **concluir** — um `phx-click` em cada tarefa muda o status para `:done` e atualiza o item.
+- **remover** — outro `phx-click` apaga a tarefa do banco e a **deleta** do stream.
+
+Nada disso recarrega a página: cada evento viaja pelo WebSocket, o servidor recalcula o **diff**
+e o navegador aplica só o que mudou.
+
+:::tip[Vindo de POO]
+Se você já construiu um board parecido com React + uma API Rails/Spring, conhece a dança: um
+componente com `useState` guardando a lista, um `fetch` para `GET /tasks`, outro para
+`POST /tasks`, atualizar o estado local **na mão** depois de cada resposta, e torcer para o
+cliente e o servidor não saírem de sincronia. Aqui não há essa fronteira: o LiveView que
+**renderiza** a tela é o **mesmo** processo que **detém** a lista e **fala** com o banco. A
+fonte da verdade é uma só, e o estado da tela vive no servidor.
+:::
+
+## 📖 O contexto: as funções que o LiveView vai chamar
+
+Um LiveView **não** deve conversar direto com o `Repo`. Ele chama o **contexto**, que esconde a
+persistência. Vamos garantir que `TaskFlow.Tasks` tenha as quatro operações de que a tela
+precisa. Algumas você já tem do módulo de Ecto; complete o módulo com o que faltar.
+
+```elixir
+# lib/task_flow/tasks.ex
+defmodule TaskFlow.Tasks do
+  @moduledoc "Operações sobre tarefas de um projeto."
+
+  import Ecto.Query
+
+  alias TaskFlow.Repo
+  alias TaskFlow.Tasks.Task
+
+  @doc "Lista as tarefas de um projeto, da mais antiga para a mais nova."
+  def list_tasks(project_id) do
+    Task
+    |> where([t], t.project_id == ^project_id)
+    |> order_by([t], asc: t.inserted_at)
+    |> Repo.all()
+  end
+
+  @doc "Busca uma tarefa pelo id (levanta se não existir)."
+  def get_task!(id), do: Repo.get!(Task, id)
+
+  @doc "Cria uma tarefa para um projeto."
+  def create_task(project_id, attrs) do
+    %Task{project_id: project_id}
+    |> Task.changeset(attrs)
+    |> Repo.insert()
+  end
+
+  @doc "Atualiza uma tarefa existente."
+  def update_task(%Task{} = task, attrs) do
+    task
+    |> Task.changeset(attrs)
+    |> Repo.update()
+  end
+
+  @doc "Marca uma tarefa como concluída."
+  def complete_task(%Task{} = task), do: update_task(task, %{status: :done})
+
+  @doc "Remove uma tarefa."
+  def delete_task(%Task{} = task), do: Repo.delete(task)
+
+  @doc "Devolve um changeset vazio (ou pré-preenchido) para o formulário."
+  def change_task(%Task{} = task, attrs \\ %{}) do
+    Task.changeset(task, attrs)
+  end
+end
+```
+
+Repare em `change_task/2`: ela existe **só** para o formulário. O LiveView precisa de um
+changeset para alimentar o `<.form>` e revalidar a cada tecla — e quem sabe construir esse
+changeset é o contexto, não a tela. Esse é o mesmo `Task.changeset/2` que valida `:title` e
+`:status`; como `:status` é um `Ecto.Enum`, o próprio Ecto rejeita qualquer valor fora de
+`[:todo, :doing, :done]` no `cast` — não precisamos de um `validate_inclusion` à mão.
+
+## 📖 A rota `live`
+
+Diferente de uma página de controller (que usa `get`, `post` etc.), um LiveView é exposto com a
+macro **`live`** dentro do `scope` do router. Vamos ligar o quadro à URL
+`/projects/:project_id/board`.
+
+```elixir
+# lib/task_flow_web/router.ex
+scope "/", TaskFlowWeb do
+  pipe_through :browser
+
+  live "/projects/:project_id/board", TaskBoardLive
+end
+```
+
+Quando alguém acessa essa URL, o Phoenix instancia o módulo `TaskFlowWeb.TaskBoardLive` e chama
+o `mount/3` dele. O `:project_id` da URL chega nos **params** do `mount` — é por ele que vamos
+saber **de qual projeto** carregar as tarefas.
+
+## 📖 O LiveView: `mount`, eventos e estado
+
+Agora o coração do projeto. Vamos por partes e, no fim, juntar tudo num arquivo só.
+
+### `mount/3`: estado inicial e o stream
+
+O `mount` roda quando a tela carrega. Aqui nós: lemos o `project_id` dos params, carregamos as
+tarefas, **inicializamos o stream** com elas e preparamos o formulário vazio.
+
+```elixir
+def mount(%{"project_id" => project_id}, _session, socket) do
+  tasks = Tasks.list_tasks(project_id)
+  form = to_form(Tasks.change_task(%Task{}))
+
+  socket =
+    socket
+    |> assign(:project_id, project_id)
+    |> assign(:form, form)
+    |> stream(:tasks, tasks)
+
+  {:ok, socket}
+end
+```
+
+Três coisas valem o destaque:
+
+- `stream(:tasks, tasks)` cria um **stream** chamado `:tasks`. Diferente de um `assign` com a
+  lista inteira, o stream **não** guarda as tarefas na memória do processo — ele manda os itens
+  para o navegador e mantém só as referências. Por isso ele escala para listas grandes.
+- `to_form(...)` embrulha o changeset numa struct `Phoenix.HTML.Form` que o `<.form>` e o
+  `<.input>` sabem consumir. Sem isso, o template não saberia desenhar os campos nem os erros.
+- Tudo o que a tela precisa lembrar (o `project_id` e o `form`) vira **assign**. O stream é a
+  exceção: ele tem o próprio mecanismo.
+
+### `handle_event("validate", ...)`: validação ao vivo
+
+Quando o usuário digita no formulário, o `<.form>` dispara um evento `phx-change`. Nós o usamos
+para **revalidar** o changeset e devolver os erros na hora — sem tocar no banco.
+
+```elixir
+def handle_event("validate", %{"task" => task_params}, socket) do
+  form =
+    %Task{}
+    |> Tasks.change_task(task_params)
+    |> Map.put(:action, :validate)
+    |> to_form()
+
+  {:noreply, assign(socket, :form, form)}
+end
+```
+
+O `Map.put(:action, :validate)` é o truque que faz os erros **aparecerem**. Um changeset só
+mostra mensagens de erro quando tem uma `:action` definida; ao marcar `:validate`, dizemos "este
+formulário foi validado, pode exibir o que estiver errado". Sem essa linha, o usuário digitaria
+um título vazio e **nenhuma** mensagem apareceria.
+
+### `handle_event("save", ...)`: criar e prepender no stream
+
+Ao enviar o formulário (`phx-submit`), tentamos criar a tarefa. Com `{:ok, task}`, a inserimos
+no **topo** do stream e zeramos o formulário; com `{:error, changeset}`, devolvemos os erros.
+
+```elixir
+def handle_event("save", %{"task" => task_params}, socket) do
+  case Tasks.create_task(socket.assigns.project_id, task_params) do
+    {:ok, task} ->
+      socket =
+        socket
+        |> stream_insert(:tasks, task, at: 0)
+        |> assign(:form, to_form(Tasks.change_task(%Task{})))
+        |> put_flash(:info, "Tarefa adicionada!")
+
+      {:noreply, socket}
+
+    {:error, changeset} ->
+      {:noreply, assign(socket, :form, to_form(changeset))}
+  end
+end
+```
+
+O herói aqui é `stream_insert(:tasks, task, at: 0)`. Ele insere a nova tarefa **na posição 0**
+(o topo) do stream. O LiveView não re-renderiza a lista inteira: ele manda só o **HTML do item
+novo** e o navegador o encaixa. Adicionar a milésima tarefa custa o mesmo que adicionar a
+primeira.
+
+### `handle_event("complete", ...)`: concluir uma tarefa
+
+Cada tarefa terá um botão com `phx-click="complete"` e `phx-value-id` carregando o id. Buscamos
+a tarefa, atualizamos o status e usamos `stream_insert` de novo — desta vez **sem** `at:`, o que
+faz o stream **substituir** o item existente (ele casa pelo id).
+
+```elixir
+def handle_event("complete", %{"id" => id}, socket) do
+  task = Tasks.get_task!(id)
+  {:ok, updated} = Tasks.complete_task(task)
+
+  {:noreply, stream_insert(socket, :tasks, updated)}
+end
+```
+
+`stream_insert` é "inserir ou atualizar": como o stream identifica cada item por um DOM id
+estável (derivado do id da tarefa), reinserir um item que **já existe** apenas o atualiza no
+lugar. O navegador troca só aquele cartão.
+
+### `handle_event("delete", ...)`: remover do banco e do stream
+
+Por fim, o botão de remover dispara `phx-click="delete"`. Apagamos a tarefa do banco e a
+removemos do stream com `stream_delete`.
+
+```elixir
+def handle_event("delete", %{"id" => id}, socket) do
+  task = Tasks.get_task!(id)
+  {:ok, _} = Tasks.delete_task(task)
+
+  {:noreply, stream_delete(socket, :tasks, task)}
+end
+```
+
+`stream_delete(socket, :tasks, task)` manda o navegador **retirar** aquele item do DOM. De novo:
+nada de re-renderizar a lista toda — só o cartão removido some.
+
+:::tip[Vindo de POO]
+Em React, depois de um `DELETE` na API, você precisaria atualizar o estado local na mão, algo
+como `setTasks(tasks.filter(t => t.id !== id))`, e o React reconciliaria a lista inteira contra o
+DOM. Com streams, você diz **"remova este item"** e o LiveView envia ao navegador apenas a
+instrução para retirar aquele nó. O servidor nem precisa manter a lista em memória para isso
+funcionar — é mais barato e mais direto.
+:::
+
+## 📖 O template HEEx: `render/1`
+
+Agora a parte visual. No HEEx, usamos os **core components** que vêm com o Phoenix 1.7+
+(`<.form>`, `<.input>`, `<.button>`) e a sintaxe de stream para a lista.
+
+```heex
+<div class="mx-auto max-w-2xl p-6">
+  <h1 class="text-2xl font-bold mb-6">Quadro de tarefas</h1>
+
+  <.form for={@form} phx-change="validate" phx-submit="save" class="flex gap-2 mb-8">
+    <.input field={@form[:title]} type="text" placeholder="Nova tarefa..." />
+    <.button>Adicionar</.button>
+  </.form>
+
+  <ul id="tasks" phx-update="stream" class="space-y-2">
+    <li :for={{dom_id, task} <- @streams.tasks} id={dom_id} class="flex items-center gap-3 rounded border p-3">
+      <input
+        type="checkbox"
+        checked={task.status == :done}
+        phx-click="complete"
+        phx-value-id={task.id}
+        disabled={task.status == :done}
+      />
+
+      <span class={["flex-1", task.status == :done && "line-through text-gray-400"]}>
+        {task.title}
+      </span>
+
+      <button phx-click="delete" phx-value-id={task.id} class="text-red-500 hover:underline">
+        remover
+      </button>
+    </li>
+  </ul>
+</div>
+```
+
+Quatro detalhes que fazem o stream funcionar e que você **não pode esquecer**:
+
+- O contêiner da lista (o `ul`) precisa de um **`id`** fixo (`id="tasks"`) e do atributo
+  **`phx-update="stream"`**. É esse par que diz ao LiveView "esta lista é gerenciada por
+  inserções e remoções de itens, não por re-renderização".
+- O `:for={{dom_id, task} <- @streams.tasks}` percorre o stream. Cada elemento vem como uma
+  **tupla** `{dom_id, task}`: o primeiro é o id de DOM gerado pelo LiveView, o segundo é a
+  tarefa em si.
+- Cada `li` recebe esse `dom_id` no atributo **`id`**. É por ele que o `stream_insert` e o
+  `stream_delete` encontram o item certo para atualizar ou remover.
+- `phx-value-id={task.id}` anexa o id da tarefa ao evento. No `handle_event`, ele chega em
+  `%{"id" => id}` — foi assim que `complete` e `delete` souberam **qual** tarefa operar.
+
+## 📖 Juntando tudo: o módulo completo
+
+Aqui está o LiveView inteiro, na ordem em que o Phoenix espera. Note o `use TaskFlowWeb, :live_view`
+no topo (gerado pelo `mix phx.new`) e o `~H` dentro de `render/1`.
+
+```elixir
+# lib/task_flow_web/live/task_board_live.ex
+defmodule TaskFlowWeb.TaskBoardLive do
+  use TaskFlowWeb, :live_view
+
+  alias TaskFlow.Tasks
+  alias TaskFlow.Tasks.Task
+
+  def mount(%{"project_id" => project_id}, _session, socket) do
+    tasks = Tasks.list_tasks(project_id)
+    form = to_form(Tasks.change_task(%Task{}))
+
+    socket =
+      socket
+      |> assign(:project_id, project_id)
+      |> assign(:form, form)
+      |> stream(:tasks, tasks)
+
+    {:ok, socket}
+  end
+
+  def handle_event("validate", %{"task" => task_params}, socket) do
+    form =
+      %Task{}
+      |> Tasks.change_task(task_params)
+      |> Map.put(:action, :validate)
+      |> to_form()
+
+    {:noreply, assign(socket, :form, form)}
+  end
+
+  def handle_event("save", %{"task" => task_params}, socket) do
+    case Tasks.create_task(socket.assigns.project_id, task_params) do
+      {:ok, task} ->
+        socket =
+          socket
+          |> stream_insert(:tasks, task, at: 0)
+          |> assign(:form, to_form(Tasks.change_task(%Task{})))
+          |> put_flash(:info, "Tarefa adicionada!")
+
+        {:noreply, socket}
+
+      {:error, changeset} ->
+        {:noreply, assign(socket, :form, to_form(changeset))}
+    end
+  end
+
+  def handle_event("complete", %{"id" => id}, socket) do
+    task = Tasks.get_task!(id)
+    {:ok, updated} = Tasks.complete_task(task)
+
+    {:noreply, stream_insert(socket, :tasks, updated)}
+  end
+
+  def handle_event("delete", %{"id" => id}, socket) do
+    task = Tasks.get_task!(id)
+    {:ok, _} = Tasks.delete_task(task)
+
+    {:noreply, stream_delete(socket, :tasks, task)}
+  end
+
+  def render(assigns) do
+    ~H"""
+    <div class="mx-auto max-w-2xl p-6">
+      <h1 class="text-2xl font-bold mb-6">Quadro de tarefas</h1>
+
+      <.form for={@form} phx-change="validate" phx-submit="save" class="flex gap-2 mb-8">
+        <.input field={@form[:title]} type="text" placeholder="Nova tarefa..." />
+        <.button>Adicionar</.button>
+      </.form>
+
+      <ul id="tasks" phx-update="stream" class="space-y-2">
+        <li
+          :for={{dom_id, task} <- @streams.tasks}
+          id={dom_id}
+          class="flex items-center gap-3 rounded border p-3"
+        >
+          <input
+            type="checkbox"
+            checked={task.status == :done}
+            phx-click="complete"
+            phx-value-id={task.id}
+            disabled={task.status == :done}
+          />
+
+          <span class={["flex-1", task.status == :done && "line-through text-gray-400"]}>
+            {task.title}
+          </span>
+
+          <button
+            phx-click="delete"
+            phx-value-id={task.id}
+            class="text-red-500 hover:underline"
+          >
+            remover
+          </button>
+        </li>
+      </ul>
+    </div>
+    """
+  end
+end
+```
+
+E é isso: um quadro de tarefas inteiro, reativo, em **um** arquivo de Elixir. Sem API, sem
+cliente separado, sem uma linha de JavaScript escrita por você.
+
+## 📖 Tempo real **entre** usuários: o ciclo do PubSub
+
+Até aqui, o board reage só a **quem clica nele**. Se a Ana adiciona uma tarefa, o board do Beto
+(em outra aba, outro processo) **não** muda — cada aba é um LiveView isolado, com o próprio
+estado. Para a tarefa da Ana "aparecer sozinha" na tela do Beto, falta uma ponte entre os
+processos. Essa ponte é o **PubSub**.
+
+O **Phoenix.PubSub** já vem ligado em todo projeto Phoenix (o `mix phx.new` adiciona
+`{Phoenix.PubSub, name: TaskFlow.PubSub}` à árvore de supervisão). A ideia é simples: processos
+**assinam** um tópico (`subscribe`) e qualquer um pode **publicar** uma mensagem nele
+(`broadcast`); todos os assinantes a recebem como uma mensagem comum, tratada em `handle_info/2`
+— exatamente o callback que você já viu na lição de eventos.
+
+São **três pontas**, e o segredo é mostrar as três:
+
+```elixir
+# 1) broadcast no CONTEXTO, logo após a operação no banco.
+# lib/task_flow/tasks.ex — esta é a versão FINAL de create_task/2: o mesmo
+# insert de antes, agora seguido do broadcast no tópico do projeto.
+def create_task(project_id, attrs) do
+  with {:ok, task} <- %Task{project_id: project_id} |> Task.changeset(attrs) |> Repo.insert() do
+    Phoenix.PubSub.broadcast(TaskFlow.PubSub, "project:#{project_id}", {:task_created, task})
+    {:ok, task}
+  end
+end
+```
+
+O broadcast só roda quando o insert dá certo (é o que o `with` garante): se o changeset for
+inválido, `Repo.insert/1` devolve `{:error, changeset}`, o `with` curto-circuita e **nada** é
+publicado. O `handle_event("save", ...)` que você já tem continua igual — ele chama
+`Tasks.create_task/2` sem saber que agora há um broadcast lá dentro.
+
+```elixir
+# 2) subscribe no mount, SÓ quando conectado (a fase HTTP não precisa assinar nada).
+# lib/task_flow_web/live/task_board_live.ex
+def mount(%{"project_id" => project_id}, _session, socket) do
+  if connected?(socket), do: Phoenix.PubSub.subscribe(TaskFlow.PubSub, "project:#{project_id}")
+
+  tasks = Tasks.list_tasks(project_id)
+  form = to_form(Tasks.change_task(%Task{}))
+
+  socket =
+    socket
+    |> assign(:project_id, project_id)
+    |> assign(:form, form)
+    |> stream(:tasks, tasks)
+
+  {:ok, socket}
+end
+```
+
+```elixir
+# 3) handle_info reage à mensagem do broadcast e atualiza o STREAM.
+def handle_info({:task_created, task}, socket) do
+  {:noreply, stream_insert(socket, :tasks, task, at: 0)}
+end
+```
+
+Agora siga o caminho de uma tarefa nova:
+
+1. A Ana envia o formulário → o `handle_event("save", ...)` chama `Tasks.create_task/2`.
+2. O contexto insere no banco **e** faz `broadcast` no tópico `"project:1"`.
+3. **Todos** os LiveViews inscritos nesse tópico — inclusive o do Beto — recebem
+   `{:task_created, task}` e tratam em `handle_info/2`, que faz `stream_insert` no topo.
+4. O board do Beto atualiza **sozinho**, sem ele tocar em nada.
+
+:::warning
+**O processo que publica também recebe a própria mensagem.** Quando a Ana cria a tarefa, o
+`broadcast` chega de volta ao LiveView **dela** também — e o `handle_event("save", ...)` já tinha
+feito o `stream_insert`. Não é um problema: como o stream identifica cada item por um DOM id
+estável, reinserir a mesma tarefa apenas a **atualiza** no lugar (não duplica). Se quiser evitar
+o trabalho redundante, use `Phoenix.PubSub.broadcast_from/4` em vez de `broadcast/3`: ele recebe
+o `self()` como segundo argumento e envia a todos **menos** ao processo de origem — aí o
+`handle_event` cuida do board da Ana e o `handle_info` cuida dos demais.
+:::
+
+:::tip[Vindo de POO]
+Numa SPA, "o board do Beto atualizar quando a Ana mexe" costuma ser um projeto à parte: subir um
+servidor de WebSocket, modelar canais, escolher um broker de mensagens, sincronizar o estado do
+cliente. Aqui são **três chamadas de função**: `subscribe` no mount, `broadcast` no contexto,
+`handle_info` para receber. A conexão já está aberta e cada tela já é um processo — tempo real
+deixa de ser arquitetura e vira um detalhe. No [módulo de Canais & WebSockets](/docs/canais-websockets)
+você desce um nível e vê o PubSub por dentro, além de `Presence` (quem está online).
+:::
+
+## 📖 Testando o LiveView com `Phoenix.LiveViewTest`
+
+Você construiu um board inteiro — agora garanta que ele **continue** funcionando com testes
+automatizados. O Phoenix traz o `Phoenix.LiveViewTest`, que **monta o LiveView de verdade** num
+processo de teste e deixa você simular interações do usuário, sem navegador. É a mesma ideia do
+módulo [Testes](/docs/testes), agora aplicada a uma tela viva.
+
+As funções essenciais:
+
+- **`live/2`** monta o LiveView numa conexão de teste e devolve `{:ok, view, html}` — o `view` é o
+  controle remoto da tela; o `html` é o HTML inicial.
+- **`render_submit/2`** e **`render_change/2`** disparam `phx-submit`/`phx-change` num formulário.
+- **`render_click/1`** dispara um `phx-click` num elemento.
+- **`element/2`** seleciona um elemento por seletor CSS; **`has_element?/2`** verifica se ele existe.
+
+Um teste do board, do `mount` ao envio do formulário:
+
+```elixir
+# test/task_flow_web/live/task_board_live_test.exs
+defmodule TaskFlowWeb.TaskBoardLiveTest do
+  use TaskFlowWeb.ConnCase
+
+  import Phoenix.LiveViewTest
+
+  alias TaskFlow.{Accounts, Projects, Repo, Tasks}
+
+  # Monta o mínimo de dados que o board precisa: um usuário e um projeto.
+  setup do
+    {:ok, user} =
+      %Accounts.User{}
+      |> Accounts.User.changeset(%{name: "Ana", email: "ana@taskflow.dev"})
+      |> Repo.insert()
+
+    {:ok, project} =
+      %Projects.Project{user_id: user.id}
+      |> Projects.Project.changeset(%{title: "Lançar o app"})
+      |> Repo.insert()
+
+    %{project: project}
+  end
+
+  test "lista as tarefas existentes do projeto", %{conn: conn, project: project} do
+    {:ok, _task} = Tasks.create_task(project.id, %{title: "Escrever os testes"})
+
+    {:ok, _view, html} = live(conn, ~p"/projects/#{project.id}/board")
+
+    assert html =~ "Escrever os testes"
+  end
+
+  test "adiciona uma tarefa pelo formulário", %{conn: conn, project: project} do
+    {:ok, view, _html} = live(conn, ~p"/projects/#{project.id}/board")
+
+    html =
+      view
+      |> form("form", task: %{title: "Nova tarefa"})
+      |> render_submit()
+
+    assert html =~ "Nova tarefa"
+    assert has_element?(view, "#tasks", "Nova tarefa")
+  end
+
+  test "mostra erro de validação quando o título está vazio", %{conn: conn, project: project} do
+    {:ok, view, _html} = live(conn, ~p"/projects/#{project.id}/board")
+
+    html =
+      view
+      |> form("form", task: %{title: ""})
+      |> render_change()
+
+    assert html =~ "can&#39;t be blank"
+  end
+end
+```
+
+Repare no que o teste faz: ele **não** chama `handle_event` na mão. Ele simula o que o usuário
+faria — preencher o `<.form>` e enviá-lo com `render_submit` — e depois **verifica o resultado na
+tela** (`html =~ ...` ou `has_element?/2`). É um teste de integração leve: passa pelo `mount`,
+pelo `handle_event`, pelo contexto e pela re-renderização, tudo num processo de teste rápido.
+
+:::note
+`render_submit`, `render_change` e `render_click` **devolvem o HTML já re-renderizado** após o
+evento — por isso você casa o resultado direto contra o texto esperado. Para asserções mais
+estruturadas, prefira `has_element?(view, seletor, texto)` a procurar substrings cruas no HTML.
+:::
+
+## 🛠️ Na prática
+
+Para ver o board rodando, você precisa do projeto Phoenix do TaskFlow com Postgres já
+configurado (foi o que montamos nos módulos de Ecto e Phoenix). Com ele em pé:
+
+```bash
+# 1. Garanta as dependências e o banco
+mix deps.get
+mix ecto.create
+mix ecto.migrate
+
+# 2. (Se ainda não tiver dados) abra o IEx e crie um usuário, um projeto e uma tarefa
+iex -S mix
+```
+
+```elixir
+# Dentro do iex -S mix, crie o mínimo para ter um project_id
+iex> {:ok, user} =
+...>   %TaskFlow.Accounts.User{}
+...>   |> TaskFlow.Accounts.User.changeset(%{name: "Ana", email: "ana@taskflow.dev"})
+...>   |> TaskFlow.Repo.insert()
+
+iex> {:ok, project} =
+...>   %TaskFlow.Projects.Project{user_id: user.id}
+...>   |> TaskFlow.Projects.Project.changeset(%{title: "Lançar o app"})
+...>   |> TaskFlow.Repo.insert()
+
+iex> project.id
+1
+```
+
+```bash
+# 3. Suba o servidor
+mix phx.server
+```
+
+Agora acesse, no navegador, `http://localhost:4000/projects/1/board` (troque o `1` pelo
+`project.id` que você criou). Abra a **mesma URL em duas abas** e brinque: digite um título
+vazio e veja o erro aparecer ao vivo, adicione uma tarefa, marque como concluída, remova. Tudo
+sem nenhum _reload_.
+
+Se você ligou o **PubSub** (a seção anterior), repare no detalhe que fecha a promessa do módulo:
+adicione uma tarefa em **uma** aba e veja ela surgir **sozinha** na outra — sem clicar em nada do
+outro lado. É a Ana mexendo e o board do Beto reagindo.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer o `id` e o `phx-update="stream"` no contêiner da lista.** Sem esse par, o
+`@streams.tasks` não renderiza nada (ou some na primeira atualização). O `ul` **precisa** de um
+`id` fixo e do atributo `phx-update="stream"`; e cada item precisa receber o `dom_id` no seu
+próprio `id`.
+:::
+
+Outros tropeços frequentes:
+
+- **Tentar `Enum.map` no stream.** Um stream **não** é uma lista carregada na memória; você não
+  pode `length(@streams.tasks)` nem mapeá-lo como uma lista comum. Para mostrar uma **contagem**,
+  guarde um `assign` separado (veja os desafios).
+- **Esquecer o `Map.put(:action, :validate)` no `validate`.** Sem ele, o changeset não tem
+  `:action` e o `<.input>` **não** exibe as mensagens de erro — a validação "ao vivo" fica muda.
+- **Conversar direto com o `Repo` no LiveView.** Mantenha a persistência no **contexto**
+  (`TaskFlow.Tasks`). O LiveView chama funções de domínio; ele não monta query nem chama o
+  `Repo` diretamente.
+- **Confundir `assign` com `stream`.** O que muda em bloco e é pequeno (o `form`, um filtro)
+  mora em `assign`. A coleção que cresce (as tarefas) mora em `stream`. Cada um tem seu papel.
+- **Renderizar a tarefa nova sem `at: 0` e esperar que ela apareça no topo.** Sem o `at:`, o
+  `stream_insert` adiciona ao **final**. Para prepender, é `stream_insert(:tasks, task, at: 0)`.
+
+## ✏️ Desafios extras
+
+Em vez de exercícios soltos, aqui vão três **desafios** que estendem o próprio board. Tente cada
+um **antes** de abrir a solução.
+
+**1. 🟢** Adicione um botão "reabrir" que só aparece em tarefas **concluídas** e dispara um
+evento `phx-click="reopen"` para voltar o status a `:todo`. (Dica: uma função
+`Tasks.reopen_task/1` no contexto e um `handle_event("reopen", ...)` espelhando o `complete`.)
+
+**2. 🟡** Mostre, no topo da tela, uma **contagem ao vivo** de tarefas pendentes — algo como
+"3 pendentes". Como o stream não pode ser contado, mantenha um `assign(:pending_count, n)` e
+atualize-o em cada evento que muda o status.
+
+**3. 🔴** Adicione um **filtro por status** com três botões ("todas", "pendentes", "concluídas").
+Ao clicar, dispare `phx-click="filter"` com `phx-value-status`, recarregue as tarefas do banco
+conforme o filtro e **substitua** o stream com `stream(:tasks, tasks, reset: true)`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** No contexto, uma função simétrica ao `complete_task`:
+
+```elixir
+# lib/task_flow/tasks.ex (adicione ao módulo)
+def reopen_task(%Task{} = task), do: update_task(task, %{status: :todo})
+```
+
+No LiveView, o `handle_event` espelha o de concluir:
+
+```elixir
+def handle_event("reopen", %{"id" => id}, socket) do
+  task = Tasks.get_task!(id)
+  {:ok, updated} = Tasks.reopen_task(task)
+
+  {:noreply, stream_insert(socket, :tasks, updated)}
+end
+```
+
+E no HEEx, o botão só aparece quando a tarefa está concluída (usamos `:if` para condicionar o
+elemento):
+
+```heex
+<button :if={task.status == :done} phx-click="reopen" phx-value-id={task.id} class="text-blue-500 hover:underline">
+  reabrir
+</button>
+```
+
+**2.** Calcule a contagem inicial no `mount` e guarde num assign; recalcule a cada evento de
+status. Como o stream não dá para contar, uma forma simples é consultar o banco:
+
+```elixir
+# lib/task_flow/tasks.ex (adicione ao módulo)
+def count_pending(project_id) do
+  # "Pendente" = qualquer status diferente de :done (ou seja, :todo ou :doing).
+  Task
+  |> where([t], t.project_id == ^project_id and t.status != :done)
+  |> Repo.aggregate(:count)
+end
+```
+
+No `mount`, inclua o assign:
+
+```elixir
+socket =
+  socket
+  |> assign(:project_id, project_id)
+  |> assign(:form, form)
+  |> assign(:pending_count, Tasks.count_pending(project_id))
+  |> stream(:tasks, tasks)
+```
+
+Recalcule depois de criar, concluir ou remover. Por exemplo, ao concluir:
+
+```elixir
+def handle_event("complete", %{"id" => id}, socket) do
+  task = Tasks.get_task!(id)
+  {:ok, updated} = Tasks.complete_task(task)
+
+  socket =
+    socket
+    |> stream_insert(:tasks, updated)
+    |> assign(:pending_count, Tasks.count_pending(socket.assigns.project_id))
+
+  {:noreply, socket}
+end
+```
+
+E exiba no template:
+
+```heex
+<p class="text-gray-600 mb-4">{@pending_count} pendente(s)</p>
+```
+
+**3.** Guarde o filtro atual num assign e tenha o contexto filtrando no banco:
+
+```elixir
+# lib/task_flow/tasks.ex (adicione ao módulo)
+# O filtro vem do DOM como STRING ("all"/"pending"/"done"); aqui o traduzimos
+# para a condição certa sobre o Ecto.Enum (que é :todo/:doing/:done no Elixir).
+def list_tasks(project_id, "all"), do: list_tasks(project_id)
+
+def list_tasks(project_id, "done") do
+  Task
+  |> where([t], t.project_id == ^project_id and t.status == :done)
+  |> order_by([t], asc: t.inserted_at)
+  |> Repo.all()
+end
+
+def list_tasks(project_id, "pending") do
+  # "Pendente" = qualquer status diferente de :done.
+  Task
+  |> where([t], t.project_id == ^project_id and t.status != :done)
+  |> order_by([t], asc: t.inserted_at)
+  |> Repo.all()
+end
+```
+
+Repare que a **string** do filtro (entrada do navegador) nunca vira átomo: nós a casamos por
+pattern matching nas cabeças das funções e usamos os átomos do `Ecto.Enum` (`:done`) **só** do
+lado do servidor, onde eles são confiáveis.
+
+No `mount`, comece com o filtro `"all"`:
+
+```elixir
+socket =
+  socket
+  |> assign(:project_id, project_id)
+  |> assign(:filter, "all")
+  |> assign(:form, to_form(Tasks.change_task(%Task{})))
+  |> stream(:tasks, Tasks.list_tasks(project_id))
+```
+
+O evento de filtro recarrega e **reseta** o stream:
+
+```elixir
+def handle_event("filter", %{"status" => status}, socket) do
+  tasks = Tasks.list_tasks(socket.assigns.project_id, status)
+
+  socket =
+    socket
+    |> assign(:filter, status)
+    |> stream(:tasks, tasks, reset: true)
+
+  {:noreply, socket}
+end
+```
+
+O `reset: true` limpa o stream e o repovoa do zero com a lista filtrada — exatamente o que
+queremos ao trocar de filtro. Os botões no HEEx:
+
+```heex
+<div class="flex gap-2 mb-4">
+  <button phx-click="filter" phx-value-status="all" class={@filter == "all" && "font-bold"}>todas</button>
+  <button phx-click="filter" phx-value-status="pending" class={@filter == "pending" && "font-bold"}>pendentes</button>
+  <button phx-click="filter" phx-value-status="done" class={@filter == "done" && "font-bold"}>concluídas</button>
+</div>
+```
+
+</details>
+
+## 📎 Resumo
+
+- Um **LiveView completo** se resume a três funções: `mount/3` (estado inicial), `render/1` (o
+  HEEx) e `handle_event/3` (uma cláusula por evento).
+- **Streams** (`stream`, `stream_insert`, `stream_delete`) exibem coleções que crescem **sem**
+  manter a lista na memória do servidor — o LiveView envia ao navegador só o item que mudou.
+- A lista no HEEx precisa de um **`id`** fixo e de **`phx-update="stream"`**; cada item percorre
+  `@streams.tasks` como tupla `{dom_id, task}` e recebe o `dom_id` no seu `id`.
+- O **formulário** usa `to_form/1` + `<.form>`/`<.input>`; o `validate` revalida com
+  `Map.put(:action, :validate)` para os erros aparecerem **ao vivo**.
+- **`phx-click`** + **`phx-value-id`** carregam o id da tarefa até o `handle_event`, que decide
+  concluir, reabrir ou remover.
+- O LiveView fala com o **contexto** (`TaskFlow.Tasks`), nunca com o `Repo` direto — a tela é a
+  cara do domínio, não a dona da persistência.
+- O tempo real **entre** usuários é o ciclo do **PubSub** em três pontas: `broadcast` no contexto
+  após o insert, `subscribe` no `mount` (sob `connected?/1`) e `handle_info/2` atualizando o
+  stream — é o que faz o board de um usuário reagir ao que o outro fez.
+- O LiveView é **testável** com `Phoenix.LiveViewTest`: `live/2` monta a tela, `render_submit`/
+  `render_change`/`render_click` simulam o usuário e `has_element?/2` confere o resultado.
+
+## ➡️ Próximos passos
+
+Você construiu uma tela em tempo real e já a fez sincronizar **entre** usuários com PubSub:
+quando a Ana adiciona uma tarefa, o board do Beto atualiza **sozinho**. O passo seguinte é
+**descer um nível** e ver o que sustenta tudo isso — os **canais**, os **WebSockets** e o próprio
+**PubSub** por dentro, além de `Presence` (saber quem está online) e de empurrar eventos para
+clientes que **não** são LiveViews.
+
+👉 [Canais e WebSockets](/docs/canais-websockets)

@@ -1,0 +1,484 @@
+---
+sidebar_position: 7
+title: "Controle de fluxo"
+description: "case, cond, if/unless e guards - lembrando que em Elixir tudo é expressão e devolve valor."
+---
+
+# Controle de fluxo
+
+Você já tomou decisões em qualquer linguagem com `if`, `switch` e companhia. Em Elixir as
+ferramentas têm nomes parecidos, mas uma diferença fundamental muda tudo: **todas elas são
+expressões que devolvem um valor**. Não existe "comando que decide" separado de "valor que
+você usa" — é a mesma coisa.
+
+## 🎯 O que você vai aprender
+
+- Como usar `case` para ramificar pela **forma** do dado, com pattern matching.
+- Como usar `cond` quando você tem **várias condições booleanas** independentes.
+- Como `if`/`unless` funcionam como **expressões** que retornam valor.
+- Como restringir cláusulas com **guards** (`when`) e o que é permitido dentro deles.
+- Por que, em Elixir, **toda construção de fluxo retorna um valor** (não há _statement_ vs
+  _expression_).
+
+## 📖 Em Elixir, tudo é expressão
+
+Antes de qualquer sintaxe, segure esta ideia: em muitas linguagens orientadas a objetos,
+`if` é um **comando** (_statement_) — ele executa algo, mas não "vale" nada. Em Elixir, `if`,
+`case`, `cond` e até um bloco inteiro **avaliam para um valor**, exatamente como `1 + 1`
+avalia para `2`. Isso significa que você pode atribuir o resultado de um `case` a uma
+variável, ou devolvê-lo direto de uma função.
+
+```elixir
+# O resultado do `case` é o valor da linha que casou.
+mensagem =
+  case {:ok, 42} do
+    {:ok, valor} -> "deu certo: #{valor}"
+    {:error, _} -> "deu errado"
+  end
+
+mensagem # => "deu certo: 42"
+```
+
+Guarde isso: **a última expressão avaliada dentro do bloco é o valor do bloco**. Você vai
+usar esse fato o tempo todo.
+
+:::tip[Vindo de POO]
+Em Java/C#, `if` é um _statement_: você não escreve `var x = if (...) ...`. Para isso existe
+um operador separado, o ternário `cond ? a : b`. Em Elixir **não há essa divisão** — o `if`
+já é a "versão ternária", porque ele mesmo devolve um valor. Não existe `switch`/`break`
+(logo, nada de _fall-through_ ou esquecer um `break`), e **não existe `return` no meio da
+função**: a função vale o que sua última expressão avaliar. Estranha no começo, essa
+restrição te empurra para um código mais previsível.
+:::
+
+## 📖 `case`: ramificar pela forma do dado
+
+Você já viu o `case` na lição de pattern matching. Ele compara um valor contra vários
+**padrões**, de cima para baixo, e executa o primeiro que casar:
+
+```elixir
+resultado = {:error, :timeout}
+
+texto =
+  case resultado do
+    {:ok, valor} -> "sucesso: #{valor}"
+    {:error, :timeout} -> "tempo esgotado"
+    {:error, motivo} -> "falhou: #{motivo}"
+  end
+
+texto # => "tempo esgotado"
+```
+
+A ordem importa: cláusulas mais **específicas** vêm antes das mais **genéricas**. Se nenhum
+padrão casar, o Elixir levanta `CaseClauseError`. Para evitar isso, é comum terminar com uma
+cláusula "pega-tudo" usando `_`:
+
+```elixir
+case 3 do
+  1 -> "um"
+  2 -> "dois"
+  _ -> "outro"   # casa com qualquer coisa
+end
+# => "outro"
+```
+
+Use `case` quando a decisão depende da **estrutura** do valor — uma tupla `{:ok, _}`, uma
+lista vazia `[]`, um átomo específico. É a escolha mais idiomática para tratar retornos no
+estilo `{:ok, _}` / `{:error, _}`.
+
+## 📖 `cond`: várias condições booleanas
+
+Às vezes você não está olhando a **forma** de um dado, e sim avaliando uma sequência de
+**condições booleanas** independentes — o equivalente a um `if / else if / else` encadeado.
+Para isso existe o `cond`:
+
+```elixir
+nota = 85
+
+conceito =
+  cond do
+    nota >= 90 -> "A"
+    nota >= 80 -> "B"
+    nota >= 70 -> "C"
+    true -> "Reprovado"
+  end
+
+conceito # => "B"
+```
+
+O `cond` testa cada condição de cima para baixo e executa a primeira que for **verdadeira**.
+Aquele `true` no final é o "pega-tudo": como ele é sempre verdadeiro, garante que sempre haja
+uma cláusula que casa. Se **nenhuma** condição for verdadeira e não houver esse `true`, o
+Elixir levanta `CondClauseError`.
+
+A diferença prática entre os dois: `case` casa **um valor contra padrões**; `cond` avalia
+**expressões booleanas** que podem envolver variáveis diferentes.
+
+## 📖 `if` e `unless`: expressões para decisões simples
+
+Para uma decisão de dois caminhos, `if` é o mais direto. E, como tudo aqui, ele **devolve um
+valor**:
+
+```elixir
+idade = 20
+
+status = if idade >= 18, do: "maior", else: "menor"
+status # => "maior"
+```
+
+A forma com `do`/`else` em bloco é a mesma coisa, só mais espaçada:
+
+```elixir
+status =
+  if idade >= 18 do
+    "maior"
+  else
+    "menor"
+  end
+```
+
+Se você **omitir** o `else` e a condição for falsa, o `if` devolve `nil`:
+
+```elixir
+if false, do: "nunca"
+# => nil
+```
+
+O `unless` é o contrário do `if`: ele executa o ramo quando a condição é **falsa**. Use-o
+com parcimônia — `unless idade < 18` costuma ser mais difícil de ler do que
+`if idade >= 18`.
+
+```elixir
+unless idade >= 18, do: "ainda não pode", else: "pode entrar"
+# => "pode entrar"
+```
+
+:::note
+Em Elixir, **só `false` e `nil` são "falsos"**; qualquer outra coisa (inclusive `0`, `""` e
+`[]`) é verdadeira. Isso surpreende quem vem de linguagens onde `0` ou string vazia contam
+como falso.
+:::
+
+:::warning[Variáveis criadas dentro do `if`/`case` não "vazam"]
+Quem vem de linguagens C-like (Java, C#, JavaScript) espera que uma variável criada **dentro**
+de um `if` continue existindo depois dele. Em Elixir, **não** continua — variáveis ligadas
+dentro de um `if`/`case`/`cond` ficam restritas àquele bloco:
+
+```elixir
+if true do
+  resultado = "sim"
+end
+resultado
+# warning: variable "resultado" does not exist  (e o valor se perde)
+```
+
+O jeito idiomático é **capturar o retorno** do `if` (que é uma expressão), em vez de tentar
+ligar uma variável só dentro de um ramo e usá-la depois:
+
+```elixir
+resultado = if condicao, do: "sim", else: "não"
+# agora `resultado` existe e vale o ramo que casou
+```
+:::
+
+## 📖 Guards: condições dentro do pattern matching
+
+Um **guard** é uma condição extra anexada a uma cláusula com a palavra `when`. Ela só casa
+se o padrão **e** o guard forem satisfeitos. Guards funcionam em `case`, em funções e em
+outros lugares:
+
+```elixir
+case 42 do
+  n when n < 0 -> "negativo"
+  0 -> "zero"
+  n when n > 0 -> "positivo"
+end
+# => "positivo"
+```
+
+Em funções, os guards deixam o código muito expressivo — você "ramifica" direto na cabeça da
+função:
+
+```elixir
+defmodule Sinal do
+  def classificar(n) when n > 0, do: :positivo
+  def classificar(n) when n < 0, do: :negativo
+  def classificar(_), do: :zero
+end
+
+Sinal.classificar(5)  # => :positivo
+Sinal.classificar(-3) # => :negativo
+Sinal.classificar(0)  # => :zero
+```
+
+Nem tudo é permitido dentro de um guard. Para garantir que guards sejam rápidos e sem
+efeitos colaterais, só um conjunto **fixo** de operadores e funções pode aparecer ali, entre
+eles:
+
+- comparações: `==`, `!=`, `>`, `<`, `>=`, `<=`, `===`, `!==`;
+- lógicos: `and`, `or`, `not` (em guards, prefira **estes**, não os de _truthy_ `&&`, `||`, `!`);
+- aritmética: `+`, `-`, `*`, `/`, e funções como `rem/2`, `div/2`, `abs/1`;
+- verificadores de tipo: `is_integer/1`, `is_binary/1`, `is_list/1`, `is_map/1`, `is_atom/1`...;
+- tamanho/acesso: `byte_size/1`, `tuple_size/1`, `length/1`, `hd/1`, `map_size/1`.
+
+:::note[`and`/`or`/`not` vs `&&`/`||`/`!`]
+Em guards, o conjunto canônico (e recomendado pela documentação) é `and`, `or`, `not`. Eles
+exigem **booleanos de verdade** (`true`/`false`) dos dois lados — exatamente o que um guard
+produz. Os operadores `&&`, `||`, `!`, que lidam com _truthy/falsy_, são pensados para o
+código comum **fora** de guards; dentro de um guard, prefira sempre `and`/`or`/`not`.
+:::
+
+```elixir
+defmodule Numero do
+  def par?(n) when is_integer(n) and rem(n, 2) == 0, do: true
+  def par?(_), do: false
+end
+
+Numero.par?(4)   # => true
+Numero.par?(7)   # => false
+Numero.par?("a") # => false
+```
+
+Repare em `is_integer(n) and rem(n, 2) == 0`: testamos o tipo **antes** de usar `rem`. Isso
+é uma prática comum — proteja o guard contra valores inesperados.
+
+## 📖 Uma palavrinha sobre `with`
+
+Quando você precisa **encadear vários passos** que podem falhar — cada um devolvendo
+`{:ok, _}` ou `{:error, _}` — aninhar `case` dentro de `case` vira uma escada feia. O `with`
+existe para isso: ele segue enquanto cada passo casar o padrão esperado e desvia para o
+`else` no primeiro que não casar.
+
+```elixir
+resultado =
+  with {:ok, idade} <- {:ok, 20},
+       true <- idade >= 18 do
+    :maior_de_idade
+  else
+    false -> :menor_de_idade
+    erro -> erro
+  end
+
+resultado # => :maior_de_idade
+```
+
+Não se preocupe em dominar o `with` agora — ele aparece de leve aqui só para você reconhecer.
+Vamos aprofundá-lo no **Módulo 04**, quando tratarmos de erros e fluxos felizes/infelizes.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite, linha por linha, observando o valor de retorno de cada bloco:
+
+```elixir
+# 1. case devolve um valor
+iex> case {:ok, 7} do
+...>   {:ok, v} -> v * 2
+...>   {:error, _} -> 0
+...> end
+14
+
+# 2. cond escolhe a primeira condição verdadeira
+iex> x = 42
+42
+iex> cond do
+...>   x > 100 -> "grande"
+...>   x > 10  -> "médio"
+...>   true    -> "pequeno"
+...> end
+"médio"
+
+# 3. if é expressão: o resultado vira o valor da variável
+iex> r = if x > 40, do: :alto, else: :baixo
+:alto
+
+# 4. if sem else, condição falsa => nil
+iex> if false, do: "nunca"
+nil
+
+# 5. guard dentro de case
+iex> case -5 do
+...>   n when n >= 0 -> :nao_negativo
+...>   _ -> :negativo
+...> end
+:negativo
+
+# 6. cond sem cláusula verdadeira => erro
+iex> y = 1
+1
+iex> cond do
+...>   y > 10 -> "grande"
+...>   y > 5  -> "médio"
+...> end
+** (CondClauseError) no cond clause evaluated to a truthy value
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **`** (CondClauseError) no cond clause evaluated to a truthy value`** — nenhuma condição do
+  `cond` foi verdadeira e você não pôs a cláusula `true ->` no final. Adicione um `true` como
+  último ramo para tratar o caso "nenhum dos anteriores".
+- **`** (CaseClauseError) no case clause matching: ...`** — o valor não casou com nenhum
+  padrão do `case`. Acrescente uma cláusula `_ ->` para o caso genérico, ou ajuste os padrões.
+- **Esquecer que a construção retorna valor.** Quem vem de POO às vezes escreve um `if` só
+  para "fazer algo" e depois procura onde "guardar" o resultado. Em Elixir o resultado **é** o
+  valor do `if` — capture-o em uma variável ou devolva-o direto.
+- **Achar que `0`, `""` ou `[]` são falsos.** Não são. Só `false` e `nil` reprovam num teste
+  booleano. `if [], do: "tem"` devolve `"tem"`.
+- **Esperar que uma variável criada dentro do `if`/`case` exista fora dele.** Em Elixir ela
+  **não** vaza para o escopo externo (como acontece em muitas linguagens C-like). Faça
+  `resultado = if ..., do: x, else: y` — não confie em ligar uma variável só dentro de um ramo
+  e usá-la depois.
+- **Chamar função proibida num guard.** `def f(s) when String.length(s) > 3` falha com
+  `cannot invoke remote function String.length/1 inside a guard`. Dentro de guards só vale o
+  conjunto permitido (use `byte_size/1` com `is_binary/1`, por exemplo).
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Escreva um `if` que receba uma variável `saldo` e devolva `"positivo"` se
+`saldo > 0` e `"zerado ou negativo"` caso contrário. Capture o resultado em uma variável e
+teste com `saldo = 100` e `saldo = -5`.
+
+**2. 🟢** Usando `cond`, classifique uma variável `temp` (temperatura em graus): `"frio"` se
+abaixo de 15, `"agradável"` se abaixo de 28, e `"quente"` para o resto. Teste com `10`, `22`
+e `35`.
+
+**3. 🟡** Escreva uma função `Mensagem.descrever/1` que use `case` para retornar:
+- `"sem itens"` quando receber a lista vazia `[]`,
+- `"um item"` quando a lista tiver exatamente um elemento,
+- `"vários itens"` para qualquer outra lista.
+
+Teste com `[]`, `[:a]` e `[:a, :b, :c]`.
+
+**4. 🟡** Escreva uma função `Faixa.etaria/1` que use **guards** para devolver `:crianca`
+(menos de 12), `:adolescente` (de 12 a 17) e `:adulto` (18 ou mais). Teste com `8`, `15` e
+`40`.
+
+**5. 🔴** Sem rodar, **preveja** o que cada bloco devolve e depois confira no IEx. Explique,
+em uma frase, por que o terceiro bloco levanta um erro.
+
+```elixir
+# Bloco A
+if "texto", do: :verdadeiro, else: :falso
+
+# Bloco B
+case [1, 2] do
+  [a] -> a
+  [a, b] -> a + b
+  _ -> 0
+end
+
+# Bloco C
+v = 3
+cond do
+  v > 5 -> "maior que 5"
+  v > 4 -> "maior que 4"
+end
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+saldo = 100
+resultado = if saldo > 0, do: "positivo", else: "zerado ou negativo"
+resultado # => "positivo"
+
+saldo = -5
+resultado = if saldo > 0, do: "positivo", else: "zerado ou negativo"
+resultado # => "zerado ou negativo"
+```
+
+**2.**
+
+```elixir
+classificar = fn temp ->
+  cond do
+    temp < 15 -> "frio"
+    temp < 28 -> "agradável"
+    true -> "quente"
+  end
+end
+
+classificar.(10) # => "frio"
+classificar.(22) # => "agradável"
+classificar.(35) # => "quente"
+```
+
+**3.**
+
+```elixir
+defmodule Mensagem do
+  def descrever(lista) do
+    case lista do
+      [] -> "sem itens"
+      [_unico] -> "um item"
+      _ -> "vários itens"
+    end
+  end
+end
+
+Mensagem.descrever([])          # => "sem itens"
+Mensagem.descrever([:a])        # => "um item"
+Mensagem.descrever([:a, :b, :c]) # => "vários itens"
+```
+
+**4.**
+
+```elixir
+defmodule Faixa do
+  def etaria(idade) when idade < 12, do: :crianca
+  def etaria(idade) when idade < 18, do: :adolescente
+  def etaria(_idade), do: :adulto
+end
+
+Faixa.etaria(8)  # => :crianca
+Faixa.etaria(15) # => :adolescente
+Faixa.etaria(40) # => :adulto
+```
+
+**5.**
+
+```elixir
+# Bloco A => :verdadeiro
+# "texto" não é false nem nil, então conta como verdadeiro.
+
+# Bloco B => 3
+# A lista [1, 2] casa com o padrão [a, b], ligando a=1 e b=2 -> 1 + 2.
+
+# Bloco C => ** (CondClauseError)
+# v vale 3: nem v > 5 nem v > 4 são verdadeiros, e não há cláusula `true`,
+# então nenhuma condição casa e o cond levanta erro.
+```
+
+O Bloco C falha porque **nenhuma** das condições do `cond` é verdadeira e não existe uma
+cláusula `true ->` para servir de "pega-tudo".
+
+</details>
+
+## 📌 Resumo
+
+- Em Elixir, `case`, `cond`, `if` e `unless` são **expressões**: avaliam para um valor que
+  você pode capturar ou devolver. Não há _statement_ vs _expression_.
+- **`case`** ramifica pela **forma** do dado (pattern matching); termine com `_ ->` para
+  evitar `CaseClauseError`.
+- **`cond`** escolhe a primeira **condição booleana** verdadeira; termine com `true ->` para
+  evitar `CondClauseError`.
+- **`if`/`unless`** resolvem decisões simples de dois caminhos; sem `else`, um `if` falso
+  devolve `nil`. Só `false` e `nil` são "falsos".
+- **Guards** (`when`) adicionam condições às cláusulas, com um conjunto **restrito** de
+  funções permitidas.
+- **`with`** encadeia passos que podem falhar — veremos a fundo no Módulo 04.
+
+## ➡️ Próximos passos
+
+Antes de fechar o módulo com o mini-projeto, vamos conhecer dois recursos práticos do dia a
+dia: os **sigils** (aquela notação `~` que aparece em `~s`, `~w`, `~r`...) e o trabalho com
+**datas e horas**. Começamos pelos sigils.
+
+👉 [Sigils](./sigils)

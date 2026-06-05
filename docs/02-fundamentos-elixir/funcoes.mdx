@@ -1,0 +1,429 @@
+---
+sidebar_position: 5
+title: "Funções"
+description: "Funções anônimas, o operador de captura &, funções nomeadas, aridade e múltiplas cláusulas."
+---
+
+# Funções
+
+No funcional, funções são a peça central — é nelas que mora todo o comportamento do seu
+programa. Nesta lição você vai aprender a criar funções de duas formas (anônimas e
+nomeadas) e a usar um recurso que torna o código Elixir muito expressivo: **várias
+cláusulas** de uma mesma função, escolhidas por pattern matching.
+
+## 🎯 O que você vai aprender
+
+- Criar **funções anônimas** com `fn -> end` e por que a chamada usa **ponto** (`f.(arg)`).
+- Encurtar funções com o **operador de captura** `&` e os argumentos `&1`, `&2`.
+- Definir **funções nomeadas** com `def` e **privadas** com `defp` dentro de um módulo.
+- Entender **aridade** (a notação `nome/aridade`, como `soma/2`).
+- Dar valores **default** a argumentos com `\\`.
+- Escrever **múltiplas cláusulas** de função usando pattern matching na cabeça (_head_), com
+  um toque de **guards** (`when`).
+
+## 📖 Funções anônimas: `fn -> end`
+
+Uma função anônima é um valor como qualquer outro: você pode guardá-la em uma variável,
+passá-la como argumento ou devolvê-la de outra função. Ela é criada com `fn`, os parâmetros,
+uma seta `->`, o corpo, e `end`:
+
+```elixir
+dobro = fn x -> x * 2 end
+```
+
+Para **chamar** uma função anônima, você usa o **ponto** entre o nome e os parênteses:
+
+```elixir
+dobro.(21) # => 42
+```
+
+Esse ponto não é um detalhe estético: ele existe para o Elixir distinguir **chamar uma
+função guardada em variável** (`dobro.(21)`) de **chamar uma função nomeada** (`dobro(21)`,
+que você verá adiante). São coisas diferentes, e o ponto deixa isso explícito.
+
+Funções anônimas podem ter mais de um parâmetro, separados por vírgula:
+
+```elixir
+soma = fn a, b -> a + b end
+soma.(3, 4) # => 7
+```
+
+E o mais importante: por serem **valores**, elas são perfeitas para passar a outras funções.
+É exatamente isso que acontece quando você usa `Enum.map`, por exemplo:
+
+```elixir
+Enum.map([1, 2, 3], fn x -> x * 10 end) # => [10, 20, 30]
+```
+
+## 📖 O operador de captura `&`: a forma curta
+
+Escrever `fn x -> x * 2 end` é claro, mas para funções bem curtas o Elixir oferece uma
+abreviação com o operador de captura `&`. Dentro dele, os argumentos são `&1` (primeiro),
+`&2` (segundo) e assim por diante:
+
+```elixir
+dobro = &(&1 * 2)
+dobro.(21) # => 42
+
+soma = &(&1 + &2)
+soma.(3, 4) # => 7
+```
+
+Leia `&(&1 * 2)` como "uma função que pega o primeiro argumento e o multiplica por 2". As
+duas formas abaixo são **equivalentes**:
+
+```elixir
+fn x -> x * 2 end
+&(&1 * 2)
+```
+
+O `&` também serve para **capturar uma função já existente** pelo seu `nome/aridade` e
+transformá-la em valor para passar adiante:
+
+```elixir
+# Captura String.upcase/1 como uma função anônima:
+Enum.map(["ana", "bia"], &String.upcase/1) # => ["ANA", "BIA"]
+```
+
+:::tip[Vindo de POO]
+Em Java moderno, `x -> x * 2` é uma _lambda_ e `String::toUpperCase` é uma _method
+reference_. O `&(&1 * 2)` e o `&String.upcase/1` do Elixir são a mesma ideia: funções como
+valores de primeira classe. A diferença é que aqui isso é o **dia a dia**, não um recurso
+ocasional — passar funções para outras funções é o jeito normal de programar.
+:::
+
+## 📖 Funções nomeadas: `def` dentro de um módulo
+
+Funções anônimas são ótimas para trechos pequenos e passageiros. Para o comportamento
+"oficial" do seu programa, você usa **funções nomeadas**, que vivem dentro de um **módulo**
+e são definidas com `def`:
+
+```elixir
+defmodule Calculadora do
+  def soma(a, b) do
+    a + b
+  end
+end
+
+Calculadora.soma(3, 4) # => 7
+```
+
+Repare em duas diferenças em relação às anônimas:
+
+1. A chamada **não** usa ponto: é `Calculadora.soma(3, 4)`, não `Calculadora.soma.(3, 4)`.
+2. Funções nomeadas só existem dentro de um módulo. Não dá para definir uma `def` solta.
+
+Para corpos de uma linha, existe a forma curta com `do:`:
+
+```elixir
+defmodule Calculadora do
+  def soma(a, b), do: a + b
+end
+```
+
+### Funções privadas com `defp`
+
+Nem toda função precisa ser visível de fora do módulo. As que servem só de apoio interno
+você define com `defp` (o **p** é de _private_). Elas podem ser chamadas por outras funções
+do **mesmo** módulo, mas não de fora:
+
+```elixir
+defmodule Texto do
+  def gritar(frase) do
+    enfatizar(String.upcase(frase))
+  end
+
+  defp enfatizar(s), do: s <> "!"
+end
+
+Texto.gritar("oi") # => "OI!"
+# Texto.enfatizar("oi")  # ** (UndefinedFunctionError): é privada
+```
+
+Use `defp` para esconder detalhes e deixar claro qual é a **interface pública** do módulo.
+
+## 📖 Aridade: o `nome/aridade`
+
+Em Elixir, uma função é identificada pelo **nome** **e** pela quantidade de argumentos que
+recebe — a chamada **aridade**. A notação `soma/2` significa "a função `soma` que recebe 2
+argumentos".
+
+Isso tem uma consequência que costuma surpreender quem vem de POO: `soma/2` e `soma/3` são
+funções **diferentes**, mesmo tendo o mesmo nome. A aridade faz parte da identidade.
+
+```elixir
+defmodule Calc do
+  def soma(a, b), do: a + b           # soma/2
+  def soma(a, b, c), do: a + b + c    # soma/3
+end
+
+Calc.soma(1, 2)    # => 3   (chama soma/2)
+Calc.soma(1, 2, 3) # => 6   (chama soma/3)
+```
+
+Você verá `nome/aridade` em toda a documentação (`Enum.map/2`, `String.upcase/1`...) e nas
+mensagens de erro. Acostume-se a ler funções assim: o número depois da barra é quantos
+argumentos ela espera.
+
+## 📖 Argumentos default com `\\`
+
+Às vezes um argumento tem um valor "padrão" razoável e você quer poder omiti-lo. Para isso,
+use `\\` (duas contrabarras) seguido do valor default:
+
+```elixir
+defmodule Saudacao do
+  def ola(nome, saudacao \\ "Olá") do
+    "#{saudacao}, #{nome}!"
+  end
+end
+
+Saudacao.ola("Ana")             # => "Olá, Ana!"
+Saudacao.ola("Ana", "Bom dia")  # => "Bom dia, Ana!"
+```
+
+Repare que **uma única** definição passou a atender a duas aridades: `ola/1` (quando você
+omite o segundo argumento) e `ola/2` (quando você o fornece). O Elixir gera as duas
+automaticamente a partir do default.
+
+## 📖 Múltiplas cláusulas: pattern matching na cabeça
+
+Aqui está o recurso que deixa o código Elixir tão expressivo. Você pode escrever a **mesma**
+função (mesmo nome e mesma aridade) **várias vezes**, cada uma com um **padrão diferente**
+nos parâmetros. O Elixir testa as cláusulas **de cima para baixo** e executa a primeira cujo
+padrão **casa** com os argumentos.
+
+O exemplo clássico é o fatorial:
+
+```elixir
+defmodule Matematica do
+  # Cláusula 1: casa quando o argumento é exatamente 0.
+  def fatorial(0), do: 1
+
+  # Cláusula 2: casa com qualquer outro número, ligando-o a `n`.
+  def fatorial(n), do: n * fatorial(n - 1)
+end
+
+Matematica.fatorial(0) # => 1
+Matematica.fatorial(5) # => 120
+```
+
+Em POO você escreveria um `if n == 0` dentro do corpo. Em Elixir, o "caso base" e o "caso
+recursivo" viram **cláusulas separadas**, e o pattern matching decide qual usar. A ordem
+importa: `fatorial(0)` precisa vir **antes** de `fatorial(n)`, senão o `n` (que casa com
+tudo) capturaria o zero também.
+
+Outro exemplo, escolhendo o comportamento pelo **valor** recebido:
+
+```elixir
+defmodule Periodo do
+  def saudacao(:manha), do: "Bom dia!"
+  def saudacao(:tarde), do: "Boa tarde!"
+  def saudacao(:noite), do: "Boa noite!"
+  def saudacao(_), do: "Olá!"  # casa com qualquer outro valor
+end
+
+Periodo.saudacao(:manha)    # => "Bom dia!"
+Periodo.saudacao(:noite)    # => "Boa noite!"
+Periodo.saudacao(:feriado)  # => "Olá!"
+```
+
+A última cláusula, com `_`, funciona como um "caso padrão" — ela casa com qualquer coisa que
+não bateu antes. Por isso, deve ficar **por último**.
+
+:::tip[Vindo de POO]
+Isso lembra **sobrecarga de métodos** (vários métodos com o mesmo nome), mas é mais
+poderoso. Na sobrecarga de Java/C#, o método é escolhido pelos **tipos** dos argumentos.
+Aqui, a cláusula é escolhida pela **forma e pelo valor** dos argumentos via pattern
+matching: você pode ramificar por `0`, por `:manha`, por `{:ok, x}`, por uma lista vazia
+`[]` etc. É como se a sobrecarga e o `switch` se fundissem na própria assinatura da função.
+:::
+
+### Um toque de guards: `when`
+
+Pattern matching casa por forma e por valor, mas não testa condições como "maior que zero".
+Para isso existem os **guards**, com a palavra `when`:
+
+```elixir
+defmodule Sinal do
+  def classificar(n) when n > 0, do: :positivo
+  def classificar(n) when n < 0, do: :negativo
+  def classificar(_), do: :zero
+end
+
+Sinal.classificar(7)   # => :positivo
+Sinal.classificar(-3)  # => :negativo
+Sinal.classificar(0)   # => :zero
+```
+
+Guards permitem expressões simples (comparações, `is_integer/1`, `is_list/1`, `and`, `or`...)
+e são avaliados junto com o pattern matching para decidir a cláusula. Vamos aprofundar
+guards mais adiante; por ora, basta saber que `when` adiciona uma **condição** à cabeça da
+função.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e siga linha por linha, observando cada resultado:
+
+```elixir
+# 1. Função anônima e a chamada com ponto
+iex> dobro = fn x -> x * 2 end
+#Function<...>
+iex> dobro.(21)
+42
+
+# 2. A mesma função na forma curta com &
+iex> dobro2 = &(&1 * 2)
+#Function<...>
+iex> dobro2.(21)
+42
+
+# 3. Capturar uma função existente por nome/aridade
+iex> Enum.map(["ana", "bia"], &String.upcase/1)
+["ANA", "BIA"]
+
+# 4. Definir um módulo direto no IEx
+iex> defmodule Mat do
+...>   def fatorial(0), do: 1
+...>   def fatorial(n) when n > 0, do: n * fatorial(n - 1)
+...> end
+
+iex> Mat.fatorial(5)
+120
+
+# 5. Inspecionar aridade de uma função anônima
+iex> is_function(dobro)
+true
+iex> is_function(dobro, 1)   # é uma função de aridade 1?
+true
+iex> is_function(dobro, 2)
+false
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer o ponto em função anônima.** Se `dobro` é uma função anônima, escrever
+  `dobro(21)` gera **`** (CompileError) undefined function dobro/1`**, porque o Elixir
+  procura uma função **nomeada** `dobro/1`, que não existe. O certo é `dobro.(21)`.
+- **Usar o ponto em função nomeada.** O oposto: `Calculadora.soma.(3, 4)` está errado.
+  Funções nomeadas se chamam **sem** ponto: `Calculadora.soma(3, 4)`.
+- **Confundir aridade.** Chamar `soma/2` passando 3 argumentos não "ignora o extra": é uma
+  função **diferente**. Se `soma/3` não existir, você recebe
+  **`** (UndefinedFunctionError) ... soma/3 is undefined`**. Leia o `nome/aridade` da
+  mensagem com atenção.
+- **Ordem errada das cláusulas.** Se a cláusula genérica (`fatorial(n)` ou `saudacao(_)`)
+  vier **antes** da específica, a específica nunca será alcançada — o Elixir até avisa com
+  um _warning_ de "cláusula nunca casará". Coloque o específico **antes** do genérico.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Crie uma função anônima `triplo` que multiplica seu argumento por 3 e chame-a com
+o valor `7`. Faça uma versão com `fn -> end` e outra com `&`.
+
+**2. 🟢** Defina um módulo `Geometria` com a função `area_retangulo/2`, que recebe `base` e
+`altura` e devolve a área. Chame `Geometria.area_retangulo(4, 5)`.
+
+**3. 🟡** No módulo `Geometria`, adicione `descrever/1` com **duas cláusulas**: para o átomo
+`:quadrado` devolva `"Tem 4 lados iguais"`; para `:triangulo` devolva `"Tem 3 lados"`. Use
+pattern matching na cabeça (sem `if`/`case` no corpo).
+
+**4. 🟡** Crie `Saudacao.ola/2` em que o segundo argumento (a saudação) tenha o **default**
+`"Olá"`. Mostre que `Saudacao.ola("Bia")` e `Saudacao.ola("Bia", "E aí")` funcionam.
+
+**5. 🔴** Escreva `Numero.par_ou_impar/1` usando **guards** com `when` e a função
+`rem/2` (resto da divisão): devolva `:par` quando `rem(n, 2)` for `0` e `:impar` caso
+contrário. Depois explique, em uma frase, por que isso precisa de um guard e não pode ser
+feito só com pattern matching de valores.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+triplo = fn x -> x * 3 end
+triplo.(7) # => 21
+
+triplo2 = &(&1 * 3)
+triplo2.(7) # => 21
+```
+
+**2.**
+
+```elixir
+defmodule Geometria do
+  def area_retangulo(base, altura), do: base * altura
+end
+
+Geometria.area_retangulo(4, 5) # => 20
+```
+
+**3.**
+
+```elixir
+defmodule Geometria do
+  def area_retangulo(base, altura), do: base * altura
+
+  def descrever(:quadrado), do: "Tem 4 lados iguais"
+  def descrever(:triangulo), do: "Tem 3 lados"
+end
+
+Geometria.descrever(:quadrado)  # => "Tem 4 lados iguais"
+Geometria.descrever(:triangulo) # => "Tem 3 lados"
+```
+
+**4.**
+
+```elixir
+defmodule Saudacao do
+  def ola(nome, saudacao \\ "Olá") do
+    "#{saudacao}, #{nome}!"
+  end
+end
+
+Saudacao.ola("Bia")          # => "Olá, Bia!"
+Saudacao.ola("Bia", "E aí")  # => "E aí, Bia!"
+```
+
+**5.**
+
+```elixir
+defmodule Numero do
+  def par_ou_impar(n) when rem(n, 2) == 0, do: :par
+  def par_ou_impar(_n), do: :impar
+end
+
+Numero.par_ou_impar(4) # => :par
+Numero.par_ou_impar(7) # => :impar
+```
+
+Precisa de um guard porque "ser par" é uma **condição calculada** (`rem(n, 2) == 0`), não
+uma forma ou um valor fixo: pattern matching casa com `0`, `:manha`, `[]` etc., mas não sabe
+testar "o resto da divisão por 2 é zero" — isso é trabalho de um `when`.
+
+</details>
+
+## 📌 Resumo
+
+- **Funções anônimas** nascem de `fn args -> corpo end` e são chamadas com **ponto**:
+  `f.(arg)`. São valores: dá para guardar, passar e devolver.
+- O operador de captura `&` encurta funções (`&(&1 * 2)`) e captura funções existentes por
+  `nome/aridade` (`&String.upcase/1`).
+- **Funções nomeadas** vivem em módulos: públicas com `def`, internas com `defp`. Elas são
+  chamadas **sem** ponto.
+- **Aridade** faz parte da identidade: `soma/2` e `soma/3` são funções diferentes.
+- **Argumentos default** usam `\\` e fazem uma definição cobrir mais de uma aridade.
+- **Múltiplas cláusulas** com pattern matching na cabeça (e **guards** com `when`) substituem
+  `if`/`switch` no corpo — a cláusula é escolhida pela forma, valor ou condição dos
+  argumentos, de cima para baixo.
+
+## ➡️ Próximos passos
+
+Você já cria funções, mas viu que elas precisam morar em algum lugar: o **módulo**. Na
+próxima lição vamos explorar módulos a fundo — como organizá-los, nomeá-los, usar atributos
+e compor seu código em unidades reaproveitáveis.
+
+👉 [Módulos](./modulos)

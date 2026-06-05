@@ -1,0 +1,522 @@
+---
+sidebar_position: 6
+title: "Componentes no LiveView"
+description: "Function components e LiveComponents com estado: organizando e reutilizando a interface."
+---
+
+# Componentes no LiveView
+
+Conforme uma tela cresce, o `~H` do seu LiveView vira um bloco gigante e difícil de ler. A
+solução é a mesma de qualquer interface séria: **quebrar a UI em peças reutilizáveis**. No
+Phoenix há **dois** tipos de componente, e a maior dúvida de quem está começando é saber
+**qual** usar. Vamos esclarecer isso de uma vez.
+
+## 🎯 O que você vai aprender
+
+- A diferença entre **function components** (sem estado) e **LiveComponents** (com estado).
+- Como usar function components **dentro** de um LiveView para organizar a tela.
+- Como criar um **LiveComponent** com `use Phoenix.LiveComponent`, `mount/1`, `update/2` e
+  `handle_event/3`, e renderizá-lo com `<.live_component>`.
+- A **regra de bolso** para escolher: comece sempre pelo function component.
+- Os erros mais comuns: LiveComponent sem `id` e o abuso de LiveComponent.
+
+:::note
+Os exemplos desta lição são **ilustrativos**: servem para mostrar a API e o raciocínio. Para
+rodá-los de verdade, você precisa de um projeto Phoenix com LiveView configurado (o que já
+fizemos nas lições anteriores deste módulo).
+:::
+
+## 📖 Dois tipos de componente, uma pergunta central
+
+Os dois tipos de componente respondem à mesma necessidade — reaproveitar pedaços de
+interface — mas se diferenciam por **uma** coisa: **ter ou não estado próprio**.
+
+- Um **function component** é só uma **função** que recebe dados e devolve HEEx. Ele **não
+  guarda nada**: tudo o que ele mostra vem de quem o chamou. Você já o conheceu no módulo
+  anterior, ao quebrar templates em pedaços.
+- Um **LiveComponent** é um pedaço de interface com **vida própria**: ele tem seu próprio
+  ciclo de vida (`mount`, `update`), seus próprios _assigns_ e trata seus próprios **eventos**
+  com `handle_event/3`, sem incomodar o LiveView que o contém.
+
+Quase sempre você quer o primeiro. O segundo é a exceção para casos específicos. Vamos ver
+cada um com calma.
+
+## 📖 Function components: funções que devolvem HEEx
+
+Um function component é uma função comum, marcada com o atributo `attr` (para declarar os
+dados que ela aceita) e, opcionalmente, `slot` (para receber blocos de conteúdo). Ela usa
+`~H` para devolver o HEEx.
+
+```elixir
+defmodule MeuAppWeb.Componentes do
+  use Phoenix.Component
+
+  attr :titulo, :string, required: true
+  attr :destaque, :boolean, default: false
+  slot :inner_block, required: true
+
+  def cartao(assigns) do
+    ~H"""
+    <div class={["rounded border p-4", @destaque && "border-blue-500"]}>
+      <h3 class="font-bold">{@titulo}</h3>
+      <div class="mt-2">
+        {render_slot(@inner_block)}
+      </div>
+    </div>
+    """
+  end
+end
+```
+
+Repare em três coisas. O `attr :titulo, :string, required: true` **documenta e valida** os
+dados que o componente espera — se você esquecer de passar `titulo`, o Phoenix avisa em
+**tempo de compilação**. O `slot :inner_block` recebe o conteúdo escrito **entre** as tags do
+componente. E a função recebe um único argumento, `assigns`, de onde lemos cada valor com
+`@nome`.
+
+Para usá-lo dentro de um LiveView (ou de outro template), chamamos com a sintaxe de tag e um
+ponto na frente:
+
+```heex
+<.cartao titulo="Bem-vindo" destaque>
+  <p>Este conteúdo entra no slot do cartão.</p>
+</.cartao>
+```
+
+Se o componente está em **outro** módulo, você o referencia pelo nome do módulo:
+
+```heex
+<MeuAppWeb.Componentes.cartao titulo="Resumo">
+  <p>Conteúdo do cartão.</p>
+</MeuAppWeb.Componentes.cartao>
+```
+
+O ponto-chave: um function component **não tem estado**. Ele não "lembra" de nada entre uma
+renderização e outra. Tudo o que ele mostra é **função pura** dos `assigns` que recebeu. Por
+isso ele é barato, previsível e fácil de testar — exatamente como uma função pura deve ser.
+
+:::tip[Vindo de POO]
+Se você vem do React, o function component do Phoenix é o equivalente direto a um
+**componente funcional sem estado** — aquele que só recebe `props` e renderiza, sem
+`useState`. O `attr` faz o papel da declaração de _props_ (e ainda valida em tempo de
+compilação, algo que o PropTypes/TypeScript tentam fazer). O `slot` é o `children`. A
+diferença mental importante: aqui **não existe estado local escondido** dentro do componente —
+o que entra pelos `attr` é tudo o que ele sabe.
+:::
+
+## 📖 LiveComponents: componentes com estado e eventos próprios
+
+Às vezes você quer um pedaço de tela que **gerencie a si mesmo**: um contador embutido, uma
+caixa de busca com filtro próprio, um item de lista que abre e fecha sozinho. Tratar isso só
+com function components obrigaria o **LiveView pai** a guardar o estado de cada pecinha e a
+tratar todos os eventos — a tela viraria um amontoado. É aqui que entra o **LiveComponent**.
+
+Um LiveComponent é definido com `use Phoenix.LiveComponent`. Ele se parece muito com um
+LiveView: tem `render/1`, pode ter `mount/1`, `update/2` e `handle_event/3`. A grande
+diferença é que ele **vive dentro** de um LiveView, mas com seu **próprio** conjunto de
+_assigns_ e seu **próprio** tratamento de eventos.
+
+```elixir
+defmodule MeuAppWeb.ContadorComponent do
+  use Phoenix.LiveComponent
+
+  def mount(socket) do
+    {:ok, assign(socket, contador: 0)}
+  end
+
+  def render(assigns) do
+    ~H"""
+    <div class="inline-flex items-center gap-2">
+      <button phx-click="decrementar" phx-target={@myself}>-</button>
+      <span>{@contador}</span>
+      <button phx-click="incrementar" phx-target={@myself}>+</button>
+    </div>
+    """
+  end
+
+  def handle_event("incrementar", _params, socket) do
+    {:noreply, update(socket, :contador, &(&1 + 1))}
+  end
+
+  def handle_event("decrementar", _params, socket) do
+    {:noreply, update(socket, :contador, &(&1 - 1))}
+  end
+end
+```
+
+Dois detalhes são **essenciais** aqui:
+
+- **`phx-target={@myself}`**. Sem isso, o evento `phx-click` subiria até o **LiveView pai**, e
+  não para o componente. O `@myself` é uma referência especial que diz "mande este evento para
+  **mim**, o LiveComponent". É o que mantém o estado isolado de verdade.
+- O `handle_event/3` do componente atualiza **só** os _assigns_ do componente. O LiveView pai
+  nem fica sabendo — ele não precisa.
+
+Para usar o componente no template do LiveView pai, chamamos `<.live_component>` passando o
+**módulo** e — obrigatoriamente — um **`id`**:
+
+```heex
+<.live_component module={MeuAppWeb.ContadorComponent} id="contador-1" />
+```
+
+O `id` é o que permite ao LiveView ter **vários** LiveComponents do mesmo tipo na tela, cada
+um com seu próprio estado. Dois contadores? Dois `id` diferentes, dois estados independentes:
+
+```heex
+<.live_component module={MeuAppWeb.ContadorComponent} id="contador-a" />
+<.live_component module={MeuAppWeb.ContadorComponent} id="contador-b" />
+```
+
+:::tip[Vindo de POO / SPA]
+Aqui a comparação com o React fica nítida: o LiveComponent é o **componente com estado** — o
+que no React teria `useState` ou (no modelo antigo) seria uma classe com `this.state`. Ele
+encapsula estado **e** comportamento numa unidade que você pode soltar na tela quantas vezes
+quiser, cada instância isolada pelo seu `id` (o equivalente à `key` do React).
+
+A diferença é **onde** esse estado mora: no React ele vive no navegador; aqui, no **servidor**,
+dentro do processo do LiveView. Mesma ideia de encapsulamento, lado oposto da rede.
+:::
+
+## 📖 Passando dados de fora: `update/2`
+
+E se o LiveComponent precisar de dados que vêm do pai — um valor inicial, um registro do
+banco? Você passa esses dados como atributos no `<.live_component>`, e o componente os recebe
+no `update/2`. O `update/2` roda toda vez que o pai re-renderiza e repassa novos atributos:
+
+```elixir
+defmodule MeuAppWeb.ContadorComponent do
+  use Phoenix.LiveComponent
+
+  def update(assigns, socket) do
+    socket =
+      socket
+      |> assign(assigns)
+      |> assign_new(:contador, fn -> assigns[:inicial] || 0 end)
+
+    {:ok, socket}
+  end
+
+  # render/1 e handle_event/3 como antes...
+end
+```
+
+```heex
+<.live_component module={MeuAppWeb.ContadorComponent} id="contador-1" inicial={10} />
+```
+
+O `assign_new/3` é importante: ele só define `:contador` **se ainda não existir**. Assim, o
+valor inicial é usado na primeira vez, mas as atualizações feitas pelo `handle_event` **não
+são sobrescritas** quando o pai re-renderiza. Sem esse cuidado, cada re-render do pai zeraria
+o contador.
+
+:::note
+Quando você define `update/2`, ele substitui o comportamento padrão (que apenas faz
+`assign(socket, assigns)`). Por isso lembre-se de chamar `assign(socket, assigns)` lá dentro —
+senão os atributos vindos do pai não chegam aos seus _assigns_.
+:::
+
+## 📖 Falando com um LiveComponent já montado: `send_update/2`
+
+Passar atributos no `<.live_component>` funciona para o pai **re-renderizar** o componente. Mas
+e quando o pai precisa avisar um componente **já montado** de algo que aconteceu — sem
+re-renderizar a tela toda e sem que o componente vá buscar nada? Para isso existe o
+**`send_update/2`**: o LiveView pai (ou qualquer processo) envia novos _assigns_ para um
+LiveComponent específico, identificado pelo seu **`id`**. O componente recebe esses dados no
+seu **`update/2`**, exatamente como se tivessem chegado pelo template.
+
+O pai dispara assim, informando o **módulo** e o **`id`** do componente alvo:
+
+```elixir
+def handle_info({:novo_total, total}, socket) do
+  # Manda novos assigns só para o ContadorComponent de id "contador-painel".
+  send_update(MeuAppWeb.ContadorComponent, id: "contador-painel", contador: total)
+  {:noreply, socket}
+end
+```
+
+E o componente trata a chegada no `update/2` — o mesmo callback que recebe os atributos do
+template:
+
+```elixir
+def update(assigns, socket) do
+  {:ok, assign(socket, assigns)}
+end
+```
+
+Dois pontos merecem destaque:
+
+- O **`id` é obrigatório** no `send_update/2` — é por ele que o LiveView sabe **qual** instância
+  do componente atualizar. Use o mesmo `id` que você passou no `<.live_component>`.
+- Só o componente alvo re-renderiza; o LiveView pai e os demais componentes **não** são
+  afetados. É o caminho de mão dupla do isolamento: o `phx-target={@myself}` mantém os eventos
+  **dentro** do componente, e o `send_update/2` é como o pai fala **de fora para dentro**,
+  pontualmente, sem quebrar esse isolamento.
+
+:::tip[Vindo de POO]
+É parecido com o pai chamar um método de uma instância específica do filho, mas sem referência
+direta ao objeto: você endereça o componente pelo par **módulo + `id`**, e o framework entrega
+os novos dados ao `update/2` daquela instância. Útil, por exemplo, quando uma mensagem de PubSub
+chega ao pai e precisa atualizar **um** componente da tela, não a página inteira.
+:::
+
+## 📖 A regra de bolso: qual escolher?
+
+Esta é a parte mais prática da lição. Decore:
+
+> **Comece sempre por um function component. Só promova a LiveComponent quando precisar de
+> estado próprio ou de tratar eventos isolados dentro daquela peça.**
+
+Use **function component** (a grande maioria dos casos):
+
+- Para qualquer pedaço de UI que só **exibe** dados que vêm de fora.
+- Cartões, botões, badges, cabeçalhos, linhas de tabela, layouts.
+- Sempre que o componente puder ser uma **função pura** dos `assigns`.
+
+Use **LiveComponent** (a exceção):
+
+- Quando a peça precisa de **estado próprio** que não faz sentido morar no LiveView pai.
+- Quando ela trata **eventos próprios** com `phx-target={@myself}`, isolando-os do pai.
+- Quando você quer encapsular um comportamento complexo e repeti-lo, cada instância com seu
+  estado.
+
+O motivo de preferir function components é simples: eles são mais leves, mais fáceis de
+entender e de testar. Um LiveComponent é um processo lógico a mais para o seu cérebro (e para
+o runtime) acompanhar. Não pague esse custo sem necessidade.
+
+## 📖 Na prática
+
+Veja o esqueleto de um LiveView que usa **os dois** tipos juntos — um function component para
+exibir um cabeçalho e um LiveComponent para um contador interativo:
+
+```elixir
+defmodule MeuAppWeb.PainelLive do
+  use MeuAppWeb, :live_view
+
+  def mount(_params, _session, socket) do
+    {:ok, assign(socket, titulo: "Painel")}
+  end
+
+  # Function component (sem estado): só exibe o que recebe.
+  attr :titulo, :string, required: true
+
+  def cabecalho(assigns) do
+    ~H"""
+    <h1 class="text-2xl font-bold">{@titulo}</h1>
+    """
+  end
+
+  def render(assigns) do
+    ~H"""
+    <.cabecalho titulo={@titulo} />
+
+    <.live_component module={MeuAppWeb.ContadorComponent} id="contador-painel" inicial={5} />
+    """
+  end
+end
+```
+
+Para experimentar dentro de um projeto Phoenix já configurado:
+
+```bash
+# Dentro de um projeto Phoenix com LiveView
+# 1. Crie os arquivos dos componentes em lib/meu_app_web/
+# 2. Adicione a rota live no router:
+#      live "/painel", PainelLive
+# 3. Suba o servidor:
+mix phx.server
+# 4. Acesse http://localhost:4000/painel e clique nos botões do contador.
+```
+
+Ao clicar nos botões, observe que **só** o número do contador muda na tela — o cabeçalho não é
+re-renderizado, e o LiveView pai sequer recebe o evento. Esse é o isolamento do LiveComponent
+em ação.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer o `id` no `<.live_component>`.** O `id` é **obrigatório** — é por ele que o
+LiveView identifica e atualiza cada instância. Sem ele, você recebe um erro logo de cara:
+
+```elixir
+<.live_component module={MeuAppWeb.ContadorComponent} />
+# ** (ArgumentError) missing required :id in live_component
+```
+
+Sempre passe um `id` **estável e único** na tela:
+
+```heex
+<.live_component module={MeuAppWeb.ContadorComponent} id="contador-1" />
+```
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `phx-target={@myself}` dentro do LiveComponent.** Sem ele, o `phx-click` sobe
+  para o **LiveView pai**, que provavelmente não tem aquele `handle_event` — e você vê um erro
+  de evento não tratado, ou (pior) o estado do componente nunca muda. Em todo `phx-*` **dentro**
+  de um LiveComponent, aponte `phx-target={@myself}`.
+- **Abusar de LiveComponent.** Transformar **todo** pedacinho de UI em LiveComponent só porque
+  "componente parece mais robusto" é o erro mais comum de quem vem de SPA. Um botão, um cartão,
+  um badge — nada disso tem estado; deveriam ser **function components**. LiveComponent é peso
+  extra: só use quando houver estado ou evento próprio de verdade.
+- **Sobrescrever `update/2` e esquecer o `assign(socket, assigns)`.** Se você define `update/2`
+  para inicializar algo, mas não copia os `assigns` recebidos, os atributos passados pelo pai
+  simplesmente **não chegam** ao componente.
+- **Recriar o `id` a cada render.** Se o `id` muda de uma renderização para outra (por exemplo,
+  gerado aleatoriamente no `render`), o LiveView trata cada render como um componente **novo** e
+  o estado se perde. O `id` precisa ser **estável**.
+
+## ✏️ Exercícios
+
+Os exercícios são **conceituais e de código** — pense na resposta antes de abrir a solução.
+
+**1. 🟢** Escreva um **function component** chamado `badge/1` que receba um `attr :texto` (string,
+obrigatório) e um `attr :cor` (string, com `default: "gray"`) e renderize um `<span>` com o
+texto. Mostre também como você o **chamaria** num template HEEx.
+
+**2. 🟢** Para cada peça de UI abaixo, diga se você usaria um **function component** ou um
+**LiveComponent**, e justifique em uma frase:
+- (a) um cabeçalho que só mostra o título da página;
+- (b) uma caixa de busca que filtra uma lista e guarda o texto digitado;
+- (c) um botão de "salvar" estilizado;
+- (d) um acordeão (item que abre e fecha sozinho ao ser clicado).
+
+**3. 🟡** O LiveComponent abaixo não funciona: ao clicar no botão, o contador **não muda**.
+Aponte o erro e corrija.
+
+```elixir
+defmodule MeuAppWeb.ContadorComponent do
+  use Phoenix.LiveComponent
+
+  def mount(socket), do: {:ok, assign(socket, n: 0)}
+
+  def render(assigns) do
+    ~H"""
+    <button phx-click="mais">{@n}</button>
+    """
+  end
+
+  def handle_event("mais", _params, socket) do
+    {:noreply, update(socket, :n, &(&1 + 1))}
+  end
+end
+```
+
+**4. 🟡** Escreva a linha HEEx que renderiza **dois** `ContadorComponent` independentes na mesma
+tela, um começando em 0 e outro em 100 (o componente aceita o atributo `inicial`). Explique por
+que os dois mantêm estados separados.
+
+**5. 🔴** Um colega transformou um simples cartão de exibição (só mostra título e descrição que
+vêm do pai) em um LiveComponent "para ficar mais organizado". Explique **dois** motivos pelos
+quais isso é uma má escolha e reescreva a peça como um **function component**.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+attr :texto, :string, required: true
+attr :cor, :string, default: "gray"
+
+def badge(assigns) do
+  ~H"""
+  <span class={["rounded px-2 py-1 text-sm", "bg-#{@cor}-200"]}>
+    {@texto}
+  </span>
+  """
+end
+```
+
+Chamada no template:
+
+```heex
+<.badge texto="Novo" cor="green" />
+```
+
+É um function component porque ele **só exibe** o que recebe — não tem estado nem trata
+eventos.
+
+**2.**
+
+- (a) **Function component.** Só exibe um dado vindo de fora; é função pura dos `assigns`.
+- (b) **LiveComponent.** Precisa **guardar** o texto digitado e tratar o evento de digitação
+  isoladamente — tem estado próprio.
+- (c) **Function component.** Um botão estilizado não tem estado; só renderiza.
+- (d) **LiveComponent.** Precisa lembrar se está **aberto ou fechado** e tratar o clique sozinho;
+  esse estado de "aberto/fechado" é dele.
+
+**3.**
+
+O erro é a **falta de `phx-target={@myself}`** no botão. Sem isso, o evento `"mais"` sobe para
+o LiveView pai, que não tem (ou não trata) esse evento, e o `handle_event` do componente nunca
+roda. Correção:
+
+```elixir
+def render(assigns) do
+  ~H"""
+  <button phx-click="mais" phx-target={@myself}>{@n}</button>
+  """
+end
+```
+
+**4.**
+
+```heex
+<.live_component module={MeuAppWeb.ContadorComponent} id="c1" inicial={0} />
+<.live_component module={MeuAppWeb.ContadorComponent} id="c2" inicial={100} />
+```
+
+Eles mantêm estados separados porque cada `<.live_component>` tem um **`id` diferente** (`"c1"`
+e `"c2"`). O LiveView usa o `id` para identificar cada instância; instâncias diferentes têm
+_assigns_ independentes, então o contador de uma não interfere no da outra.
+
+**5.**
+
+Dois motivos:
+
+1. O cartão **não tem estado próprio nem trata eventos** — ele é função pura dos dados que o pai
+   passa. Um LiveComponent só se justifica quando há estado/evento isolado.
+2. LiveComponent é **mais pesado e mais verboso** (exige `id`, ciclo de vida próprio,
+   `phx-target`). Usá-lo sem necessidade só adiciona complexidade e custo de runtime sem nenhum
+   ganho.
+
+Reescrito como function component:
+
+```elixir
+attr :titulo, :string, required: true
+attr :descricao, :string, required: true
+
+def cartao(assigns) do
+  ~H"""
+  <div class="rounded border p-4">
+    <h3 class="font-bold">{@titulo}</h3>
+    <p>{@descricao}</p>
+  </div>
+  """
+end
+```
+
+</details>
+
+## 📎 Resumo
+
+- O Phoenix tem **dois** tipos de componente, distinguidos por **ter ou não estado próprio**.
+- **Function components** são **funções** que recebem `attr`/`slot` e devolvem `~H`. **Não têm
+  estado**: são função pura dos `assigns`. Cobrem a **maioria** dos casos.
+- **LiveComponents** (`use Phoenix.LiveComponent`) têm **estado próprio**, ciclo de vida
+  (`mount`, `update`) e tratam **eventos isolados** com `handle_event/3` e `phx-target={@myself}`.
+- Renderize um LiveComponent com `<.live_component module={...} id={...} />` — o **`id` é
+  obrigatório** e identifica cada instância na tela.
+- **Regra de bolso:** comece sempre por function component; promova a LiveComponent **só** quando
+  precisar de estado ou evento próprio.
+- Erros clássicos: **LiveComponent sem `id`**, **esquecer `phx-target={@myself}`** e **abusar de
+  LiveComponent** em peças que só exibem dados.
+
+## ➡️ Próximos passos
+
+Agora que você organiza a tela em peças, falta um problema prático e comum: exibir **listas
+grandes** sem estourar a memória do servidor e **receber arquivos** do usuário. É disso que
+trata a próxima lição, com _streams_ e _uploads_.
+
+👉 [Streams e uploads](./streams-e-uploads)

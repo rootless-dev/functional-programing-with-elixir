@@ -1,0 +1,702 @@
+---
+sidebar_position: 6
+title: "Interface REST"
+description: "Expor projetos e tarefas via uma API REST JSON autenticada por token."
+---
+
+# Interface REST
+
+Até aqui o TaskFlow tem um domínio sólido: o contexto `TaskFlow.Projects` guarda toda a
+regra de negócio, e o `mix phx.gen.auth` cuidou de `TaskFlow.Accounts`. Agora vamos abrir
+a **primeira porta de entrada** do app para o mundo externo: uma **API REST JSON** sob o
+prefixo `/api`, para que aplicativos móveis, integrações e scripts consumam projetos e
+tarefas sem passar pelo navegador.
+
+Nada de teoria nova aqui — você já aprendeu controllers, views JSON, `action_fallback`,
+plugs e tokens nos módulos anteriores. Este capítulo **monta a fatia REST** do TaskFlow,
+ligando essas peças ao contexto que já existe.
+
+## 🎯 O que vamos construir
+
+- O escopo `/api` com um pipeline `:api` **autenticado por token Bearer**.
+- Um **plug** que lê o header `Authorization`, valida o token e coloca o `current_user` na `conn`.
+- Controllers REST para **Project** e **Task** (`index`/`show`/`create`/`update`), sempre
+  chamando o contexto `TaskFlow.Projects` — **nunca** o `Repo` direto.
+- Os módulos **JSON** do Phoenix 1.7+ (`ProjectJSON`, `TaskJSON`) que descrevem a resposta.
+- Um **`action_fallback`** que centraliza os erros — incluindo o **422** de changeset inválido.
+- Exemplos reais de **request/response** com `curl`.
+
+A regra de ouro continua valendo (você a viu em [Phoenix — fundamentos](/docs/phoenix-fundamentos)):
+o controller é fino e a regra mora no contexto. A API é só **mais um tradutor** entre HTTP e
+`TaskFlow.Projects`.
+
+## 📖 O fluxo de uma requisição autenticada
+
+```
+Cliente HTTP (Authorization: Bearer <token>)
+        │
+        ▼
+   Pipeline :api  →  plug :accepts ["json"]  →  ApiAuth (valida token, põe current_user)
+        │
+        ▼
+   Api.ProjectController / Api.TaskController   (controllers finos)
+        │
+        ▼
+   Contexto  TaskFlow.Projects   (regra de negócio, escopo por usuário)
+        │
+        ▼
+   ProjectJSON / TaskJSON   (descrevem a resposta)  ──> JSON no fio
+```
+
+Repare que a autenticação acontece **no pipeline**, antes do controller. Quando a action
+roda, o `current_user` já está garantido na `conn` — ou a requisição já foi barrada com
+**401**. O controller não precisa repetir essa checagem.
+
+## 📖 Autenticação por token: gerando e validando
+
+Para a web, o `phx.gen.auth` usa **sessão + cookie**. Uma API não tem sessão: o cliente
+manda um **token** em todo request, no header `Authorization: Bearer <token>`. Vamos usar o
+mesmo `TaskFlow.Accounts` que já gera tokens de sessão, expondo duas funções de **token de
+API**. Por baixo, elas usam `Phoenix.Token`, que assina o `user_id` com o `secret_key_base`
+do endpoint (relembre tokens e assinatura em [Autenticação & OIDC](/docs/autenticacao-oidc)).
+
+Adicione ao contexto `TaskFlow.Accounts`:
+
+```elixir
+# lib/task_flow/accounts.ex (adicione ao módulo)
+@api_token_salt "api auth"
+# Token de API válido por 30 dias (em segundos).
+@api_token_max_age 60 * 60 * 24 * 30
+
+@doc "Gera um token Bearer assinado para o usuário, para uso na API."
+def generate_api_token(%User{id: user_id}) do
+  Phoenix.Token.sign(TaskFlowWeb.Endpoint, @api_token_salt, user_id)
+end
+
+@doc "Busca um usuário pelo id, devolvendo `nil` se não existir (sem bang)."
+def get_user(id), do: Repo.get(User, id)
+
+@doc """
+Valida um token de API. Devolve `{:ok, user}` se válido e não expirado,
+ou `{:error, motivo}` caso contrário.
+"""
+def fetch_user_by_api_token(token) when is_binary(token) do
+  case Phoenix.Token.verify(TaskFlowWeb.Endpoint, @api_token_salt, token,
+         max_age: @api_token_max_age) do
+    {:ok, user_id} ->
+      case get_user(user_id) do
+        nil -> {:error, :not_found}
+        user -> {:ok, user}
+      end
+
+    {:error, _reason} = error ->
+      error
+  end
+end
+
+def fetch_user_by_api_token(_), do: {:error, :invalid}
+```
+
+O `mix phx.gen.auth` gera um `get_user!/1` **com bang**, que levanta `Ecto.NoResultsError`
+quando o usuário não existe. Aqui queremos o `nil` para casar no `case`, então definimos a
+variante **sem bang** com `Repo.get/2` — por isso `Repo` e `User` já estão importados/aliasados
+no módulo `Accounts`.
+
+:::tip[Vindo de POO]
+Em Spring você proteria a rota com um `OncePerRequestFilter` que lê o header, valida um JWT
+e popula o `SecurityContext`. Aqui o **plug** faz exatamente esse papel — só que é uma função
+pura `conn -> conn`, sem container nem injeção de dependência. O `Phoenix.Token` substitui o
+JWT para tokens internos: ele assina e expira o dado usando o segredo do app, sem você montar
+o cabeçalho/payload/assinatura à mão.
+:::
+
+## 📖 O plug `ApiAuth`
+
+Agora o plug que entra no pipeline. Ele lê o header `Authorization`, extrai o token Bearer,
+valida com a função que acabamos de criar e — em caso de sucesso — guarda o usuário em
+`conn.assigns.current_user`. Em qualquer falha, ele responde **401** e **interrompe** o
+pipeline com `halt/1` (sem isso, a requisição continuaria para o controller).
+
+Crie `lib/task_flow_web/plugs/api_auth.ex`:
+
+```elixir
+# lib/task_flow_web/plugs/api_auth.ex
+defmodule TaskFlowWeb.Plugs.ApiAuth do
+  @moduledoc """
+  Plug de autenticação da API: valida o token Bearer e coloca o
+  `current_user` na conn. Sem token válido, responde 401 e interrompe.
+  """
+  import Plug.Conn
+
+  alias TaskFlow.Accounts
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    with ["Bearer " <> token] <- get_req_header(conn, "authorization"),
+         {:ok, user} <- Accounts.fetch_user_by_api_token(token) do
+      assign(conn, :current_user, user)
+    else
+      _ -> unauthorized(conn)
+    end
+  end
+
+  defp unauthorized(conn) do
+    conn
+    |> put_status(:unauthorized)
+    |> put_resp_content_type("application/json")
+    |> send_resp(401, ~s({"errors":{"detail":"Não autorizado"}}))
+    |> halt()
+  end
+end
+```
+
+O `with` encadeia os dois passos felizes: **ter** um header `Bearer ...` **e** o token
+**ser** válido. Se qualquer um falhar, o `else` cai em `unauthorized/1`. É o estilo
+`{:ok, _}` / `{:error, _}` que você viu lá em [Pattern Matching](/docs/fundamentos-elixir) —
+aplicado a uma conexão HTTP.
+
+### Plugando no router
+
+Abra `lib/task_flow_web/router.ex`. O pipeline `:api` gerado só aceita JSON; vamos
+adicionar nosso plug e abrir o escopo `/api`:
+
+```elixir
+# lib/task_flow_web/router.ex
+pipeline :api do
+  plug :accepts, ["json"]
+  plug TaskFlowWeb.Plugs.ApiAuth
+end
+
+scope "/api", TaskFlowWeb.Api, as: :api do
+  pipe_through :api
+
+  resources "/projects", ProjectController, only: [:index, :show, :create, :update] do
+    resources "/tasks", TaskController, only: [:index, :create]
+  end
+
+  resources "/tasks", TaskController, only: [:show, :update], as: :task
+end
+```
+
+O `resources` **aninhado** gera as rotas de tarefas **dentro** de um projeto
+(`/api/projects/:project_id/tasks`) para `index` e `create` — afinal, uma tarefa nasce
+dentro de um projeto. Já `show` e `update` de uma tarefa usam a rota plana
+(`/api/tasks/:id`), porque o id da tarefa já a identifica sozinha. Confira tudo com:
+
+```bash
+mix phx.routes | grep /api
+```
+
+```text
+api_project_path       GET   /api/projects                       TaskFlowWeb.Api.ProjectController :index
+api_project_path       GET   /api/projects/:id                   TaskFlowWeb.Api.ProjectController :show
+api_project_path       POST  /api/projects                       TaskFlowWeb.Api.ProjectController :create
+api_project_path       PATCH /api/projects/:id                   TaskFlowWeb.Api.ProjectController :update
+api_project_task_path  GET   /api/projects/:project_id/tasks     TaskFlowWeb.Api.TaskController :index
+api_project_task_path  POST  /api/projects/:project_id/tasks     TaskFlowWeb.Api.TaskController :create
+api_task_path          GET   /api/tasks/:id                      TaskFlowWeb.Api.TaskController :show
+api_task_path          PATCH /api/tasks/:id                      TaskFlowWeb.Api.TaskController :update
+```
+
+## 📖 O `action_fallback`: erros num lugar só
+
+Antes dos controllers, vamos resolver os **erros** de uma vez. Sem isso, cada action
+repetiria o mesmo `case` com `{:error, changeset} -> put_status(422) ...`. O
+**`action_fallback`** do Phoenix permite que a action **retorne** uma tupla de erro e
+delegue o tratamento a um módulo dedicado. O controller fica focado no **caminho feliz**.
+
+Crie `lib/task_flow_web/controllers/fallback_controller.ex`:
+
+```elixir
+# lib/task_flow_web/controllers/fallback_controller.ex
+defmodule TaskFlowWeb.FallbackController do
+  @moduledoc """
+  Traduz os erros que as actions devolvem em respostas HTTP/JSON.
+  Registrado nos controllers da API via `action_fallback`.
+  """
+  use TaskFlowWeb, :controller
+
+  # Changeset inválido -> 422 Unprocessable Entity com os erros campo a campo.
+  def call(conn, {:error, %Ecto.Changeset{} = changeset}) do
+    conn
+    |> put_status(:unprocessable_entity)
+    |> put_view(json: TaskFlowWeb.ChangesetJSON)
+    |> render(:error, changeset: changeset)
+  end
+
+  # Recurso não encontrado (ou fora do escopo do usuário) -> 404.
+  def call(conn, {:error, :not_found}) do
+    conn
+    |> put_status(:not_found)
+    |> put_view(json: TaskFlowWeb.ErrorJSON)
+    |> render(:"404")
+  end
+
+  # Acesso negado -> 403.
+  def call(conn, {:error, :unauthorized}) do
+    conn
+    |> put_status(:forbidden)
+    |> put_view(json: TaskFlowWeb.ErrorJSON)
+    |> render(:"403")
+  end
+end
+```
+
+O `TaskFlowWeb.ChangesetJSON` é gerado pelo Phoenix e já sabe transformar os erros de um
+changeset no formato `{"errors": {"campo": ["mensagem"]}}`. O `ErrorJSON` gerado responde **404**
+com `"Not Found"` em inglês; como as outras respostas de erro do TaskFlow estão em português
+(`"Não autorizado"`, `"Acesso negado"`), vamos sobrescrever **404** e adicionar **403** no
+`ErrorJSON` para manter o idioma coerente:
+
+```elixir
+# lib/task_flow_web/controllers/error_json.ex (adicione/ajuste)
+def render("404.json", _assigns) do
+  %{errors: %{detail: "Não encontrado"}}
+end
+
+def render("403.json", _assigns) do
+  %{errors: %{detail: "Acesso negado"}}
+end
+```
+
+:::tip[Vindo de POO]
+Isto é o equivalente funcional de um `@ControllerAdvice` com `@ExceptionHandler` no Spring,
+ou de um `rescue_from` no Rails: um ponto único que converte falhas em respostas. A diferença
+é que aqui **não usamos exceções** para o fluxo normal de erro — a action **devolve** uma
+tupla `{:error, _}` como valor, e o `FallbackController.call/2` casa por **pattern matching**
+no formato dela. Erro é dado, não desvio de controle.
+:::
+
+## 📖 O controller de Project
+
+Agora o controller fica enxuto. Cada action chama o contexto, escopado pelo
+`current_user`, e devolve tuplas que o fallback resolve. Repare no `action_fallback` no
+topo: ele liga este controller ao `FallbackController`.
+
+Crie `lib/task_flow_web/controllers/api/project_controller.ex`:
+
+```elixir
+# lib/task_flow_web/controllers/api/project_controller.ex
+defmodule TaskFlowWeb.Api.ProjectController do
+  use TaskFlowWeb, :controller
+
+  alias TaskFlow.Projects
+  alias TaskFlow.Projects.Project
+
+  action_fallback TaskFlowWeb.FallbackController
+
+  # GET /api/projects
+  def index(conn, _params) do
+    user = conn.assigns.current_user
+    projects = Projects.list_projects(user)
+    render(conn, :index, projects: projects)
+  end
+
+  # GET /api/projects/:id
+  def show(conn, %{"id" => id}) do
+    user = conn.assigns.current_user
+
+    with {:ok, project} <- fetch_project(user, id) do
+      render(conn, :show, project: project)
+    end
+  end
+
+  # POST /api/projects
+  def create(conn, %{"project" => project_params}) do
+    user = conn.assigns.current_user
+
+    with {:ok, %Project{} = project} <- Projects.create_project(user, project_params) do
+      conn
+      |> put_status(:created)
+      |> put_resp_header("location", ~p"/api/projects/#{project}")
+      |> render(:show, project: project)
+    end
+  end
+
+  # PATCH /api/projects/:id
+  def update(conn, %{"id" => id, "project" => project_params}) do
+    user = conn.assigns.current_user
+
+    with {:ok, project} <- fetch_project(user, id),
+         {:ok, %Project{} = project} <- Projects.update_project(project, project_params) do
+      render(conn, :show, project: project)
+    end
+  end
+
+  # get_project!/2 levanta 404 automaticamente, mas na API preferimos a tupla
+  # {:error, :not_found} para o fallback responder JSON de forma uniforme.
+  defp fetch_project(user, id) do
+    {:ok, Projects.get_project!(user, id)}
+  rescue
+    Ecto.NoResultsError -> {:error, :not_found}
+  end
+end
+```
+
+Pontos a observar:
+
+- **Todas** as actions partem de `conn.assigns.current_user` — o plug garantiu que ele
+  existe. O contexto recebe o usuário e **escopa** a consulta: `list_projects(user)` só
+  traz os projetos daquele dono.
+- O `with` brilha aqui: na action `update`, **primeiro** busca o projeto, **depois**
+  atualiza. Se a busca falhar (`{:error, :not_found}`) ou a atualização gerar um changeset
+  inválido (`{:error, changeset}`), o `with` **interrompe** e devolve a tupla — que o
+  `action_fallback` traduz em 404 ou 422, sem nenhum `case` no controller.
+- `~p"/api/projects/#{project}"` é a **rota verificada** (sigil `~p`), checada em tempo de
+  compilação. Se a rota não existir, o build avisa.
+
+## 📖 Os módulos JSON
+
+No Phoenix 1.7+, quem decide o **formato** da resposta é um módulo `...JSON` de funções
+puras: recebe as assigns e devolve mapas que o Phoenix serializa. Crie
+`lib/task_flow_web/controllers/api/project_json.ex`:
+
+```elixir
+# lib/task_flow_web/controllers/api/project_json.ex
+defmodule TaskFlowWeb.Api.ProjectJSON do
+  alias TaskFlow.Projects.Project
+
+  @doc "Renderiza uma lista de projetos."
+  def index(%{projects: projects}) do
+    %{data: for(project <- projects, do: data(project))}
+  end
+
+  @doc "Renderiza um único projeto."
+  def show(%{project: project}) do
+    %{data: data(project)}
+  end
+
+  @doc "Forma de um projeto no JSON. É o único lugar que decide os campos expostos."
+  def data(%Project{} = project) do
+    %{
+      id: project.id,
+      title: project.title,
+      description: project.description,
+      user_id: project.user_id
+    }
+  end
+end
+```
+
+E o de tarefas, em `lib/task_flow_web/controllers/api/task_json.ex`. Ele reaproveita o
+`ProjectJSON.data/1` quando a tarefa traz o projeto pré-carregado:
+
+```elixir
+# lib/task_flow_web/controllers/api/task_json.ex
+defmodule TaskFlowWeb.Api.TaskJSON do
+  alias TaskFlow.Projects.Task
+
+  def index(%{tasks: tasks}) do
+    %{data: for(task <- tasks, do: data(task))}
+  end
+
+  def show(%{task: task}) do
+    %{data: data(task)}
+  end
+
+  def data(%Task{} = task) do
+    %{
+      id: task.id,
+      title: task.title,
+      status: task.status,
+      due_date: task.due_date,
+      position: task.position,
+      project_id: task.project_id
+    }
+  end
+end
+```
+
+Repare que `status` sai como o átomo do `Ecto.Enum` (`:todo`, `:doing`, `:done`) — o
+serializador JSON do Phoenix o converte para a string `"todo"` automaticamente. O cliente
+recebe `"status": "todo"`.
+
+## 📖 O controller de Task
+
+O controller de tarefas segue o mesmo desenho. A diferença é que `index` e `create` partem
+do **projeto** (vêm da rota aninhada, com `project_id`), enquanto `show` e `update` partem
+da **tarefa**. Crie `lib/task_flow_web/controllers/api/task_controller.ex`:
+
+```elixir
+# lib/task_flow_web/controllers/api/task_controller.ex
+defmodule TaskFlowWeb.Api.TaskController do
+  use TaskFlowWeb, :controller
+
+  alias TaskFlow.Projects
+  alias TaskFlow.Projects.Task
+
+  action_fallback TaskFlowWeb.FallbackController
+
+  # GET /api/projects/:project_id/tasks
+  def index(conn, %{"project_id" => project_id}) do
+    user = conn.assigns.current_user
+
+    with {:ok, project} <- fetch_project(user, project_id) do
+      tasks = Projects.list_tasks(project)
+      render(conn, :index, tasks: tasks)
+    end
+  end
+
+  # POST /api/projects/:project_id/tasks
+  def create(conn, %{"project_id" => project_id, "task" => task_params}) do
+    user = conn.assigns.current_user
+
+    with {:ok, project} <- fetch_project(user, project_id),
+         {:ok, %Task{} = task} <- Projects.create_task(project, task_params) do
+      conn
+      |> put_status(:created)
+      |> put_resp_header("location", ~p"/api/tasks/#{task}")
+      |> render(:show, task: task)
+    end
+  end
+
+  # GET /api/tasks/:id
+  def show(conn, %{"id" => id}) do
+    user = conn.assigns.current_user
+
+    with {:ok, task} <- fetch_task(user, id) do
+      render(conn, :show, task: task)
+    end
+  end
+
+  # PATCH /api/tasks/:id
+  def update(conn, %{"id" => id, "task" => %{"status" => status}}) do
+    user = conn.assigns.current_user
+
+    with {:ok, task} <- fetch_task(user, id),
+         {:ok, %Task{} = task} <- Projects.update_task_status(task, status) do
+      render(conn, :show, task: task)
+    end
+  end
+
+  defp fetch_project(user, id) do
+    {:ok, Projects.get_project!(user, id)}
+  rescue
+    Ecto.NoResultsError -> {:error, :not_found}
+  end
+
+  # get_task!/2 já é escopado por usuário (faz join com o projeto e filtra por
+  # project.user_id), então uma tarefa de outro dono levanta Ecto.NoResultsError —
+  # que convertemos no mesmo {:error, :not_found} para o fallback responder JSON.
+  defp fetch_task(user, id) do
+    {:ok, Projects.get_task!(user, id)}
+  rescue
+    Ecto.NoResultsError -> {:error, :not_found}
+  end
+end
+```
+
+A action `update` casa **diretamente** no padrão `%{"status" => status}` dos params — só
+aceitamos mudança de status nesta rota, espelhando a função `update_task_status/2` do
+contexto. Qualquer outro corpo não casa e o Phoenix devolve um erro de match — bem
+explícito sobre o que a API aceita. O contexto valida que `status` está em
+`[:todo, :doing, :done]` (é um `Ecto.Enum`), devolvendo `{:error, changeset}` se vier um
+valor inválido — e o fallback transforma isso no 422.
+
+:::tip[Vindo de POO]
+O `fetch_task/2` usa `rescue` para converter a exceção `Ecto.NoResultsError` (que
+`get_task!/2` levanta) numa tupla `{:error, :not_found}`. Assim como `get_project!/2`, a
+função `get_task!/2` do contexto **já é escopada por usuário** — ela faz `join` com o projeto e
+filtra por `project.user_id`, então uma tarefa de outro dono levanta o **mesmo** 404 de uma
+tarefa inexistente, sem que o controller precise comparar ids na mão. Vindo de Java, a tentação é
+deixar a exceção "subir" e ser tratada num handler global — e o Phoenix até faria isso, devolvendo
+um 404 HTML. Mas numa **API JSON** queremos um corpo JSON consistente, então capturamos cedo
+e devolvemos um **valor**, deixando o `FallbackController` decidir a forma. Exceção vira dado
+na fronteira da camada web.
+:::
+
+## 🛠️ Na prática: exercitando a API
+
+Suba o servidor e gere um token. No `iex -S mix phx.server`, pegue um usuário e assine:
+
+```elixir
+iex> user = TaskFlow.Accounts.get_user_by_email("ana@example.com")
+iex> token = TaskFlow.Accounts.generate_api_token(user)
+"SFMyNTY.g2gDYQFuBgD..."
+```
+
+Exporte o token para reaproveitar nos `curl`:
+
+```bash
+export TOKEN="SFMyNTY.g2gDYQFuBgD..."
+```
+
+**Sem** o token, a API barra com 401:
+
+```bash
+curl -i http://localhost:4000/api/projects
+```
+
+```http
+HTTP/1.1 401 Unauthorized
+content-type: application/json
+
+{"errors":{"detail":"Não autorizado"}}
+```
+
+**Com** o token, liste os projetos do usuário:
+
+```bash
+curl http://localhost:4000/api/projects \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+```json
+{"data":[{"id":1,"title":"Lançar o app","description":"MVP do TaskFlow","user_id":1}]}
+```
+
+Crie um projeto com `POST`:
+
+```bash
+curl -i -X POST http://localhost:4000/api/projects \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"project": {"title": "Site institucional", "description": "Landing page"}}'
+```
+
+```http
+HTTP/1.1 201 Created
+location: /api/projects/2
+content-type: application/json
+
+{"data":{"id":2,"title":"Site institucional","description":"Landing page","user_id":1}}
+```
+
+Crie uma tarefa dentro do projeto 2 (rota aninhada):
+
+```bash
+curl -X POST http://localhost:4000/api/projects/2/tasks \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"task": {"title": "Escrever o copy", "due_date": "2026-06-30"}}'
+```
+
+```json
+{"data":{"id":7,"title":"Escrever o copy","status":"todo","due_date":"2026-06-30","position":null,"project_id":2}}
+```
+
+Mova a tarefa para "doing" com `PATCH`:
+
+```bash
+curl -X PATCH http://localhost:4000/api/tasks/7 \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"task": {"status": "doing"}}'
+```
+
+```json
+{"data":{"id":7,"title":"Escrever o copy","status":"doing","due_date":"2026-06-30","position":null,"project_id":2}}
+```
+
+Agora veja o **422** quando o changeset é inválido (título em branco):
+
+```bash
+curl -i -X POST http://localhost:4000/api/projects \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"project": {"description": "sem título"}}'
+```
+
+```http
+HTTP/1.1 422 Unprocessable Entity
+content-type: application/json
+
+{"errors":{"title":["can't be blank"]}}
+```
+
+E o **404** quando o projeto não existe ou não é do usuário (o escopo por dono protege os
+dados de outros usuários):
+
+```bash
+curl -i http://localhost:4000/api/projects/999 \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+```http
+HTTP/1.1 404 Not Found
+content-type: application/json
+
+{"errors":{"detail":"Não encontrado"}}
+```
+
+O mesmo contexto, as mesmas validações que servem a web, agora respondem em JSON. O
+controller só **traduziu** entre HTTP e `TaskFlow.Projects`.
+
+## ⚠️ Armadilhas
+
+:::warning
+**Esquecer o `halt/1` no plug.** Se o `ApiAuth` responde 401 mas **não** chama `halt/1`, o
+Plug continua o pipeline e o controller roda mesmo assim — provavelmente estourando em
+`conn.assigns.current_user` (que seria `nil`). Sempre encerre a conexão barrada com `halt/1`.
+:::
+
+Outros tropeços frequentes:
+
+- **Tratar o token como segredo de longo prazo.** O `Phoenix.Token` assina e **expira**
+  (aqui, 30 dias via `max_age`), mas não é revogável: se vazar, vale até expirar. Para
+  tokens revogáveis (logout server-side), guarde-os numa tabela, como o `phx.gen.auth`
+  faz com os tokens de sessão. Para a API interna do TaskFlow, o token assinado basta.
+- **Acessar o `Repo` no controller.** A tentação volta na API. Mantenha a fronteira: o
+  controller chama `Projects.list_tasks(project)`, nunca `Repo.all(...)`. A regra mora no
+  contexto, como em [Phoenix — fundamentos](/docs/phoenix-fundamentos).
+- **Confiar no `user_id` que veio no corpo.** Nunca aceite o dono do projeto a partir do
+  JSON do cliente — ele poderia criar projetos "em nome" de outro usuário. O dono vem
+  **sempre** do `current_user` da `conn`, e `create_project(user, attrs)` o associa.
+- **Não registrar o `action_fallback`.** Sem `action_fallback TaskFlowWeb.FallbackController`
+  no topo do controller, uma action que **retorna** `{:error, changeset}` (em vez de
+  renderizar) faz o Phoenix reclamar que a action não devolveu uma `conn`. O fallback é o
+  que permite esse estilo enxuto com `with`.
+- **Colocar `protect_from_forgery` no pipeline `:api`.** CSRF é proteção de **navegador**
+  (depende de sessão e formulário). Uma API com token Bearer não usa sessão; manter o
+  pipeline `:api` enxuto é o correto.
+
+## 🧩 Desafios
+
+Estenda a API REST do TaskFlow — cada desafio é uma fatia real que falta.
+
+**1. 🟢 Delete de projeto.** Adicione a action `delete` ao `Api.ProjectController` e a rota
+correspondente (`only: [..., :delete]`). Reuse `delete_project/1` do contexto e devolva
+**204 No Content** com `send_resp(conn, :no_content, "")`. Lembre de buscar o projeto
+escopado pelo usuário antes de apagar.
+
+**2. 🟡 Comentários via API.** Exponha `POST /api/tasks/:task_id/comments` que chame
+`add_comment(task, user, attrs)`. Crie o `Api.CommentController`, o `CommentJSON` e aninhe a
+rota sob tasks. O autor do comentário deve vir do `current_user`, nunca do corpo.
+
+**3. 🟡 Endpoint de login que devolve token.** Crie `POST /api/auth/token` (fora do pipeline
+autenticado) que recebe email e senha, valida com
+`Accounts.get_user_by_email_and_password/2` e devolve `{"token": "..."}` via
+`generate_api_token/1`. Assim o cliente obtém o Bearer sem precisar do `iex`.
+
+**4. 🔴 Paginação e filtro por status.** Faça `GET /api/projects/:project_id/tasks` aceitar
+`?status=doing` e `?page=2`. Adicione a query no contexto (`list_tasks/2` com filtros, usando
+`where` e `limit`/`offset`) e leia os params no controller, com valores padrão.
+
+## 📎 Resumo
+
+- A **API REST** do TaskFlow vive no escopo `/api`, com um pipeline `:api` que **autentica
+  por token Bearer** antes de chegar ao controller.
+- O plug **`ApiAuth`** lê o header `Authorization`, valida o token com
+  `Accounts.fetch_user_by_api_token/1` (assinado por `Phoenix.Token`) e põe o
+  `current_user` na `conn` — ou responde **401** e dá `halt/1`.
+- Os controllers `Api.ProjectController` e `Api.TaskController` são **finos**: cada action
+  parte do `current_user`, chama o contexto `TaskFlow.Projects` (**nunca** o `Repo`) e
+  devolve tuplas, usando `with` para o caminho feliz.
+- O **`action_fallback TaskFlowWeb.FallbackController`** centraliza os erros: **422** para
+  changeset inválido (via `ChangesetJSON`), **404** para recurso ausente/fora do escopo, **403**
+  para acesso negado.
+- Os módulos **`ProjectJSON`/`TaskJSON`** descrevem explicitamente a resposta — uma função
+  `data/1` decide cada campo exposto, sem serialização mágica.
+- O **mesmo contexto e os mesmos changesets** que servem a web agora respondem em JSON: a API
+  só traduz entre HTTP e o domínio.
+
+## ➡️ Próximos passos
+
+Temos a porta REST aberta para integrações e clientes externos. Mas um humano quer uma
+interface **viva**, reativa, sem recarregar a página a cada clique. No próximo capítulo
+montamos o **quadro de tarefas** do TaskFlow em LiveView — arrastando cartões entre `todo`,
+`doing` e `done`, com o estado no servidor e atualização em tempo real, reaproveitando o
+mesmíssimo contexto `TaskFlow.Projects`.
+
+👉 [Interface LiveView](./interface-liveview)

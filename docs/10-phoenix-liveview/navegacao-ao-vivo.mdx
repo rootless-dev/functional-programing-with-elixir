@@ -1,0 +1,529 @@
+---
+sidebar_position: 8
+title: "Navegação ao vivo"
+description: "handle_params, live_action, push_patch vs push_navigate e os links patch e navigate: estado na URL sem recarregar."
+---
+
+# Navegação ao vivo
+
+Você já sabe montar uma tela viva, reagir a eventos e exibir listas com streams. Falta a
+**outra metade** de qualquer aplicação real: **navegar**. Trocar de aba, aplicar um filtro que
+fica na URL, paginar, abrir um modal de "novo" ou "editar" — tudo isso sem recarregar a página
+e, idealmente, **sem desmontar** o processo do LiveView. No Phoenix 1.7+ essa é uma peça
+**central**, e é o que faz o CRUD gerado pelo `mix phx.gen.live` funcionar. Vamos entender o
+mecanismo por dentro.
+
+## 🎯 O que você vai aprender
+
+- O callback **`handle_params/3`** e o **`live_action`** — como a _action_ da rota `live`
+  chega ao seu LiveView.
+- Como guardar **estado na URL** (filtros, abas, paginação) para que ele sobreviva a um
+  _reload_ e seja compartilhável por link.
+- A diferença entre **`push_patch`** (fica na **mesma** LiveView, muda a URL e re-roda
+  `handle_params`) e **`push_navigate`** (desmonta e monta **outra** LiveView).
+- Os componentes de link **`<.link patch={~p"..."}>`** e **`<.link navigate={~p"..."}>`**.
+- O padrão de **modal de `new`/`edit`** dos geradores, baseado em `live_action`.
+
+## 📖 Por que existe uma navegação "ao vivo"
+
+Um LiveView é um **processo** com estado. Se cada troca de tela disparasse uma navegação HTTP
+comum, esse processo morreria e nasceria outro a cada clique — perderíamos o estado, a conexão
+WebSocket e o ganho todo. A navegação ao vivo resolve isso com dois movimentos:
+
+- **`patch`** — você quer continuar na **mesma** LiveView, só mudando **parâmetros** (um
+  filtro, a aba ativa, a página). O processo **sobrevive**; só a URL e os params mudam.
+- **`navigate`** — você quer ir para **outra** LiveView. O processo atual é desmontado e o
+  novo é montado, mas **sem recarregar a página inteira** (a conexão WebSocket é reaproveitada,
+  o JavaScript não baixa de novo). É mais rápido que um `redirect` HTTP tradicional.
+
+:::tip[Vindo de POO/SPA]
+Se você vem de uma SPA com **client-side routing** (React Router, Vue Router), o modelo é
+familiar: a URL muda, mas a página não recarrega; um _router_ decide qual componente montar.
+A diferença é **onde** isso roda. No React Router, o roteamento acontece no **navegador**, em
+JavaScript, lendo a URL e trocando componentes no cliente. No LiveView, a URL viaja até o
+**servidor**: o `patch` re-executa `handle_params/3` no processo que já existe; o `navigate`
+manda o servidor montar outra LiveView. O `<.link navigate>` é o primo do `<Link>` do React
+Router; o `<.link patch>` é o caso especial de "mesma rota, params diferentes". Você não
+escreve o _router_ do cliente — ele já vem pronto.
+:::
+
+## 📖 `live_action`: a _action_ da rota
+
+Quando você registra uma rota `live`, pode dar a ela uma **action** (um átomo) como terceiro
+argumento. Lembre das rotas que o `mix phx.gen.live` imprime:
+
+```elixir
+# lib/meu_app_web/router.ex
+scope "/", MeuAppWeb do
+  pipe_through :browser
+
+  live "/produtos", ProdutoLive.Index, :index
+  live "/produtos/novo", ProdutoLive.Index, :new
+  live "/produtos/:id/editar", ProdutoLive.Index, :edit
+  live "/produtos/:id", ProdutoLive.Show, :show
+end
+```
+
+Repare que **três rotas diferentes** (`:index`, `:new`, `:edit`) apontam para o **mesmo**
+LiveView (`ProdutoLive.Index`). Como o LiveView sabe qual delas o usuário acessou? Pela
+action: o Phoenix coloca esse átomo no assign **`@live_action`**. Dentro do LiveView, você lê
+`socket.assigns.live_action` (ou `@live_action` no HEEx) para decidir o que mostrar.
+
+```elixir
+def render(assigns) do
+  ~H"""
+  <h1>Produtos</h1>
+
+  <%!-- Mostra o modal só quando a action é :new ou :edit --%>
+  <div :if={@live_action in [:new, :edit]} class="modal">
+    <.form for={@form} phx-submit="save">
+      <.input field={@form[:nome]} label="Nome" />
+      <.button>Salvar</.button>
+    </.form>
+  </div>
+
+  <ul id="produtos" phx-update="stream">
+    <li :for={{dom_id, produto} <- @streams.produtos} id={dom_id}>{produto.nome}</li>
+  </ul>
+  """
+end
+```
+
+A mesma LiveView lista os produtos **e** mostra o formulário de criar/editar — quem decide é a
+`live_action`. É exatamente esse padrão que o gerador usa.
+
+## 📖 `handle_params/3`: reagindo à URL
+
+Toda vez que a **URL muda dentro da mesma LiveView** — seja na carga inicial, seja depois de um
+`push_patch` ou de um `<.link patch>` —, o LiveView chama o callback **`handle_params/3`**. Ele
+recebe os **params da URL**, a **URI** completa e o **socket**, e devolve `{:noreply, socket}`,
+como os outros callbacks:
+
+```elixir
+def handle_params(params, _uri, socket) do
+  {:noreply, apply_action(socket, socket.assigns.live_action, params)}
+end
+
+# Uma cláusula privada por action, casando pelo átomo:
+defp apply_action(socket, :index, _params) do
+  assign(socket, :produto, nil)
+end
+
+defp apply_action(socket, :new, _params) do
+  socket
+  |> assign(:produto, %Produto{})
+  |> assign(:form, to_form(Catalogo.change_produto(%Produto{})))
+end
+
+defp apply_action(socket, :edit, %{"id" => id}) do
+  produto = Catalogo.get_produto!(id)
+
+  socket
+  |> assign(:produto, produto)
+  |> assign(:form, to_form(Catalogo.change_produto(produto)))
+end
+```
+
+Três pontos importantes:
+
+- **`handle_params/3` roda depois do `mount/3`** na carga inicial, e **de novo** a cada
+  `patch`. O `mount` prepara o que é comum à tela (a lista no stream); o `handle_params` prepara
+  o que depende dos **params/action** (qual produto editar, qual filtro aplicar).
+- O padrão idiomático é uma função privada **`apply_action/3`** com uma cláusula por
+  `live_action`. É só pattern matching no átomo — o mesmo estilo do `handle_event`.
+- Como o `handle_params` re-roda a cada mudança de URL, **o estado fica "amarrado" à URL**: a
+  página atual, o filtro selecionado, o id sendo editado. Recarregar a página reconstrói o mesmo
+  estado, porque ele vem dos params.
+
+:::note
+Se a tela **não** muda de estado pela URL (um contador simples, por exemplo), você não precisa
+de `handle_params/3` — ele é opcional. Ele só ganha importância quando há **estado na URL**:
+filtros, abas, paginação, ou o par `new`/`edit` dos geradores.
+:::
+
+## 📖 `push_patch` vs `push_navigate`: a distinção que você precisa gravar
+
+Esta é a parte mais importante da lição. As duas funções mudam a URL do navegador sem um
+_reload_ completo, mas fazem coisas **opostas** com o processo do LiveView:
+
+| | `push_patch` | `push_navigate` |
+|---|---|---|
+| Processo do LiveView | **continua o mesmo** | **desmonta** o atual, **monta** outro |
+| Roda `mount/3`? | **não** | **sim** (no LiveView de destino) |
+| Roda `handle_params/3`? | **sim** | sim (no destino, após o mount) |
+| Quando usar | mesma tela, params diferentes | ir para **outra** LiveView |
+| Estado em assigns | **preservado** | recomeça do zero |
+
+**`push_patch`** é para "fiquei na mesma tela, só mudei o filtro/aba/página". O processo vive,
+os assigns continuam, e só o `handle_params/3` roda de novo com os novos params:
+
+```elixir
+def handle_event("filtrar", %{"status" => status}, socket) do
+  # Muda a URL e re-roda handle_params na MESMA LiveView.
+  {:noreply, push_patch(socket, to: ~p"/produtos?status=#{status}")}
+end
+```
+
+**`push_navigate`** é para "vou para outra tela viva". O processo atual termina, o de destino
+roda `mount/3` do zero. Você já viu isso no fim do submit de um formulário:
+
+```elixir
+def handle_event("save", %{"produto" => params}, socket) do
+  case Catalogo.create_produto(params) do
+    {:ok, produto} ->
+      {:noreply,
+       socket
+       |> put_flash(:info, "Produto criado!")
+       # Vai para OUTRA LiveView (a de detalhe), montando-a do zero.
+       |> push_navigate(to: ~p"/produtos/#{produto.id}")}
+
+    {:error, %Ecto.Changeset{} = changeset} ->
+      {:noreply, assign(socket, form: to_form(changeset))}
+  end
+end
+```
+
+:::warning
+A regra de ouro: **`patch` para a mesma LiveView; `navigate` para outra.** Se você usar
+`push_patch` para ir a uma rota servida por **outro** módulo LiveView, o Phoenix levanta um
+erro — `patch` pressupõe que o módulo de destino é o **mesmo** do atual. Na dúvida, pergunte:
+"é a mesma tela com outros params, ou uma tela diferente?".
+:::
+
+E há ainda o **`redirect/2`**, que faz uma navegação HTTP **completa** (recarrega a página,
+baixa o JavaScript de novo). Use-o só quando precisar **sair** do mundo LiveView — por exemplo,
+para uma rota de controller comum ou um site externo. Entre LiveViews, prefira
+`push_navigate`, que é mais rápido.
+
+## 📖 Os links: `<.link patch>` e `<.link navigate>`
+
+Nem toda navegação parte de um `handle_event`. Muitas vezes você quer um **link** na tela. O
+_core component_ `<.link>` faz os dois tipos:
+
+```heex
+<%!-- patch: mesma LiveView, troca params, re-roda handle_params --%>
+<.link patch={~p"/produtos?status=ativos"}>Ativos</.link>
+<.link patch={~p"/produtos?status=inativos"}>Inativos</.link>
+
+<%!-- navigate: vai para OUTRA LiveView, sem reload completo --%>
+<.link navigate={~p"/produtos/#{produto.id}"}>Ver detalhe</.link>
+
+<%!-- href: navegação HTTP comum (sai do LiveView, recarrega a página) --%>
+<.link href={~p"/sobre"}>Sobre</.link>
+```
+
+A correspondência é direta:
+
+- `<.link patch={...}>` ↔ `push_patch` (mesma LiveView).
+- `<.link navigate={...}>` ↔ `push_navigate` (outra LiveView).
+- `<.link href={...}>` ↔ `redirect` (navegação HTTP completa).
+
+Sempre use o sigil **`~p`** (rotas verificadas) no `patch`/`navigate`/`href`: o compilador
+**avisa** se a rota não existir, e adeus links quebrados por digitação.
+
+:::note
+Em código mais antigo você verá os componentes `<.live_patch>` e `<.live_redirect>`. Eles foram
+**unificados** no `<.link>` com `patch={...}` e `navigate={...}` desde o Phoenix 1.6/LiveView
+0.18. Hoje o idiomático é o `<.link>`; trate `live_patch`/`live_redirect` como legado.
+:::
+
+## 📖 Estado na URL: filtros, abas e paginação
+
+O grande benefício do `patch` + `handle_params` é poder colocar **estado na URL**. Pense num
+filtro de produtos: em vez de guardar o filtro só num assign (que some ao recarregar), você o
+coloca na _query string_. Aí o estado vira **compartilhável** (mandar o link já abre filtrado),
+**marcável** (o botão "voltar" do navegador funciona) e **durável** (um _reload_ mantém o
+filtro).
+
+```elixir
+# A URL ?status=ativos chega como params em handle_params.
+def handle_params(params, _uri, socket) do
+  status = params["status"] || "todos"
+  produtos = Catalogo.listar(status: status)
+
+  socket =
+    socket
+    |> assign(:status_atual, status)
+    |> stream(:produtos, produtos, reset: true)
+
+  {:noreply, socket}
+end
+```
+
+```heex
+<nav class="flex gap-3">
+  <.link patch={~p"/produtos?status=todos"} class={@status_atual == "todos" && "font-bold"}>
+    Todos
+  </.link>
+  <.link patch={~p"/produtos?status=ativos"} class={@status_atual == "ativos" && "font-bold"}>
+    Ativos
+  </.link>
+  <.link patch={~p"/produtos?status=inativos"} class={@status_atual == "inativos" && "font-bold"}>
+    Inativos
+  </.link>
+</nav>
+```
+
+Clicar num link de filtro faz um `patch`: a URL muda, `handle_params` re-roda, busca a lista
+filtrada e reseta o stream. O processo **não** morre, e o usuário pode copiar a URL para mandar
+a alguém o mesmo filtro.
+
+:::tip[Vindo de POO/SPA]
+Numa SPA você provavelmente já fez isso "na mão": ler `useSearchParams`, sincronizar com um
+`useState`, atualizar a URL com `setSearchParams`, e cuidar para o estado e a URL não saírem de
+sincronia. No LiveView, a URL **é** a fonte: o `patch` muda a URL e o `handle_params` lê os
+params — não há um segundo estado para manter em dia.
+:::
+
+## 📖 O padrão de modal `new`/`edit` dos geradores
+
+Agora junte as peças e você reconhece o CRUD gerado pelo `mix phx.gen.live`. As rotas `:new` e
+`:edit` apontam para o **mesmo** `Index`; um `<.link patch>` abre o modal; o `handle_params`
+prepara o formulário conforme a action; o submit faz `push_patch` de volta para `:index`.
+
+```heex
+<.link patch={~p"/produtos/novo"}>
+  <.button>Novo produto</.button>
+</.link>
+
+<ul id="produtos" phx-update="stream">
+  <li :for={{dom_id, produto} <- @streams.produtos} id={dom_id}>
+    {produto.nome}
+    <.link patch={~p"/produtos/#{produto.id}/editar"}>editar</.link>
+  </li>
+</ul>
+
+<%!-- O modal aparece quando a action é :new ou :edit --%>
+<.modal :if={@live_action in [:new, :edit]} id="produto-modal" show on_cancel={JS.patch(~p"/produtos")}>
+  <.form for={@form} phx-change="validate" phx-submit="save">
+    <.input field={@form[:nome]} type="text" label="Nome" />
+    <.button phx-disable-with="Salvando...">Salvar</.button>
+  </.form>
+</.modal>
+```
+
+```elixir
+def handle_params(params, _uri, socket) do
+  {:noreply, apply_action(socket, socket.assigns.live_action, params)}
+end
+
+defp apply_action(socket, :index, _params) do
+  assign(socket, :produto, nil)
+end
+
+defp apply_action(socket, :new, _params) do
+  socket
+  |> assign(:produto, %Produto{})
+  |> assign(:form, to_form(Catalogo.change_produto(%Produto{})))
+end
+
+defp apply_action(socket, :edit, %{"id" => id}) do
+  produto = Catalogo.get_produto!(id)
+
+  socket
+  |> assign(:produto, produto)
+  |> assign(:form, to_form(Catalogo.change_produto(produto)))
+end
+
+def handle_event("save", %{"produto" => params}, socket) do
+  case Catalogo.create_produto(params) do
+    {:ok, produto} ->
+      socket =
+        socket
+        |> stream_insert(:produtos, produto, at: 0)
+        |> put_flash(:info, "Produto criado!")
+        # Volta para :index na MESMA LiveView (fecha o modal).
+        |> push_patch(to: ~p"/produtos")
+
+      {:noreply, socket}
+
+    {:error, %Ecto.Changeset{} = changeset} ->
+      {:noreply, assign(socket, :form, to_form(changeset))}
+  end
+end
+```
+
+Repare no fluxo completo: o `<.link patch={~p"/produtos/novo"}>` muda a URL → `handle_params`
+roda com `live_action == :new` → `apply_action` prepara um form vazio → o `:if` no `<.modal>`
+faz o modal aparecer → ao salvar, `push_patch(to: ~p"/produtos")` volta para `:index` e o modal
+some. **Tudo na mesma LiveView**, sem nunca recarregar a página. Quando você abrir o código que
+o gerador escreve, é exatamente esse desenho que vai encontrar.
+
+:::note
+O `<.modal>` usado acima é um _core component_ que o `mix phx.new` gera em
+`core_components.ex`. O `JS.patch(~p"/produtos")` no `on_cancel` é um **comando JS** que faz o
+`patch` direto no cliente quando o usuário fecha o modal — uma forma de disparar um `patch` sem
+passar por um `handle_event`.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Usar `push_patch`/`<.link patch>` para ir a outra LiveView.** O `patch` só funciona para a
+**mesma** LiveView (mesmo módulo). Se a rota de destino é servida por outro módulo, use
+`push_navigate`/`<.link navigate>`. Tentar dar `patch` para outro módulo levanta um erro em
+runtime.
+:::
+
+Outros tropeços frequentes:
+
+- **Esperar que `mount/3` rode num `patch`.** Ele **não** roda — só `handle_params/3`. Se você
+  colocou no `mount` algo que depende dos params (qual id editar), mova para o `handle_params`,
+  ou aquilo nunca se atualizará ao trocar de filtro/aba.
+- **Esquecer o `handle_params/3` quando há `live_action`.** Se três rotas (`:index`, `:new`,
+  `:edit`) caem no mesmo LiveView mas você não trata a `live_action`, todas mostram a **mesma**
+  tela. É o `handle_params` (ou um `:if={@live_action ...}` no render) que diferencia.
+- **Pôr estado de filtro/aba só num assign.** Some no _reload_ e não é compartilhável por link.
+  Se faz sentido na URL (filtro, página, aba), use `patch` + `handle_params` e deixe a URL ser a
+  fonte.
+- **Ler params como átomos.** Os params da URL chegam com chaves de **string**
+  (`params["status"]`, `%{"id" => id}`), nunca como átomos — mesma convenção de segurança dos
+  eventos.
+- **Confundir os três tipos de `<.link>`.** `patch` = mesma LiveView; `navigate` = outra
+  LiveView (sem reload completo); `href` = navegação HTTP comum (recarrega tudo). Trocar um pelo
+  outro muda completamente o que acontece com o processo.
+
+## ✏️ Exercícios
+
+Os trechos são **ilustrativos**: o foco é raciocinar sobre a navegação. Se tiver um projeto
+Phoenix à mão, um `mix phx.gen.live` gera justamente esse padrão para você inspecionar.
+
+**1. 🟢** Em uma frase para cada, diga o que faz: (a) `push_patch`, (b) `push_navigate`,
+(c) `redirect`. Para cada um, indique se o **processo** do LiveView atual sobrevive ou morre.
+
+**2. 🟢** Escreva o trecho HEEx com **dois** links de aba — "Resumo" e "Detalhes" — que mudam a
+URL para `~p"/conta?aba=resumo"` e `~p"/conta?aba=detalhes"` **sem** trocar de LiveView nem
+recarregar a página. Qual atributo do `<.link>` você usa?
+
+**3. 🟡** Um LiveView de listagem precisa, ao clicar em "ver", ir para a tela de **detalhe**
+(servida por **outro** módulo LiveView) em `~p"/itens/#{item.id}"`. Escreva o
+`handle_event("ver", %{"id" => id}, socket)` correspondente. Qual função de navegação é a
+correta aqui — e por quê **não** a outra?
+
+**4. 🟡** Escreva o `handle_params/3` de um LiveView de produtos que lê um filtro `"status"` da
+_query string_ (com `"todos"` como padrão), busca a lista com `Catalogo.listar(status: status)`,
+guarda o filtro no assign `:status_atual` e **reseta** o stream `:produtos`. Por que esse estado
+sobrevive a um _reload_?
+
+**5. 🔴** Você tem as rotas abaixo, todas no mesmo `ItemLive.Index`:
+
+```elixir
+live "/itens", ItemLive.Index, :index
+live "/itens/novo", ItemLive.Index, :new
+live "/itens/:id/editar", ItemLive.Index, :edit
+```
+
+Escreva o `handle_params/3` (delegando a um `apply_action/3` privado) que, para `:index`, não
+prepara nada; para `:new`, monta um form vazio em `:form`; e para `:edit`, carrega o item com
+`Catalogo.get_item!(id)` e monta o form a partir dele. Suponha que `Catalogo.change_item/1`
+existe.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+- **(a) `push_patch`** — muda a URL e re-roda `handle_params/3` na **mesma** LiveView; o
+  **processo sobrevive** (assigns preservados).
+- **(b) `push_navigate`** — desmonta a LiveView atual e **monta outra**, sem recarregar a página
+  inteira; o **processo atual morre** e o de destino roda `mount/3`.
+- **(c) `redirect`** — faz uma navegação HTTP **completa** (recarrega a página, baixa o JS de
+  novo); o **processo morre** e sai-se do mundo LiveView.
+
+**2.**
+
+```heex
+<.link patch={~p"/conta?aba=resumo"}>Resumo</.link>
+<.link patch={~p"/conta?aba=detalhes"}>Detalhes</.link>
+```
+
+Usamos `patch={...}`, porque queremos ficar na **mesma** LiveView mudando só os params (a aba).
+Cada clique re-roda o `handle_params/3`, que lê `params["aba"]`.
+
+**3.**
+
+```elixir
+def handle_event("ver", %{"id" => id}, socket) do
+  {:noreply, push_navigate(socket, to: ~p"/itens/#{id}")}
+end
+```
+
+É `push_navigate` porque a tela de detalhe é servida por **outro** módulo LiveView — `patch` só
+vale para a mesma LiveView e, aqui, levantaria erro. O `navigate` desmonta a listagem e monta o
+detalhe, mas sem o custo de um _reload_ HTTP completo.
+
+**4.**
+
+```elixir
+def handle_params(params, _uri, socket) do
+  status = params["status"] || "todos"
+  produtos = Catalogo.listar(status: status)
+
+  socket =
+    socket
+    |> assign(:status_atual, status)
+    |> stream(:produtos, produtos, reset: true)
+
+  {:noreply, socket}
+end
+```
+
+O estado sobrevive a um _reload_ porque ele mora na **URL** (na _query string_), não só num
+assign. Ao recarregar, o `handle_params/3` roda de novo, lê o mesmo `?status=...` e reconstrói
+exatamente o mesmo estado. Por isso o link é compartilhável e o botão "voltar" funciona.
+
+**5.**
+
+```elixir
+def handle_params(params, _uri, socket) do
+  {:noreply, apply_action(socket, socket.assigns.live_action, params)}
+end
+
+defp apply_action(socket, :index, _params) do
+  socket
+end
+
+defp apply_action(socket, :new, _params) do
+  assign(socket, :form, to_form(Catalogo.change_item(%Item{})))
+end
+
+defp apply_action(socket, :edit, %{"id" => id}) do
+  item = Catalogo.get_item!(id)
+  assign(socket, :form, to_form(Catalogo.change_item(item)))
+end
+```
+
+O `handle_params/3` delega para `apply_action/3`, que casa pela `live_action` (um átomo). Cada
+rota cai numa cláusula: `:index` não prepara nada, `:new` monta um form em branco, e `:edit`
+carrega o item da URL e monta o form a partir dele. O render usa `@live_action in [:new, :edit]`
+para decidir se mostra o modal.
+
+</details>
+
+## 📎 Resumo
+
+- A rota `live "/x", Modulo, :acao` registra uma **`live_action`**, que chega no assign
+  **`@live_action`** — é assim que **várias rotas** caem no **mesmo** LiveView (`:index`,
+  `:new`, `:edit`).
+- **`handle_params/3`** roda **depois do `mount`** e **a cada mudança de URL** dentro da mesma
+  LiveView (um `patch`). É onde você lê os params e a action — idiomaticamente, delegando a um
+  `apply_action/3` privado com uma cláusula por action.
+- **`push_patch`** fica na **mesma** LiveView (processo sobrevive, só `handle_params` re-roda);
+  **`push_navigate`** vai para **outra** LiveView (processo morre, o destino roda `mount`).
+  `redirect` é navegação HTTP completa (sai do LiveView).
+- Os links espelham isso: **`<.link patch={~p"..."}>`** (mesma LiveView),
+  **`<.link navigate={~p"..."}>`** (outra LiveView) e **`<.link href={~p"..."}>`** (HTTP comum).
+- Colocar **estado na URL** (filtros, abas, paginação) com `patch` + `handle_params` o torna
+  **compartilhável**, **marcável** e **durável** a _reloads_ — a URL vira a fonte da verdade.
+- O **modal de `new`/`edit`** dos geradores é só isso combinado: `<.link patch>` abre,
+  `handle_params` prepara o form pela action, e o submit faz `push_patch` de volta para
+  `:index`.
+
+## ➡️ Próximos passos
+
+Você já tem todas as peças do LiveView: estado, eventos, formulários, componentes, streams,
+uploads e **navegação ao vivo**. Está na hora de costurar tudo numa aplicação de verdade — vamos
+construir um quadro de tarefas ao vivo, com formulário reativo, streams e atualização em tempo
+real.
+
+👉 [Mini-projeto: quadro de tarefas ao vivo](./mini-projeto)

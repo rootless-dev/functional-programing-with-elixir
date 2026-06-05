@@ -1,0 +1,452 @@
+---
+sidebar_position: 2
+title: "Introdução ao Ecto"
+description: "O que é o Ecto, o Repo, os adapters e como conectar a um PostgreSQL."
+---
+
+# Introdução ao Ecto
+
+Chegou a hora de conversar com um banco de dados de verdade. Se você vem de POO, provavelmente
+já usou um **ORM** como o Hibernate ou o Entity Framework, e talvez espere algo parecido aqui.
+O Ecto é diferente — e, em alguns pontos, o oposto. Nesta lição vamos entender **o que** ele é,
+quais são suas **peças**, e fazer todo o **setup** para conectar a um PostgreSQL.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Ecto** e por que ele é um **toolkit**, não um ORM.
+- As quatro peças centrais: **Repo**, **Schema**, **Changeset** e **Query**, e o papel dos **adapters**.
+- Como **adicionar as dependências** (`ecto_sql` e `postgrex`) no `mix.exs`.
+- Como **definir um Repo**, **configurar** a conexão e **colocá-lo na árvore de supervisão**.
+- Os comandos `mix ecto.create` e `mix ecto.migrate` para preparar o banco.
+
+## 📖 Ecto não é um ORM — é um toolkit
+
+Um **ORM** (Object-Relational Mapper) tenta esconder o banco de dados atrás de objetos. Você
+mexe em objetos, e o framework decide, "magicamente", quando e como ir ao banco. Isso traz
+_lazy loading_, _proxies_, _dirty checking_ e um monte de comportamento implícito que acontece
+"pelas suas costas".
+
+O **Ecto** segue a filosofia oposta, que é a filosofia do Elixir inteiro: **tudo é explícito**.
+Ele é um conjunto de ferramentas (_toolkit_) para você **mapear**, **validar** e **consultar**
+dados — mas **você** decide exatamente quando o banco é tocado. Não existe carregamento
+preguiçoso surpresa, não existe proxy, não existe sessão escondida. Se o código não diz
+"vá ao banco agora", o banco não é tocado.
+
+Isso pode parecer mais trabalhoso no começo, mas é o que torna sistemas Elixir tão previsíveis:
+você sempre sabe, lendo o código, quando uma ida ao banco acontece.
+
+O Ecto se divide em quatro peças que você vai usar o tempo todo:
+
+- **Repo** — a sua **interface com o banco**. Toda consulta e toda escrita passam por funções
+  como `Repo.all`, `Repo.get`, `Repo.insert` e `Repo.update`. É a única peça que realmente
+  "fala" com o banco.
+- **Schema** — o mapeamento entre uma **tabela** e uma **struct** do Elixir. Veremos em detalhe
+  numa lição própria.
+- **Changeset** — a peça que **valida e transforma** dados antes de gravar (casting, validações,
+  restrições). É o coração da escrita segura no Ecto.
+- **Query** — a linguagem para **montar consultas** de forma componível, traduzida para SQL.
+
+E debaixo do Repo existe o **adapter**: o componente que sabe falar o "dialeto" de um banco
+específico. Para PostgreSQL, o adapter é o `Ecto.Adapters.Postgres`, que por sua vez usa o
+driver `postgrex` para abrir conexões TCP com o servidor.
+
+:::tip[Vindo de POO]
+No Hibernate ou no Entity Framework, você anota uma classe e, a partir daí, o framework
+gerencia uma _sessão_/_context_ que faz **lazy loading**: você acessa `pedido.getCliente()` e,
+sem você pedir, uma consulta dispara no banco. Relações vêm como **proxies**; alterações são
+rastreadas e gravadas em um `flush` implícito.
+
+No Ecto **nada disso acontece**. Um Schema é só uma **struct** de dados — sem proxy, sem
+comportamento escondido. Se você quer os dados associados, **você** chama `Repo.preload`
+explicitamente. Se você quer gravar, **você** chama `Repo.insert` ou `Repo.update`. Não há
+sessão mágica nem `flush` automático. O Ecto troca "conveniência mágica" por "controle e
+previsibilidade" — e, em produção, essa troca costuma valer muito a pena.
+:::
+
+## 📖 Passo 1: adicionar as dependências
+
+Vamos partir de um projeto Mix já existente (criado com `mix new meu_app --sup` — o `--sup`
+gera a árvore de supervisão que vamos usar mais à frente). Abra o `mix.exs` e adicione as duas
+dependências no `deps/0`:
+
+```elixir
+# mix.exs
+defmodule MeuApp.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :meu_app,
+      version: "0.1.0",
+      elixir: "~> 1.19",
+      start_permanent: Mix.env() == :prod,
+      deps: deps()
+    ]
+  end
+
+  def application do
+    [
+      extra_applications: [:logger],
+      mod: {MeuApp.Application, []}
+    ]
+  end
+
+  defp deps do
+    [
+      {:ecto_sql, "~> 3.12"},
+      {:postgrex, "~> 0.19"}
+    ]
+  end
+end
+```
+
+:::note[Versões das dependências]
+Usamos `{:ecto_sql, "~> 3.12"}` e `{:postgrex, "~> 0.19"}` em **todas** as lições deste módulo —
+é o mesmo projeto evoluindo do começo ao fim. Se você vir uma versão um pouco diferente em
+algum tutorial antigo, não tem problema: o `~>` (operador "pessimista") aceita correções de
+patch dentro da mesma família. O importante é manter as duas alinhadas no seu `mix.exs`.
+:::
+
+Por que **duas** dependências?
+
+- `ecto_sql` traz o Ecto em si **mais** a camada de bancos SQL (o `Ecto.Adapters.Postgres`,
+  as migrations, etc.). Ele depende do pacote `ecto`, então você ganha os dois.
+- `postgrex` é o **driver** PostgreSQL puro: quem realmente abre o socket e fala o protocolo
+  do Postgres. O adapter do Ecto delega para ele.
+
+Depois de salvar, baixe as dependências:
+
+```bash
+mix deps.get
+```
+
+:::note
+Você precisa de um **PostgreSQL rodando** e acessível para os comandos das próximas seções
+funcionarem. Em desenvolvimento, o caminho mais simples costuma ser um container:
+
+```bash
+docker run --name pg-elixir -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d postgres:16
+```
+
+Isso sobe um Postgres na porta 5432 com usuário `postgres` e senha `postgres` — exatamente o
+que vamos usar na configuração abaixo.
+:::
+
+## 📖 Passo 2: definir o Repo
+
+O **Repo** é um módulo seu que "vira" um repositório Ecto ao usar `use Ecto.Repo`. Crie o
+arquivo `lib/meu_app/repo.ex`:
+
+```elixir
+# lib/meu_app/repo.ex
+defmodule MeuApp.Repo do
+  use Ecto.Repo,
+    otp_app: :meu_app,
+    adapter: Ecto.Adapters.Postgres
+end
+```
+
+Esse pequeno módulo é poderoso. O `use Ecto.Repo` **injeta** nele dezenas de funções prontas:
+`all/1`, `get/2`, `get_by/2`, `insert/1`, `update/1`, `delete/1`, `preload/2`, `transaction/1`
+e muitas outras. Os dois argumentos dizem:
+
+- `otp_app: :meu_app` — em qual aplicação OTP o Ecto deve **buscar a configuração** (host,
+  usuário, senha, etc.). Ele vai ler do `config` da aplicação `:meu_app`.
+- `adapter: Ecto.Adapters.Postgres` — qual banco estamos usando. Trocar de banco é, em boa
+  parte, trocar este adapter (e o driver correspondente).
+
+## 📖 Passo 3: configurar a conexão
+
+Agora informamos **onde** está o banco. Em `config/config.exs`, registre o Repo e seus dados
+de conexão:
+
+```elixir
+# config/config.exs
+import Config
+
+config :meu_app,
+  ecto_repos: [MeuApp.Repo]
+
+config :meu_app, MeuApp.Repo,
+  database: "meu_app_dev",
+  username: "postgres",
+  password: "postgres",
+  hostname: "localhost",
+  port: 5432,
+  pool_size: 10
+```
+
+Duas linhas de `config` com papéis diferentes:
+
+- `config :meu_app, ecto_repos: [MeuApp.Repo]` — diz às tarefas Mix (`mix ecto.create`,
+  `mix ecto.migrate`...) **quais** repos existem na aplicação. Sem isso, esses comandos não
+  sabem o que criar/migrar.
+- `config :meu_app, MeuApp.Repo, ...` — os **parâmetros de conexão** do Repo: nome do banco,
+  credenciais, host, porta e o tamanho do _pool_ de conexões.
+
+:::warning
+**Nunca** coloque senhas reais de produção fixas no `config.exs`. Em produção, leia as
+credenciais de **variáveis de ambiente** no `config/runtime.exs`, por exemplo:
+
+```elixir
+# config/runtime.exs
+import Config
+
+if config_env() == :prod do
+  config :meu_app, MeuApp.Repo,
+    url: System.fetch_env!("DATABASE_URL"),
+    pool_size: String.to_integer(System.get_env("POOL_SIZE", "10"))
+end
+```
+
+O `config.exs` acima serve só para **desenvolvimento local**.
+:::
+
+## 📖 Passo 4: colocar o Repo na árvore de supervisão
+
+Aqui está o passo que **mais gera dúvida** em quem está começando. O Repo não é só um módulo
+com funções: ele é um **processo supervisionado** que gerencia o _pool_ de conexões com o banco.
+Para que esse pool exista (e as conexões fiquem abertas), o Repo precisa ser **iniciado** junto
+com a aplicação — ou seja, entrar na **árvore de supervisão**.
+
+Abra o módulo de aplicação (`lib/meu_app/application.ex`, gerado pelo `mix new --sup`) e adicione
+`MeuApp.Repo` à lista de _children_:
+
+```elixir
+# lib/meu_app/application.ex
+defmodule MeuApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      MeuApp.Repo
+    ]
+
+    opts = [strategy: :one_for_one, name: MeuApp.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Quando a aplicação sobe, o supervisor inicia `MeuApp.Repo`, que abre o _pool_ de conexões com
+o Postgres. Se o Repo cair, o supervisor o reinicia. **Sem essa linha**, o Repo nunca é iniciado
+e qualquer chamada como `Repo.all` falha (veja os erros comuns adiante).
+
+## 📖 Passo 5: criar e migrar o banco
+
+Com tudo configurado e o PostgreSQL rodando, dois comandos preparam o banco.
+
+**Criar o banco** (executa um `CREATE DATABASE` com o nome configurado, aqui `meu_app_dev`):
+
+```bash
+mix ecto.create
+# The database for MeuApp.Repo has been created
+```
+
+**Aplicar as migrations** (executa as migrations pendentes para montar as tabelas):
+
+```bash
+mix ecto.migrate
+```
+
+Como ainda não criamos nenhuma migration, o `mix ecto.migrate` não tem o que fazer por enquanto —
+e tudo bem. Criar tabelas é justamente o assunto da **próxima** lição. Por ora, o importante é
+que `mix ecto.create` tenha funcionado: isso confirma que as deps, o Repo, o config e a conexão
+estão todos corretos.
+
+:::note
+Comandos úteis relacionados: `mix ecto.drop` apaga o banco, e `mix ecto.reset` faz
+`drop` + `create` + `migrate` de uma vez — ótimo para "zerar" o ambiente de desenvolvimento.
+:::
+
+## 🧪 Experimente no IEx
+
+Com o banco criado, suba o projeto com `iex -S mix` (isso inicia a aplicação **e**, portanto,
+o Repo) e teste uma consulta "crua" só para confirmar que a conexão está viva:
+
+```elixir
+# Roda um SQL direto, sem schema, só para validar a conexão.
+iex> Ecto.Adapters.SQL.query!(MeuApp.Repo, "SELECT 1", [])
+%Postgrex.Result{
+  command: :select,
+  columns: ["?column?"],
+  rows: [[1]],
+  num_rows: 1
+}
+
+# Pegar só o valor de dentro do resultado:
+iex> result = Ecto.Adapters.SQL.query!(MeuApp.Repo, "SELECT 1 + 1 AS soma", [])
+iex> result.rows
+[[2]]
+
+# Conferir, via metadados do Postgres, o nome do banco em que estamos conectados:
+iex> Ecto.Adapters.SQL.query!(MeuApp.Repo, "SELECT current_database()", []).rows
+[["meu_app_dev"]]
+```
+
+Se essas chamadas devolverem resultados, parabéns: o setup está **completo e funcionando**.
+A partir daqui, todo o resto do Ecto é construir em cima dessa fundação.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de colocar o Repo na árvore de supervisão.** Esse é o tropeço número um. Se você
+não adicionar `MeuApp.Repo` aos _children_ da aplicação, o pool de conexões nunca é iniciado e
+qualquer operação falha com algo como:
+
+```elixir
+iex> MeuApp.Repo.all(MeuApp.Algum.Schema)
+** (RuntimeError) could not lookup Ecto repo MeuApp.Repo because it was not started
+or it does not exist
+```
+
+A correção é exatamente o **Passo 4**: incluir `MeuApp.Repo` na lista `children` de
+`MeuApp.Application`.
+:::
+
+Outros tropeços frequentes:
+
+- **Rodar consultas sem o banco criado.** Se você pular o `mix ecto.create`, vai ver algo como
+  `** (Postgrex.Error) FATAL 3D000 (invalid_catalog_name) database "meu_app_dev" does not
+  exist`. Solução: rodar `mix ecto.create`.
+- **PostgreSQL não está rodando (ou porta/host errados).** O erro típico é
+  `** (DBConnection.ConnectionError) connection refused`. Confira se o servidor está de pé
+  (o container do Docker, por exemplo) e se `hostname`/`port` no config batem.
+- **Credenciais incorretas.** `** (Postgrex.Error) FATAL 28P01 (invalid_password) password
+  authentication failed for user "postgres"`. Ajuste `username`/`password` no config.
+- **Esquecer `ecto_repos`.** Sem `config :meu_app, ecto_repos: [MeuApp.Repo]`, comandos como
+  `mix ecto.create` não encontram o repo e não fazem nada (ou avisam que não há repos
+  configurados).
+- **Faltou `mix deps.get`.** Se você editou o `mix.exs` mas não baixou as deps, verá erros de
+  módulo indefinido como `** (UndefinedFunctionError) function Ecto.Repo... is undefined`.
+
+## ✏️ Exercícios
+
+Estes exercícios são de **setup e conceito** — alguns são "no papel", outros pedem para mexer
+no projeto. Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Explique, em uma frase cada, qual é o papel das duas dependências `ecto_sql` e
+`postgrex`, e por que precisamos das **duas**.
+
+**2. 🟢** Escreva o módulo `Repo` de uma aplicação chamada `:loja` (o módulo deve se chamar
+`Loja.Repo`), usando o adapter de PostgreSQL.
+
+**3. 🟡** Dado o módulo de aplicação abaixo, **corrija-o** para que o Repo `Loja.Repo` seja
+iniciado junto com a aplicação:
+
+```elixir
+defmodule Loja.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = []
+
+    opts = [strategy: :one_for_one, name: Loja.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+**4. 🟡** Você rodou `MeuApp.Repo.all(...)` no IEx e recebeu
+`** (RuntimeError) could not lookup Ecto repo MeuApp.Repo because it was not started or it
+does not exist`. Qual é a causa mais provável e como você corrige?
+
+**5. 🔴** Descreva, com suas palavras, **três diferenças concretas** entre o Ecto e um ORM
+clássico (como Hibernate/Entity Framework). Para cada uma, diga por que a abordagem do Ecto
+torna o comportamento do sistema mais previsível.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+`ecto_sql` traz o Ecto e a camada de bancos SQL — incluindo o `Ecto.Adapters.Postgres` e as
+tarefas de migration. `postgrex` é o **driver** PostgreSQL, que de fato abre o socket e fala o
+protocolo do banco. Precisamos das duas porque o adapter do Ecto **delega** a comunicação real
+para o `postgrex`: o Ecto sabe "o que" fazer, o `postgrex` sabe "como falar" com o Postgres.
+
+**2.**
+
+```elixir
+defmodule Loja.Repo do
+  use Ecto.Repo,
+    otp_app: :loja,
+    adapter: Ecto.Adapters.Postgres
+end
+```
+
+O ponto-chave é o `otp_app: :loja`, que faz o Repo buscar a configuração na aplicação `:loja`.
+
+**3.**
+
+Basta adicionar `Loja.Repo` à lista de _children_:
+
+```elixir
+defmodule Loja.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      Loja.Repo
+    ]
+
+    opts = [strategy: :one_for_one, name: Loja.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Sem isso, o Repo nunca é iniciado e qualquer chamada ao banco falha.
+
+**4.**
+
+A causa mais provável é que o **Repo não está na árvore de supervisão** — ele não foi iniciado.
+A correção é incluir `MeuApp.Repo` na lista `children` de `MeuApp.Application` e reiniciar a
+aplicação (saia do IEx e rode `iex -S mix` de novo). A mensagem "it was not started or it does
+not exist" é a assinatura clássica desse problema.
+
+**5.**
+
+Algumas diferenças possíveis (qualquer três bem explicadas valem):
+
+- **Sem lazy loading.** Num ORM, acessar uma associação dispara uma consulta "por baixo dos
+  panos". No Ecto, você só tem os dados que **pediu explicitamente** com `Repo.preload`. Isso
+  torna previsível **quando** o banco é tocado — não há consultas-surpresa escondidas em um
+  `getter`.
+- **Sem proxies / sem sessão mágica.** Um Schema do Ecto é uma **struct** de dados pura, sem
+  comportamento. Não existe um `flush` automático rastreando alterações: para gravar, você chama
+  `Repo.insert`/`Repo.update` de propósito. O fluxo de escrita fica explícito no código.
+- **Adapter explícito e SQL transparente.** No Ecto, o banco e o driver são escolhidos
+  abertamente (`adapter: Ecto.Adapters.Postgres` + `postgrex`), e a Query é traduzida para SQL
+  de forma direta e inspecionável. Você não fica refém de uma camada que decide gerar SQL de
+  formas difíceis de prever.
+
+A ideia comum às três: o Ecto troca **conveniência implícita** por **controle explícito**, e é
+esse controle que torna o comportamento do sistema fácil de raciocinar.
+
+</details>
+
+## 📎 Resumo
+
+- O **Ecto** é um **toolkit** funcional e **explícito**, não um ORM: você controla exatamente
+  quando o banco é tocado — sem lazy loading, proxies ou sessões mágicas.
+- Suas peças são **Repo** (interface com o banco), **Schema** (mapeia tabela ↔ struct),
+  **Changeset** (valida/transforma) e **Query** (consultas componíveis). O **adapter**
+  (`Ecto.Adapters.Postgres` + `postgrex`) fala com o banco real.
+- O setup tem cinco passos: **deps** (`ecto_sql`, `postgrex`), **definir o Repo** com
+  `use Ecto.Repo`, **configurar** a conexão, **colocar o Repo na supervisão** e rodar
+  `mix ecto.create` / `mix ecto.migrate`.
+- O erro mais comum é **esquecer o Repo na árvore de supervisão** — o que produz "could not
+  lookup Ecto repo ... it was not started". O segundo é rodar consultas **sem o banco criado**.
+- Tudo isso requer um **PostgreSQL rodando** e as dependências instaladas (`mix deps.get`).
+
+## ➡️ Próximos passos
+
+Com a conexão de pé, falta o essencial: **criar as tabelas**. Na próxima lição vamos escrever
+**migrations** — os scripts versionados que descrevem, em código Elixir, a estrutura do seu
+banco e como ela evolui ao longo do tempo.
+
+👉 [Migrations](./migrations)

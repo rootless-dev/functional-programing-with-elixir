@@ -1,0 +1,419 @@
+---
+sidebar_position: 9
+title: "Datas e horas"
+description: "Date, Time, NaiveDateTime, DateTime e Calendar: criar, comparar, calcular prazos, formatar e lidar com fusos horários."
+---
+
+# Datas e horas
+
+Quase todo sistema precisa lidar com tempo: um prazo (`due_date`), um lembrete, um "criado
+em", a diferença entre duas datas. O Elixir tem um conjunto de structs bem definidos para
+isso — `Date`, `Time`, `NaiveDateTime` e `DateTime` — e o módulo `Calendar` para formatar.
+Nesta lição você aprende a criar, comparar, calcular e formatar datas e horas, e entende a
+diferença crucial entre "com fuso" e "sem fuso".
+
+## 🎯 O que você vai aprender
+
+- Os quatro tipos: **`Date`** (só data), **`Time`** (só hora), **`NaiveDateTime`** (data+hora
+  **sem** fuso) e **`DateTime`** (data+hora **com** fuso).
+- Como **criar** datas/horas (`Date.new`, sigils `~D`/`~T`/`~N`/`~U`, `DateTime.utc_now`).
+- Como **comparar** com `Date.compare/2`, `DateTime.compare/2` (e por que **não** usar `==`).
+- Como calcular **diferenças e aritmética**: `Date.diff/2`, `DateTime.add/3`, `Time.add/3`.
+- Como **formatar e parsear**: `Calendar.strftime/2`, `to_iso8601/1`, `from_iso8601/1`.
+- Por que fusos horários precisam de um **banco de fusos** (`tzdata`).
+
+## 📖 Os quatro tipos de "tempo"
+
+O Elixir separa as ideias em structs diferentes, cada uma respondendo a uma pergunta:
+
+| Tipo            | Responde a...                | Exemplo (sigil)               |
+| --------------- | ---------------------------- | ----------------------------- |
+| `Date`          | "que dia?"                   | `~D[2026-06-04]`              |
+| `Time`          | "que horas?"                 | `~T[14:30:00]`               |
+| `NaiveDateTime` | "que dia e hora?" (sem fuso) | `~N[2026-06-04 14:30:00]`    |
+| `DateTime`      | "que dia e hora, e onde?"    | `~U[2026-06-04 14:30:00Z]`   |
+
+São **structs** comuns: você acessa os campos com ponto.
+
+```elixir
+data = ~D[2026-06-04]
+data.year   # => 2026
+data.month  # => 6
+data.day    # => 4
+
+hora = ~T[14:30:15]
+hora.hour   # => 14
+hora.minute # => 30
+```
+
+:::tip[Vindo de POO]
+Se você vem do Java moderno (`java.time`), o mapa é quase direto: `Date` ≈ `LocalDate`,
+`Time` ≈ `LocalTime`, `NaiveDateTime` ≈ `LocalDateTime` (sem fuso) e `DateTime` ≈
+`ZonedDateTime`/`Instant` (com fuso). A grande diferença é a de sempre: esses structs são
+**imutáveis**. Cada operação ("somar um dia", "trocar o fuso") **devolve um novo** valor — não
+existe `setHour(...)` que muda o objeto no lugar.
+:::
+
+## 📖 Criando datas e horas
+
+A forma mais curta é o **sigil** (que você viu na lição anterior):
+
+```elixir
+~D[2026-06-04]              # Date
+~T[14:30:00]               # Time
+~N[2026-06-04 14:30:00]    # NaiveDateTime (sem fuso)
+~U[2026-06-04 14:30:00Z]   # DateTime em UTC
+```
+
+Quando os valores vêm de variáveis (em tempo de execução), use as funções `new/...`, que
+devolvem `{:ok, valor}` ou `{:error, motivo}`:
+
+```elixir
+Date.new(2026, 6, 4)         # => {:ok, ~D[2026-06-04]}
+Date.new(2026, 13, 4)        # => {:error, :invalid_date}   (mês 13 não existe)
+
+Time.new(14, 30, 0)          # => {:ok, ~T[14:30:00]}
+NaiveDateTime.new(2026, 6, 4, 14, 30, 0)  # => {:ok, ~N[2026-06-04 14:30:00]}
+```
+
+Para o **agora**, o caminho seguro e universal é o UTC:
+
+```elixir
+DateTime.utc_now()       # => ~U[2026-06-04 17:05:42.123456Z]   (o instante atual em UTC)
+Date.utc_today()         # => ~D[2026-06-04]
+NaiveDateTime.utc_now()  # => ~N[2026-06-04 17:05:42.123456]
+```
+
+`DateTime.now/2` permite pedir o "agora" em um **fuso específico**, mas exige um banco de fusos
+configurado (veja a seção sobre fusos mais abaixo):
+
+```elixir
+DateTime.now("America/Recife")
+# => {:ok, ...}  se houver banco de fusos; {:error, ...} caso contrário
+```
+
+## 📖 Comparando datas e horas
+
+Aqui mora uma das pegadinhas mais importantes: **não compare datas/horas com `<`, `>` ou
+`==`** esperando o resultado "natural". Use as funções `compare/2`, que devolvem `:lt`
+(_less than_, antes), `:eq` (igual) ou `:gt` (_greater than_, depois):
+
+```elixir
+Date.compare(~D[2026-06-04], ~D[2026-06-10])   # => :lt   (a 1ª é ANTES da 2ª)
+Date.compare(~D[2026-06-10], ~D[2026-06-04])   # => :gt   (a 1ª é DEPOIS)
+Date.compare(~D[2026-06-04], ~D[2026-06-04])   # => :eq   (iguais)
+```
+
+O mesmo vale para `Time.compare/2`, `NaiveDateTime.compare/2` e `DateTime.compare/2`.
+
+Para perguntas diretas de "antes/depois", há atalhos que devolvem booleano:
+
+```elixir
+Date.before?(~D[2026-06-04], ~D[2026-06-10])   # => true
+Date.after?(~D[2026-06-10], ~D[2026-06-04])    # => true
+```
+
+:::warning[Não compare com `==`]
+Structs de data/hora carregam campos internos (como `calendar` e a precisão dos
+microssegundos). Comparar com `==` exige que **todos** batam, então duas datas/horas que você
+considera "iguais" podem dar `false` no `==` por uma diferença de microssegundos ou de campo
+interno. **Sempre** use `Date.compare/2`, `DateTime.compare/2` etc. para ordenar e comparar.
+
+```elixir
+# Para ordenar uma lista de datas, passe a função de comparação certa:
+Enum.sort([~D[2026-06-10], ~D[2026-06-04]], Date)
+# => [~D[2026-06-04], ~D[2026-06-10]]
+```
+:::
+
+## 📖 Diferenças e aritmética
+
+Para saber **quantos dias** separam duas datas, use `Date.diff/2` (devolve um inteiro, em
+dias):
+
+```elixir
+Date.diff(~D[2026-06-10], ~D[2026-06-04])   # => 6    (6 dias depois)
+Date.diff(~D[2026-06-04], ~D[2026-06-10])   # => -6   (6 dias antes)
+```
+
+Para **somar/subtrair** tempo, cada tipo tem seu `add/...`:
+
+```elixir
+# Date.add/2 soma DIAS (use número negativo para subtrair):
+Date.add(~D[2026-06-04], 7)    # => ~D[2026-06-11]   (uma semana depois)
+Date.add(~D[2026-06-04], -1)   # => ~D[2026-06-03]   (ontem)
+
+# DateTime.add/3 e Time.add/3 somam em uma UNIDADE (:second é o padrão):
+DateTime.add(~U[2026-06-04 14:00:00Z], 3600, :second)
+# => ~U[2026-06-04 15:00:00Z]   (uma hora depois)
+
+DateTime.add(~U[2026-06-04 14:00:00Z], 2, :day)
+# => ~U[2026-06-06 14:00:00Z]
+
+Time.add(~T[23:30:00], 90, :minute)
+# => ~T[01:00:00]   (dá a volta no relógio)
+```
+
+`DateTime.diff/3` devolve a diferença na unidade que você pedir:
+
+```elixir
+DateTime.diff(~U[2026-06-04 15:00:00Z], ~U[2026-06-04 14:00:00Z], :second)
+# => 3600
+```
+
+:::tip[Conectando com prazos do curso]
+No projeto final, a `Task` tem um campo `due_date` (o prazo). Com o que você acabou de ver, dá
+para responder perguntas reais: **"esta tarefa está atrasada?"** é
+`Date.before?(task.due_date, Date.utc_today())`; **"faltam quantos dias?"** é
+`Date.diff(task.due_date, Date.utc_today())`; **"lembrar 1 dia antes"** é
+`Date.add(task.due_date, -1)`.
+:::
+
+## 📖 Formatando e parseando
+
+### Para texto: `to_iso8601/1` e `Calendar.strftime/2`
+
+O formato padrão e portável é o **ISO 8601** (`AAAA-MM-DD`), e todo struct sabe se converter
+para ele:
+
+```elixir
+Date.to_iso8601(~D[2026-06-04])              # => "2026-06-04"
+DateTime.to_iso8601(~U[2026-06-04 14:30:00Z]) # => "2026-06-04T14:30:00Z"
+```
+
+Para um formato **legível e personalizado** (dia/mês/ano, nome do mês, etc.), use
+`Calendar.strftime/2`, que entende os mesmos códigos `%...` do C/Unix:
+
+```elixir
+Calendar.strftime(~D[2026-06-04], "%d/%m/%Y")
+# => "04/06/2026"
+
+Calendar.strftime(~U[2026-06-04 14:30:00Z], "%d/%m/%Y às %H:%M")
+# => "04/06/2026 às 14:30"
+```
+
+Alguns códigos úteis: `%Y` (ano), `%m` (mês 01-12), `%d` (dia), `%H` (hora 00-23),
+`%M` (minuto), `%S` (segundo), `%A` (dia da semana por extenso), `%B` (mês por extenso).
+
+### De texto para struct: `from_iso8601/1`
+
+O caminho de volta — receber uma string (de um formulário, de uma API) e virar um struct — usa
+`from_iso8601/1`, que devolve `{:ok, valor}` ou `{:error, motivo}`:
+
+```elixir
+Date.from_iso8601("2026-06-04")   # => {:ok, ~D[2026-06-04]}
+Date.from_iso8601("04/06/2026")   # => {:error, :invalid_format}  (não é ISO 8601!)
+
+NaiveDateTime.from_iso8601("2026-06-04 14:30:00")
+# => {:ok, ~N[2026-06-04 14:30:00]}
+```
+
+## 📖 `NaiveDateTime` vs `DateTime`: a questão do fuso
+
+Esta é a distinção mais importante — e a que mais causa bugs.
+
+- **`NaiveDateTime`** ("ingênuo") é data + hora **sem** informação de fuso. Ele diz
+  "4 de junho, 14:30", mas **não** diz 14:30 **de onde**. É como um relógio na parede: você não
+  sabe em que cidade ele está.
+- **`DateTime`** é data + hora **com** fuso (e offset em relação ao UTC). Ele diz "4 de junho,
+  14:30 **em UTC**" (ou em `America/Recife`, etc.) — um instante **inequívoco** no mundo.
+
+```elixir
+~N[2026-06-04 14:30:00]      # NaiveDateTime: 14:30, mas 14:30 ONDE?
+~U[2026-06-04 14:30:00Z]     # DateTime: 14:30 em UTC (o `Z`/`Zulu` = UTC)
+```
+
+**Regra prática:** guarde e troque instantes em **UTC** (`DateTime` com `Z`) e só converta para
+o fuso do usuário na **hora de exibir**. Isso evita a maior parte dos bugs de horário de verão
+e de servidores em fusos diferentes.
+
+### Por que fusos precisam do `tzdata`
+
+O Elixir, por padrão, só conhece o fuso **UTC**. Para trabalhar com fusos nomeados como
+`"America/Recife"` ou `"Europe/Lisbon"` — e lidar com horário de verão, que muda de ano para
+ano — é preciso um **banco de dados de fusos** (a _time zone database_). A biblioteca mais
+usada é a `tzdata`:
+
+```elixir
+# Sem um banco de fusos configurado, isto falha:
+DateTime.now("America/Recife")
+# => {:error, :utc_only_time_zone_database}
+
+# UTC sempre funciona, sem configuração nenhuma:
+DateTime.utc_now()
+# => ~U[...Z]
+```
+
+Para habilitar os fusos nomeados, você adiciona `:tzdata` às dependências e configura o Elixir
+para usá-lo como banco de fusos:
+
+```elixir
+# config/config.exs
+config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase
+```
+
+Vamos instalar e configurar dependências como essa no
+[Módulo 06](/docs/mix-ecossistema). Por enquanto, guarde a ideia: **UTC funciona sempre;
+fusos nomeados exigem o `tzdata`**.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite, linha por linha:
+
+```elixir
+# 1. Criar e ler campos
+iex> data = ~D[2026-06-04]
+~D[2026-06-04]
+iex> data.month
+6
+
+# 2. Comparar (NUNCA com ==)
+iex> Date.compare(~D[2026-06-04], ~D[2026-06-10])
+:lt
+iex> Date.before?(~D[2026-06-04], ~D[2026-06-10])
+true
+
+# 3. Diferença e aritmética
+iex> Date.diff(~D[2026-06-10], ~D[2026-06-04])
+6
+iex> Date.add(~D[2026-06-04], 7)
+~D[2026-06-11]
+iex> DateTime.add(~U[2026-06-04 14:00:00Z], 3600, :second)
+~U[2026-06-04 15:00:00Z]
+
+# 4. Formatar
+iex> Calendar.strftime(~D[2026-06-04], "%d/%m/%Y")
+"04/06/2026"
+iex> Date.to_iso8601(~D[2026-06-04])
+"2026-06-04"
+
+# 5. Parsear (string -> struct)
+iex> Date.from_iso8601("2026-06-04")
+{:ok, ~D[2026-06-04]}
+iex> Date.from_iso8601("04/06/2026")
+{:error, :invalid_format}
+
+# 6. O agora, em UTC
+iex> DateTime.utc_now()
+~U[2026-06-04 17:05:42.123456Z]
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Comparar datas/horas com `==`, `<` ou `>`.** Pode dar resultado errado por causa de campos
+  internos e precisão. Use sempre `Date.compare/2`, `DateTime.compare/2`, ou os atalhos
+  `before?/2`/`after?/2`.
+- **Usar `NaiveDateTime` achando que tem fuso.** Um `~N[...]` **não** sabe de fuso. Para um
+  instante inequívoco (e para comparar com `DateTime.utc_now/0`), use `DateTime` em UTC.
+- **Chamar `DateTime.now/2` com um fuso nomeado sem `tzdata`.** Dá
+  `{:error, :utc_only_time_zone_database}`. UTC (`DateTime.utc_now/0`) sempre funciona;
+  fusos nomeados exigem o banco de fusos.
+- **Esperar que `from_iso8601/1` entenda `"04/06/2026"`.** Ela só lê o **formato ISO 8601**
+  (`AAAA-MM-DD`). Para o formato brasileiro, parseie manualmente ou use `Calendar.strftime/2`
+  apenas na **saída**.
+- **Achar que `Date.add/2` soma segundos.** `Date.add/2` soma **dias**. Para segundos/horas use
+  `DateTime.add/3` ou `Time.add/3` com a unidade certa.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Crie a data `~D[2026-12-25]` e descubra, com `Date.add/2`, **qual data cai 10 dias
+depois**.
+
+**2. 🟢** Use `Date.diff/2` para calcular **quantos dias** há entre `~D[2026-06-04]` e
+`~D[2026-06-30]`.
+
+**3. 🟡** Dado `prazo = ~D[2026-06-10]` e `hoje = ~D[2026-06-04]`, escreva uma expressão com
+`Date.before?/2` (ou `compare/2`) que devolva `true` se o prazo **ainda não passou** (hoje é
+antes ou igual ao prazo).
+
+**4. 🟡** Use `Calendar.strftime/2` para formatar `~U[2026-06-04 09:05:00Z]` como
+`"04/06/2026 09:05"`.
+
+**5. 🔴** Escreva uma função `Prazo.status/2` que receba uma `due_date` (um `Date`) e a data de
+`hoje` (um `Date`) e devolva: `:vencido` se a `due_date` já passou, `:hoje` se for exatamente
+hoje, e `{:faltam, n}` se ainda faltam `n` dias. Teste com prazos no passado, no presente e no
+futuro.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+Date.add(~D[2026-12-25], 10)   # => ~D[2027-01-04]
+```
+
+**2.**
+
+```elixir
+Date.diff(~D[2026-06-30], ~D[2026-06-04])   # => 26
+```
+
+**3.**
+
+```elixir
+prazo = ~D[2026-06-10]
+hoje = ~D[2026-06-04]
+
+# "ainda não passou" = hoje NÃO é depois do prazo:
+not Date.after?(hoje, prazo)   # => true
+
+# Equivalente com compare/2:
+Date.compare(hoje, prazo) != :gt   # => true
+```
+
+**4.**
+
+```elixir
+Calendar.strftime(~U[2026-06-04 09:05:00Z], "%d/%m/%Y %H:%M")
+# => "04/06/2026 09:05"
+```
+
+**5.**
+
+```elixir
+defmodule Prazo do
+  def status(due_date, hoje) do
+    case Date.compare(due_date, hoje) do
+      :lt -> :vencido               # due_date é ANTES de hoje
+      :eq -> :hoje                  # due_date é exatamente hoje
+      :gt -> {:faltam, Date.diff(due_date, hoje)}
+    end
+  end
+end
+
+Prazo.status(~D[2026-06-01], ~D[2026-06-04])  # => :vencido
+Prazo.status(~D[2026-06-04], ~D[2026-06-04])  # => :hoje
+Prazo.status(~D[2026-06-10], ~D[2026-06-04])  # => {:faltam, 6}
+```
+
+Repare como `Date.compare/2` deixa o `case` limpo: cada ramo trata um dos três resultados
+possíveis (`:lt`, `:eq`, `:gt`) — exatamente o estilo de pattern matching que você viu no
+módulo.
+
+</details>
+
+## 📌 Resumo
+
+- Quatro tipos: **`Date`** (data), **`Time`** (hora), **`NaiveDateTime`** (data+hora **sem**
+  fuso) e **`DateTime`** (data+hora **com** fuso). Todos são **structs imutáveis**.
+- Crie com os sigils `~D`/`~T`/`~N`/`~U`, com `Date.new/3` etc. (que devolvem `{:ok, _}`), ou
+  pegue o agora com `DateTime.utc_now/0`.
+- **Compare** com `Date.compare/2`, `DateTime.compare/2` (resultados `:lt`/`:eq`/`:gt`) ou
+  `before?/2`/`after?/2` — **nunca** com `==`/`<`/`>`.
+- **Diferenças**: `Date.diff/2` (dias), `DateTime.diff/3` (na unidade pedida). **Aritmética**:
+  `Date.add/2` (dias), `DateTime.add/3` e `Time.add/3` (na unidade pedida).
+- **Formate** com `Calendar.strftime/2` e `to_iso8601/1`; **parseie** com `from_iso8601/1`.
+- Guarde instantes em **UTC** (`DateTime` com `Z`); fusos **nomeados** exigem o banco de fusos
+  `tzdata`.
+
+## ➡️ Próximos passos
+
+Com tipos, imutabilidade, pattern matching, funções, módulos, controle de fluxo, sigils e
+datas no bolso, você tem tudo o que precisa para fechar o módulo construindo algo real.
+
+👉 [Mini-projeto: calculadora](./mini-projeto)

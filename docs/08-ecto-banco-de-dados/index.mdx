@@ -1,0 +1,132 @@
+---
+sidebar_position: 1
+title: "Ecto & banco de dados"
+description: "Visão geral: Repo, migrations, schemas, changesets, queries, associações e transações com Ecto."
+---
+
+# Ecto & banco de dados
+
+Até agora trabalhamos com dados que vivem **na memória**: listas, maps e structs que
+desaparecem quando o programa termina. Neste módulo damos o passo que toda aplicação real
+precisa dar: **persistir** dados num banco e consultá-los de volta. A ferramenta padrão do
+ecossistema para isso é o **Ecto** — e ele tem uma filosofia bem própria, que combina muito
+com tudo o que você já viu de programação funcional.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Ecto** e por que ele é um **toolkit de banco de dados**, não um ORM tradicional.
+- Os **cinco pilares** do Ecto: `Repo`, _migrations_, _schemas_, _changesets_ e _queries_.
+- Como esses pilares se encaixam para ler e gravar dados de forma **explícita** e **funcional**.
+- O **roteiro** do módulo: da configuração inicial até um mini-projeto completo.
+
+## 📖 O que é o Ecto
+
+O **Ecto** é a biblioteca que a maior parte das aplicações Elixir usa para conversar com
+bancos de dados relacionais (como o PostgreSQL). Ele cuida de criar tabelas, montar
+consultas, validar dados antes de gravar e mapear linhas do banco para structs do Elixir.
+
+Se você vem de POO, é tentador chamar o Ecto de "o ORM do Elixir". Mas a própria documentação
+faz questão de **não** usar esse rótulo, e a diferença é importante: o Ecto é um **toolkit
+de banco de dados**, organizado em peças separadas que você compõe — não um framework que
+esconde o banco atrás de objetos "mágicos".
+
+:::tip[Vindo de POO]
+Num ORM clássico (Hibernate, Entity Framework, ActiveRecord), um **objeto** carrega ao mesmo
+tempo os **dados** e o **comportamento de persistência**: você chama `usuario.save()` e o
+objeto "se grava sozinho", muitas vezes disparando _queries_ que você nem percebe. Há estado
+escondido, _lazy loading_ implícito e um ciclo de vida difícil de prever.
+
+No Ecto, **dados e operações são separados**. Um _schema_ é só uma struct de dados, sem
+comportamento. Quem fala com o banco é o **`Repo`**, sempre de forma **explícita**:
+`Repo.insert(changeset)`. Nada acontece "por baixo dos panos" — toda ida ao banco é uma
+chamada de função que você escreve. Isso combina com o que você já aprendeu: **dados imutáveis**
+de um lado, **funções explícitas** do outro.
+:::
+
+## 📖 Os cinco pilares
+
+O Ecto se organiza em cinco peças que se complementam. Vale guardar o **papel de cada uma**
+agora — vamos dedicar uma lição inteira a cada uma delas.
+
+- **`Repo` (repositório)** — é o seu "ponto de contato" com o banco. **Toda** leitura e
+  escrita passa por ele: `Repo.insert`, `Repo.get`, `Repo.all`, `Repo.update`,
+  `Repo.delete`. Se um dado vai ou volta do banco, há um `Repo` no caminho.
+
+- **Migrations (migrações)** — descrevem a **estrutura** do banco (tabelas, colunas, índices)
+  em código versionado. Em vez de alterar o banco na mão, você escreve uma migration e a
+  executa. Assim a estrutura fica registrada no projeto e qualquer pessoa do time reproduz o
+  mesmo banco.
+
+- **Schema (esquema)** — mapeia uma **tabela** para uma **struct** do Elixir. Ele diz quais
+  campos existem e de que **tipo** são, fazendo a ponte entre as colunas do banco e os dados
+  que circulam no seu código.
+
+- **Changeset (conjunto de mudanças)** — é onde mora a **validação** e a **transformação** dos
+  dados antes de gravar. Um changeset recebe dados "crus" (vindos de um formulário, por
+  exemplo), aplica regras (campos obrigatórios, formatos, faixas de valor) e devolve algo
+  **seguro** — ou uma lista clara de erros. É uma das peças mais elegantes do Ecto.
+
+- **Query (consulta)** — é a forma **composável** de descrever **o que** você quer buscar.
+  As consultas do Ecto são montadas com funções e podem ser construídas em pedaços, filtrando,
+  ordenando e juntando tabelas, para só então serem executadas pelo `Repo`.
+
+Juntando tudo: as **migrations** criam as tabelas; o **schema** descreve cada tabela como uma
+struct; o **changeset** valida os dados que você quer gravar; a **query** descreve o que
+buscar; e o **`Repo`** é quem efetivamente executa qualquer ida ao banco.
+
+:::note
+Repare que cada pilar tem **uma** responsabilidade clara. Essa separação é proposital: validar
+dados (changeset) é um assunto diferente de descrever uma busca (query), que é diferente de
+executar a busca (`Repo`). Você compõe as peças conforme a necessidade, em vez de herdar tudo
+de uma superclasse cheia de responsabilidades.
+:::
+
+## 📖 O que os exemplos assumem
+
+Para acompanhar as lições com a mão na massa, os exemplos deste módulo assumem:
+
+- Um **PostgreSQL** instalado e rodando na sua máquina (é o banco usado o módulo inteiro).
+- As dependências **`ecto`** e **`postgrex`** adicionadas ao projeto — a `postgrex` é o
+  _driver_ que o Ecto usa para falar com o PostgreSQL.
+
+Não se preocupe em configurar nada agora: a **primeira lição** (_Introdução ao Ecto_) explica
+o _setup_ passo a passo, do `mix.exs` até a criação do banco. A partir daí, cada lição se
+apoia nessa base.
+
+## 📖 Roteiro do módulo
+
+Vamos construir o conhecimento na ordem em que as peças aparecem na vida real — primeiro a
+configuração e a estrutura do banco, depois os dados, a validação, as consultas e, por fim,
+os assuntos mais avançados:
+
+- **[Introdução ao Ecto](./introducao-ecto)** — o que é, por que não é um ORM, e o _setup_
+  com `ecto`/`postgrex` e PostgreSQL.
+- **[Migrations](./migrations)** — criando e versionando a estrutura do banco em código.
+- **[Schemas](./schemas)** — mapeando tabelas para structs do Elixir.
+- **[Changesets](./changesets)** — validando e transformando dados antes de gravar.
+- **[Queries](./queries)** — montando consultas composáveis para buscar dados.
+- **[Associações](./associacoes)** — relacionando tabelas (um-para-muitos, muitos-para-muitos)
+  e carregando dados relacionados.
+- **[Transações e Multi](./transacoes-multi)** — agrupando várias operações de forma atômica
+  com `Repo.transaction` e `Ecto.Multi`.
+- **[Mini-projeto](./mini-projeto)** — juntando tudo numa pequena aplicação com banco de dados.
+
+## 📎 Resumo
+
+- O **Ecto** é o **toolkit de banco de dados** do Elixir — **não** um ORM tradicional: ele é
+  **explícito** e **funcional**, com dados de um lado e operações do outro.
+- Seus **cinco pilares**: **`Repo`** (executa as operações), **migrations** (estrutura do
+  banco), **schema** (tabela como struct), **changeset** (validação) e **query** (consultas
+  composáveis).
+- Toda ida ao banco passa pelo **`Repo`**, de forma explícita — nada acontece "por baixo dos
+  panos".
+- Os exemplos do módulo assumem **PostgreSQL** e as dependências **`ecto`** e **`postgrex`**,
+  com o _setup_ detalhado na primeira lição.
+
+## ➡️ Próximos passos
+
+Hora de colocar a mão na massa: na próxima lição vamos entender em detalhe **por que** o Ecto
+não é um ORM, instalar as dependências e preparar o ambiente para começar a gravar dados de
+verdade.
+
+👉 [Introdução ao Ecto](./introducao-ecto)

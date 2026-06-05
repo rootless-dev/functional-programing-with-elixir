@@ -1,0 +1,792 @@
+---
+sidebar_position: 5
+title: "Testes assíncronos e organização"
+description: "Rodar testes em paralelo com segurança, filtrar por tags e medir cobertura."
+---
+
+# Testes assíncronos e organização
+
+Conforme um projeto cresce, a suíte de testes cresce junto — e o tempo para rodá-la também.
+Felizmente o `ExUnit` sabe rodar testes **em paralelo** e oferece um sistema de **tags** para
+você escolher exatamente o que rodar. Nesta lição você vai aprender a acelerar a suíte com
+segurança e a mantê-la organizada.
+
+## 🎯 O que você vai aprender
+
+- Quando usar `async: true` para rodar módulos de teste **em paralelo** — e quando **não** usar.
+- Marcar testes com **`@tag`** e módulos inteiros com **`@moduletag`**.
+- **Filtrar** a suíte com `mix test --only` e `mix test --exclude`, e pular testes com `:skip`.
+- Testar **troca de mensagens** entre processos com `assert_receive` / `assert_received` / `refute_receive`.
+- **Capturar** a saída de `IO` e de `Logger` com `ExUnit.CaptureIO` e `ExUnit.CaptureLog`.
+- Organizar a pasta **`test/`** e configurar a suíte com **`ExUnit.configure`**.
+- Medir **cobertura** de código com `mix test --cover` e configurar `:test_coverage`.
+
+## 📖 `async: true`: rodando testes em paralelo
+
+Por padrão, o `ExUnit` roda os testes de um módulo **em sequência**, um de cada vez. Para
+liberar o paralelismo, basta passar `async: true` ao `use ExUnit.Case`:
+
+```elixir
+defmodule MatematicaTest do
+  use ExUnit.Case, async: true
+
+  test "soma" do
+    assert 1 + 1 == 2
+  end
+
+  test "multiplicação" do
+    assert 2 * 3 == 6
+  end
+end
+```
+
+O detalhe importante: o paralelismo acontece **entre módulos diferentes**, não entre os
+testes de um mesmo módulo. Ou seja, se você tem dez arquivos de teste marcados com
+`async: true`, o `ExUnit` roda vários **módulos** ao mesmo tempo, cada um usando um núcleo da
+sua máquina. Em uma suíte grande, isso pode cortar o tempo total pela metade ou mais.
+
+Repare na primeira linha que o `ExUnit` imprime ao rodar:
+
+```bash
+Running ExUnit with seed: 666351, max_cases: 22
+```
+
+O `max_cases: 22` é quantos módulos `async` podem rodar simultaneamente (por padrão, o dobro
+do número de núcleos lógicos). Os módulos **sem** `async: true` (chamados de **síncronos**)
+rodam todos sozinhos, depois que os assíncronos terminam — exatamente para garantir que eles
+não disputem recursos com mais ninguém.
+
+:::note[Relembrando o `seed`]
+O outro número da mesma linha, o `seed`, é a **semente** que embaralha a ordem dos testes a cada
+execução (vimos isso no [ExUnit básico](./exunit-basico)). Randomizar a ordem é o que **expõe
+testes que dependem uns dos outros**: se a sua suíte só passa numa ordem específica, ela tem um
+acoplamento escondido. E como a ordem muda, quando um teste `async` quebra **só às vezes** por
+estado compartilhado, fixar o `seed` (`mix test --seed N`) permite reproduzir exatamente a
+execução que falhou. Ordem randômica e paralelismo andam juntos: ambos cobram que cada teste seja
+**independente**.
+:::
+
+## 📖 Quando NÃO usar `async: true`
+
+O paralelismo só é seguro quando os testes **não compartilham estado mutável global**. Se
+dois testes rodando ao mesmo tempo mexem no **mesmo** recurso compartilhado, eles podem
+atrapalhar um ao outro de formas imprevisíveis — um teste passa ou falha dependendo da sorte
+de quem rodou primeiro. Isso é o que chamamos de teste **instável** (_flaky_).
+
+Deixe um módulo **síncrono** (sem `async: true`, ou com `async: false`) quando ele:
+
+- escreve em um **banco de dados** sem sandbox/transação isolada por teste;
+- altera **variáveis de ambiente** do sistema (`System.put_env/2`);
+- mexe na **configuração global** da aplicação (`Application.put_env/3`);
+- depende de um **processo nomeado** ou de outro estado global (um `Agent` ou `GenServer`
+  registrado com um nome fixo, um arquivo no disco em caminho fixo, etc.).
+
+A regra prática: **a maioria** dos seus testes deve testar **funções puras** e pode ser
+`async: true` sem medo. Use módulos síncronos apenas nas bordas onde há mesmo estado
+compartilhado.
+
+:::tip[Vindo de POO]
+Em frameworks de teste de OO (JUnit, NUnit, xUnit.net), o paralelismo costuma ser **opt-in e
+cheio de pegadinhas**: como o comportamento depende de **estado mutável** espalhado pelos
+objetos e por _singletons_, rodar em paralelo frequentemente expõe condições de corrida que
+estavam escondidas. Por isso muita gente simplesmente deixa tudo sequencial.
+
+Em Elixir é o contrário: como a maioria das funções é **pura** (mesma entrada, mesma saída,
+sem efeitos colaterais), o paralelismo é o **caso comum** e seguro. Você só precisa pensar
+duas vezes nos poucos módulos que tocam estado global. O `async: true` é, na prática, o
+estado que você **quer** na maior parte da suíte.
+:::
+
+## 📖 Tags: marcando testes com `@tag` e `@moduletag`
+
+Uma **tag** é um rótulo que você prende a um teste para depois poder filtrá-lo. Use `@tag`
+**logo antes** de um `test` para rotular aquele teste específico:
+
+```elixir
+defmodule RelatorioTest do
+  use ExUnit.Case, async: true
+
+  @tag :lento
+  test "gera relatório anual completo" do
+    # ... um teste que demora ...
+    assert true
+  end
+
+  @tag :rapido
+  test "valida cabeçalho" do
+    assert true
+  end
+end
+```
+
+Tags podem ter **valor**, não só ser um átomo solto. Por exemplo, `@tag timeout: 120_000`
+ajusta o tempo limite só daquele teste, e `@tag tipo: :integracao` guarda um valor que o
+`setup` pode ler depois pelo contexto. A forma `@tag :lento` é só um atalho para
+`@tag lento: true`.
+
+Para rotular **todos** os testes de um módulo de uma vez, use `@moduletag`:
+
+```elixir
+defmodule LoginTest do
+  use ExUnit.Case, async: true
+  @moduletag :integracao
+
+  test "login com senha correta" do
+    assert true
+  end
+
+  test "login com senha errada" do
+    assert true
+  end
+end
+```
+
+Aqui os **dois** testes herdam a tag `:integracao`. Você pode combinar: o módulo recebe
+`@moduletag :integracao` e um teste específico ainda ganha um `@tag :lento` por cima.
+
+## 📖 Filtrando a suíte: `--only` e `--exclude`
+
+Com os testes rotulados, você escolhe o que rodar na linha de comando.
+
+Para rodar **somente** os testes com uma tag, use `--only`:
+
+```bash
+mix test --only integracao
+```
+
+Para rodar **tudo, menos** os testes com uma tag, use `--exclude`:
+
+```bash
+mix test --exclude lento
+```
+
+Esse segundo é o padrão mais comum no dia a dia: você marca os testes pesados com
+`@tag :lento` e roda `mix test --exclude lento` durante o desenvolvimento para ter retorno
+rápido, deixando a suíte completa (incluindo os lentos) para o servidor de integração
+contínua.
+
+Você também pode filtrar por **valor** de tag, não só pela presença dela:
+
+```bash
+mix test --only tipo:integracao
+```
+
+## 📖 A tag `:skip`: pulando um teste
+
+Às vezes você quer **desligar** um teste temporariamente — ele está quebrado, ou descreve
+algo ainda não implementado, e você não quer que ele falhe a suíte agora. Marque-o com
+`@tag :skip`:
+
+```elixir
+@tag :skip
+test "exporta para PDF" do
+  # ainda não implementado
+  assert false
+end
+```
+
+O `ExUnit` **não executa** esse teste e o conta como pulado na saída. O `:skip` é especial:
+ao contrário de uma tag comum, ele já vem com tratamento embutido — você não precisa passar
+nada na linha de comando. Você pode até dar um motivo: `@tag skip: "esperando a API v2"`.
+
+:::note
+Pular um teste é diferente de **excluí-lo** por tag. Um `:skip` aparece explicitamente na
+contagem como `skipped`, lembrando que há trabalho pendente ali. Já um `--exclude` apenas
+deixa o teste de fora silenciosamente. Use `:skip` para "isto está pausado de propósito".
+:::
+
+## 📖 Testando mensagens entre processos: `assert_receive` e `assert_received`
+
+Elixir é concorrente por **troca de mensagens**: processos conversam enviando mensagens uns aos
+outros (você verá isso a fundo no módulo de processos). Como o código de produção comunica por
+mensagens, os **testes** também precisam saber afirmar "este processo enviou tal mensagem". O
+ExUnit traz macros próprias para isso, que olham a **caixa de mensagens do processo de teste**.
+
+O truque é fazer o código sob teste enviar uma mensagem para `self()` (o próprio processo de
+teste) e então afirmar que ela chegou. Duas macros fazem isso:
+
+- **`assert_receive padrão`** — **espera** (por um tempo, 100 ms por padrão) até chegar uma
+  mensagem que case com o padrão. Use quando a mensagem vem de **outro processo** e pode demorar
+  um instante.
+- **`assert_received padrão`** — verifica a caixa de mensagens **agora**, sem esperar. Use quando
+  a mensagem **já deveria** ter sido enviada antes da asserção (por exemplo, um envio síncrono).
+
+```elixir
+test "o trabalhador avisa o processo de teste quando termina" do
+  pai = self()
+
+  # Uma Task que envia uma mensagem de volta para quem pediu
+  Task.start(fn -> send(pai, {:resultado, 42}) end)
+
+  # Espera até 100 ms pela mensagem; liga `valor` ao que veio no padrão
+  assert_receive {:resultado, valor}
+  assert valor == 42
+end
+
+test "um envio imediato já está na caixa" do
+  send(self(), {:ping, "oi"})
+
+  # Sem espera: a mensagem já foi enviada de forma síncrona
+  assert_received {:ping, "oi"}
+end
+```
+
+Repare que o padrão de `assert_receive {:resultado, valor}` funciona como qualquer **pattern
+matching**: ele casa a forma da mensagem **e** liga variáveis (`valor`) que você pode usar
+depois. Você pode ajustar o tempo de espera passando um timeout: `assert_receive {:ok, _}, 500`.
+
+Para afirmar que uma mensagem **não** chega, existe **`refute_receive`** (espera o timeout e
+falha se algo casar) e **`refute_received`** (checa imediatamente):
+
+```elixir
+test "não envia notificação quando o valor é inválido" do
+  processar(:invalido)
+  refute_received {:notificacao, _}
+end
+```
+
+:::tip[Vindo de POO]
+Em testes de OO, verificar interação assíncrona costuma exigir _mocks_ com `verify(...)`,
+_latches_ ou esperas com `sleep`. Em Elixir, como a comunicação **já é** por mensagens, o padrão é
+direto: o código manda uma mensagem para `self()` e o teste a "pesca" com `assert_receive`. É o
+mesmo modelo de mensagens do código de produção, agora a serviço do teste.
+:::
+
+## 📖 Capturando saída: `CaptureIO` e `CaptureLog`
+
+Às vezes o que você quer testar é o que uma função **escreve** — no terminal (via `IO.puts` /
+`IO.inspect`) ou no **log** (via `Logger`). Você não pode "comparar com `==`" algo que foi para a
+tela; precisa **capturar** essa saída primeiro. O ExUnit oferece dois auxiliares para isso.
+
+Para capturar o que vai para a saída padrão, use `ExUnit.CaptureIO`:
+
+```elixir
+import ExUnit.CaptureIO
+
+test "imprime a saudação" do
+  saida = capture_io(fn -> IO.puts("Olá, mundo") end)
+  assert saida == "Olá, mundo\n"
+end
+
+test "a saudação contém o nome" do
+  saida = capture_io(fn -> cumprimentar("Ana") end)
+  assert saida =~ "Ana"   # =~ verifica se a string contém o trecho
+end
+```
+
+`capture_io/1` executa a função e devolve, como **string**, tudo que ela imprimiu — incluindo o
+`\n` que o `IO.puts` adiciona no fim. O operador `=~` é prático aqui: ele verifica se a saída
+**contém** um trecho, sem você precisar acertar a string inteira.
+
+Para capturar mensagens de **log** (`Logger.info`, `Logger.error` etc.), use
+`ExUnit.CaptureLog`:
+
+```elixir
+import ExUnit.CaptureLog
+
+test "registra um aviso quando o saldo fica negativo" do
+  log = capture_log(fn -> sacar(100, 150) end)
+  assert log =~ "saldo negativo"
+end
+```
+
+Há ainda um atalho para **silenciar** o log de um teste (ou de um módulo inteiro) que sabidamente
+loga muito: a tag `@tag capture_log: true` (ou `@moduletag capture_log: true`) captura e descarta
+o log daquele teste, deixando a saída da suíte limpa:
+
+```elixir
+@moduletag capture_log: true
+```
+
+:::note
+Em testes que verificam log, prefira deixar o módulo **síncrono** (`async: false`) ou usar o
+`capture_log` por teste, porque o nível e os _backends_ do `Logger` são **configuração global** —
+e, como vimos, estado global e `async: true` não combinam.
+:::
+
+## 📖 `ExUnit.configure`: definindo filtros no código
+
+Nem sempre você quer depender de lembrar os flags da linha de comando. Dá para fixar a
+configuração no arquivo `test/test_helper.exs` — o arquivo que o `mix test` roda **antes** de
+qualquer teste. É lá que mora a chamada `ExUnit.start/1`, e você pode configurar filtros
+junto:
+
+```elixir
+# test/test_helper.exs
+ExUnit.start(exclude: [:lento])
+```
+
+Com isso, **por padrão** a suíte já ignora os testes `:lento`, sem você precisar digitar
+`--exclude lento` toda vez. Quando quiser rodá-los, basta `mix test --include lento` para
+reincluir só naquela execução.
+
+A função `ExUnit.configure/1` faz o mesmo ajuste depois que o `ExUnit` já foi iniciado. Um
+uso comum é fixar a **semente** (`seed`) para reproduzir a ordem de um teste instável, ou
+definir um `timeout` padrão para toda a suíte:
+
+```elixir
+ExUnit.configure(seed: 0, timeout: 60_000)
+```
+
+## 📖 Organizando a pasta `test/`
+
+Por convenção, a pasta `test/` **espelha** a pasta `lib/`. Para cada módulo em `lib/`, existe
+um arquivo de teste correspondente terminado em `_test.exs`:
+
+```bash
+meu_app/
+├── lib/
+│   ├── meu_app/
+│   │   ├── contas.ex
+│   │   └── relatorios.ex
+│   └── meu_app.ex
+└── test/
+    ├── meu_app/
+    │   ├── contas_test.exs
+    │   └── relatorios_test.exs
+    ├── meu_app_test.exs
+    └── test_helper.exs
+```
+
+Dois detalhes que valem ouro:
+
+- O `mix test` só carrega arquivos terminados em **`_test.exs`**. Arquivos de apoio (como
+  _fixtures_ ou módulos auxiliares) com outro nome **não** são executados como testes — você
+  os carrega manualmente a partir do `test_helper.exs` ou de uma pasta `test/support/`.
+- A extensão é **`.exs`** (script), não `.ex`. Testes não precisam ser compilados para o
+  diretório de saída; são scripts carregados na hora.
+
+## 📖 Medindo cobertura com `mix test --cover`
+
+Cobertura (_coverage_) mede quanto do seu código foi **executado** pelos testes. O `mix test`
+traz isso embutido: basta o flag `--cover`.
+
+```bash
+mix test --cover
+```
+
+A saída, depois dos testes, lista a porcentagem por módulo:
+
+```bash
+Finished in 0.4 seconds
+12 tests, 0 failures
+
+Randomized with seed 123456
+----------------
+COV    FILE                                        LINES RELEVANT   MISSED
+100.0% lib/meu_app/contas.ex                          40       12        0
+ 75.0% lib/meu_app/relatorios.ex                      80       24        6
+----------------
+```
+
+A coluna `COV` é a porcentagem de linhas relevantes que algum teste executou. Use isso como
+um **mapa**, não como uma nota: 100% de cobertura não significa que o código está correto —
+significa apenas que cada linha rodou ao menos uma vez. Mas linhas com **0%** de cobertura
+são um sinal claro de código que **nenhum** teste exercita, e merecem sua atenção.
+
+### Configurando a cobertura no `mix.exs`
+
+A tabela ASCII é só o padrão. Você pode ajustar o comportamento da cobertura na função
+`project/0` do `mix.exs`, com a chave **`:test_coverage`**. Dois ajustes muito úteis:
+
+```elixir
+# mix.exs
+def project do
+  [
+    app: :meu_app,
+    # ...
+    test_coverage: [
+      summary: [threshold: 80]
+    ]
+  ]
+end
+```
+
+- **`summary`** imprime um resumo no fim e, com `threshold: 80`, faz o `mix test --cover`
+  **falhar** (código de saída diferente de zero) se a cobertura total ficar **abaixo de 80%**.
+  Isso é o que torna a cobertura útil em **integração contínua (CI)**: o pipeline reprova um PR
+  que derruba a cobertura. Defina o número conforme a maturidade do projeto (não persiga 100%
+  cegamente).
+- Você também pode listar módulos a **ignorar** com `ignore_modules: [...]` — útil para excluir
+  código gerado, structs sem lógica, etc.
+
+Para um relatório **navegável** (HTML) em vez da tabela de texto, e para os formatos que
+ferramentas de CI consomem, a biblioteca mais usada na comunidade é a **ExCoveralls**. Ela
+substitui o coletor padrão e gera saídas como HTML local ou envia os dados para serviços de
+cobertura. Em resumo, você adiciona a dependência e troca a tarefa de teste:
+
+```elixir
+# mix.exs (deps)
+{:excoveralls, "~> 0.18", only: :test}
+
+# mix.exs (project)
+test_coverage: [tool: ExCoveralls]
+```
+
+```bash
+mix coveralls          # resumo no terminal
+mix coveralls.html     # gera um relatório HTML navegável em cover/
+```
+
+:::note[Leitura complementar]
+Você **não precisa** da ExCoveralls para este curso — o `mix test --cover` embutido já dá o mapa
+de pontos cegos. Mas vale saber que ela existe: é o caminho padrão quando o projeto cresce e você
+quer relatório HTML, formatos para CI e um _threshold_ que reprova o build. Fica como referência
+para quando você montar projetos de verdade.
+:::
+
+## 🧪 Experimente no IEx
+
+Diferente das lições anteriores, testes não rodam linha a linha no IEx — eles vivem em um
+arquivo. Salve o código abaixo em um arquivo chamado `suite.exs` e rode com `elixir suite.exs`
+no terminal. Repare que aqui chamamos `ExUnit.start()` no topo, o que o `mix` faria por você
+em um projeto real.
+
+```elixir
+# suite.exs
+ExUnit.start()
+
+defmodule MatematicaTest do
+  use ExUnit.Case, async: true
+
+  @tag :rapido
+  test "soma" do
+    assert 1 + 1 == 2
+  end
+
+  @tag :lento
+  test "multiplicação" do
+    assert 2 * 3 == 6
+  end
+
+  @tag :skip
+  test "ainda não implementado" do
+    assert false
+  end
+end
+```
+
+Rodando o arquivo, você vê a contagem com o teste pulado:
+
+```bash
+$ elixir suite.exs
+Running ExUnit with seed: 666351, max_cases: 22
+
+*..
+Finished in 0.04 seconds (0.04s on load, 0.00s async, 0.00s sync)
+3 tests, 0 failures, 1 skipped
+```
+
+O `*` no traço de progresso é justamente o teste pulado pelo `:skip`. Agora troque o topo do
+arquivo para excluir a tag `:lento` e rode de novo:
+
+```elixir
+# troque a primeira linha por:
+ExUnit.start(exclude: [:lento])
+```
+
+```bash
+$ elixir suite.exs
+Running ExUnit with seed: 276387, max_cases: 22
+Excluding tags: [:lento]
+
+*.
+Finished in 0.04 seconds (0.04s on load, 0.00s async, 0.00s sync)
+2 tests, 0 failures, 1 skipped (1 excluded)
+```
+
+Veja a linha `Excluding tags: [:lento]` e o `(1 excluded)` no fim: o `ExUnit` deixou o teste
+`:lento` de fora. O equivalente em um projeto `mix` seria `mix test --exclude lento`.
+
+## ⚠️ Erros comuns
+
+:::warning
+**`async: true` com estado compartilhado quebra a suíte.** Este é o erro mais perigoso porque
+ele **não falha sempre** — falha de vez em quando, dependendo da ordem em que os testes
+correm. Veja um exemplo clássico, dois módulos `async` mexendo no **mesmo** processo nomeado:
+
+```elixir
+defmodule ContadorA do
+  use ExUnit.Case, async: true
+
+  test "começa zerado" do
+    Agent.start_link(fn -> 0 end, name: :placar)
+    assert Agent.get(:placar, & &1) == 0
+  end
+end
+
+defmodule ContadorB do
+  use ExUnit.Case, async: true
+
+  test "também começa zerado" do
+    Agent.start_link(fn -> 0 end, name: :placar)
+    Agent.update(:placar, &(&1 + 1))
+    assert Agent.get(:placar, & &1) == 1
+  end
+end
+```
+
+Como os dois usam o nome **`:placar`** e rodam em paralelo, o segundo `start_link` falha
+(`{:error, {:already_started, ...}}`) ou os updates de um vazam para o outro. O resultado é
+um teste que passa hoje e falha amanhã, sem você mudar nada. A correção é remover o estado
+global (use nomes únicos por teste ou processos não nomeados) **ou** marcar esses módulos
+como síncronos com `async: false`.
+:::
+
+Outros tropeços frequentes:
+
+- **Arquivo de teste sem `_test.exs`.** Se o `mix test` "não encontra" seus testes, confira o
+  nome do arquivo: ele **precisa** terminar em `_test.exs`. Um `contas_teste.exs` ou
+  `contas_test.ex` é ignorado.
+- **Confundir `--exclude` com `:skip`.** `--exclude` é uma decisão de **quem roda** a suíte
+  (na linha de comando); `:skip` é uma decisão **no código** de pausar um teste específico.
+- **Esperar paralelismo dentro de um módulo.** Os testes de um **mesmo** módulo rodam em
+  sequência mesmo com `async: true`. O paralelismo é **entre módulos**. Para ganhar
+  velocidade, divida testes em vários arquivos/módulos `async`.
+- **Achar que 100% de cobertura significa "sem bugs".** Cobertura mede linhas **executadas**,
+  não comportamentos **verificados**. Uma linha pode rodar sem que nenhum `assert` confira o
+  que ela produziu.
+
+## ✏️ Exercícios
+
+Para estes exercícios, crie arquivos `.exs` e rode com `elixir nome.exs`, ou monte um projeto
+com `mix new` e use `mix test`.
+
+**1. 🟢** Escreva um módulo de teste `StringsTest` com `use ExUnit.Case, async: true` e dois
+testes: um que verifica que `String.upcase("oi")` é `"OI"` e outro que verifica que
+`String.length("café")` é `4`. Rode e confirme que a saída mostra `2 tests, 0 failures`.
+
+**2. 🟢** Marque o segundo teste do exercício 1 com `@tag :skip` e rode de novo. O que muda na
+linha final da saída?
+
+**3. 🟡** Crie dois testes no mesmo módulo, um marcado com `@tag :rapido` e outro com
+`@tag :lento`. Configure o `ExUnit.start/1` para **excluir** a tag `:lento` por padrão. Rode e
+confirme, pela saída, que apenas o teste `:rapido` rodou.
+
+**4. 🟡** Use `@moduletag :integracao` para rotular um módulo inteiro com dois testes. Depois,
+sem mudar o código, descreva qual comando de `mix` rodaria **somente** esses testes e qual
+rodaria **tudo menos** eles.
+
+**5. 🔴** Explique por que o módulo abaixo **não** deveria ser `async: true` e proponha uma
+correção que permita torná-lo assíncrono com segurança.
+
+```elixir
+defmodule ConfigTest do
+  use ExUnit.Case, async: true
+
+  test "lê a config global" do
+    Application.put_env(:meu_app, :modo, :teste)
+    assert Application.get_env(:meu_app, :modo) == :teste
+  end
+end
+```
+
+**6. 🟡** Escreva um teste que inicie uma `Task` que envia `{:pronto, 7}` para o processo de
+teste (use `self()` e `send/2`) e afirme, com `assert_receive`, que a mensagem chegou — ligando
+o número `7` a uma variável e verificando que ela vale `7`.
+
+**7. 🟡** Escreva uma função `cumprimentar/1` que faz `IO.puts("Olá, #{nome}!")` e um teste que
+use `capture_io/1` para capturar a saída de `cumprimentar("Ana")`, afirmando (com `=~`) que ela
+contém `"Ana"`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+# strings_test.exs
+ExUnit.start()
+
+defmodule StringsTest do
+  use ExUnit.Case, async: true
+
+  test "upcase" do
+    assert String.upcase("oi") == "OI"
+  end
+
+  test "length conta caracteres" do
+    assert String.length("café") == 4
+  end
+end
+```
+
+```bash
+$ elixir strings_test.exs
+Running ExUnit with seed: 111111, max_cases: 22
+
+..
+Finished in 0.04 seconds (0.04s on load, 0.00s async, 0.00s sync)
+2 tests, 0 failures
+```
+
+**2.** Basta colocar `@tag :skip` logo antes do segundo `test`:
+
+```elixir
+@tag :skip
+test "length conta caracteres" do
+  assert String.length("café") == 4
+end
+```
+
+A última linha passa a contar o teste pulado:
+
+```bash
+2 tests, 0 failures, 1 skipped
+```
+
+O teste não roda, mas continua aparecendo na contagem como `skipped` — um lembrete de que há
+algo pausado de propósito.
+
+**3.**
+
+```elixir
+# filtro_test.exs
+ExUnit.start(exclude: [:lento])
+
+defmodule FiltroTest do
+  use ExUnit.Case, async: true
+
+  @tag :rapido
+  test "teste rápido" do
+    assert :ok == :ok
+  end
+
+  @tag :lento
+  test "teste lento" do
+    assert true
+  end
+end
+```
+
+```bash
+$ elixir filtro_test.exs
+Running ExUnit with seed: 276387, max_cases: 22
+Excluding tags: [:lento]
+
+.
+Finished in 0.04 seconds (0.04s on load, 0.00s async, 0.00s sync)
+1 test, 0 failures (1 excluded)
+```
+
+A linha `Excluding tags: [:lento]` e o `(1 excluded)` confirmam que só o teste `:rapido`
+rodou. Para rodar o lento naquela execução: `mix test --include lento` (em um projeto `mix`).
+
+**4.**
+
+```elixir
+defmodule PagamentosTest do
+  use ExUnit.Case, async: true
+  @moduletag :integracao
+
+  test "cobra cartão válido" do
+    assert true
+  end
+
+  test "recusa cartão sem saldo" do
+    assert true
+  end
+end
+```
+
+- Rodar **somente** estes testes: `mix test --only integracao`.
+- Rodar **tudo menos** eles: `mix test --exclude integracao`.
+
+Como o `@moduletag` aplica a tag aos dois testes de uma vez, ambos são selecionados (ou
+excluídos) juntos.
+
+**5.** O módulo chama `Application.put_env/3`, que altera a **configuração global** da
+aplicação. Se dois módulos `async` mexerem na mesma chave ao mesmo tempo, um sobrescreve o
+valor do outro no meio do caminho, e os asserts ficam instáveis (_flaky_).
+
+A correção mais simples é torná-lo **síncrono**:
+
+```elixir
+defmodule ConfigTest do
+  use ExUnit.Case, async: false
+  # ...
+end
+```
+
+Assim o `ExUnit` garante que esse módulo roda sozinho, sem ninguém disputando a config
+global. Uma alternativa, se você quiser manter o paralelismo, é **não** depender de estado
+global: passe o valor explicitamente para a função sob teste em vez de gravá-lo na config da
+aplicação — aí o teste vira puro e pode ser `async: true` sem risco.
+
+**6.**
+
+```elixir
+# mensagem_test.exs
+ExUnit.start()
+
+defmodule MensagemTest do
+  use ExUnit.Case, async: true
+
+  test "a task avisa o processo de teste" do
+    pai = self()
+    Task.start(fn -> send(pai, {:pronto, 7}) end)
+
+    assert_receive {:pronto, valor}
+    assert valor == 7
+  end
+end
+```
+
+O `assert_receive {:pronto, valor}` espera (até 100 ms) a mensagem chegar à caixa do processo de
+teste, casa o padrão e liga `valor` ao `7` que veio dentro da tupla.
+
+**7.**
+
+```elixir
+# saida_test.exs
+ExUnit.start()
+
+defmodule Saudacao do
+  def cumprimentar(nome), do: IO.puts("Olá, #{nome}!")
+end
+
+defmodule SaudacaoTest do
+  use ExUnit.Case, async: true
+  import ExUnit.CaptureIO
+
+  test "a saudação contém o nome" do
+    saida = capture_io(fn -> Saudacao.cumprimentar("Ana") end)
+    assert saida =~ "Ana"
+  end
+end
+```
+
+`capture_io/1` roda a função e devolve, como string, tudo que ela imprimiu (incluindo o `\n`
+final do `IO.puts`); o `=~` confirma que essa string **contém** `"Ana"`, sem precisar acertar o
+texto inteiro.
+
+</details>
+
+## 📎 Resumo
+
+- **`async: true`** roda módulos de teste **em paralelo**, acelerando a suíte. O paralelismo é
+  **entre módulos**, não entre os testes de um mesmo módulo.
+- Use `async` quando os testes **não compartilham estado global**; deixe síncrono o que mexe
+  em banco sem isolamento, variáveis de ambiente, config da aplicação ou processos nomeados.
+- **`@tag`** rotula um teste e **`@moduletag`** rotula o módulo inteiro. Filtre com
+  `mix test --only tag` e `mix test --exclude tag`.
+- A tag **`:skip`** pausa um teste no código; ele aparece como `skipped` na contagem.
+- **`ExUnit.start/1`** e **`ExUnit.configure/1`** (no `test_helper.exs`) fixam filtros, semente
+  e timeouts sem depender de flags da linha de comando.
+- **`assert_receive`** (espera) e **`assert_received`** (checa agora) afirmam que uma mensagem
+  chegou à caixa do processo de teste; `refute_receive` / `refute_received` afirmam o contrário.
+- **`capture_io/1`** e **`capture_log/1`** capturam como string o que uma função imprime ou loga;
+  a tag **`capture_log: true`** silencia o log de um teste/módulo.
+- A pasta **`test/`** espelha a `lib/`; arquivos de teste terminam em **`_test.exs`**.
+- **`mix test --cover`** mede quais linhas foram executadas — um mapa de pontos cegos, não uma
+  garantia de ausência de bugs. Configure `:test_coverage` (com `summary`/`threshold`) no
+  `mix.exs`; **ExCoveralls** dá relatório HTML e integração com CI.
+
+## ➡️ Próximos passos
+
+Vimos como acelerar e organizar a suíte. Mas e os testes nas **bordas** do sistema, onde há
+mesmo efeitos colaterais — rede, serviços externos, relógio? Esses não dá para deixar puros, e
+é aí que entram os _mocks_. Na próxima lição vamos isolar essas dependências do jeito
+idiomático em Elixir.
+
+👉 [Mocks com Mox](./mocks-com-mox)

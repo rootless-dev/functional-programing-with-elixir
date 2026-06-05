@@ -1,0 +1,491 @@
+---
+sidebar_position: 7
+title: "E-mail com Swoosh"
+description: "Compor e enviar e-mails com o Swoosh, escolher adapters e integrar o envio com o Oban na fila :mailers."
+---
+
+# E-mail com Swoosh
+
+Até aqui, sempre que falamos em "enviar um e-mail" o e-mail foi **de mentira**: um
+`Logger.info` fazendo de conta. Chegou a hora de fechar essa lacuna. No ecossistema Phoenix,
+a biblioteca padrão para e-mail é o **Swoosh** — ela já vem incluída quando você gera um app
+novo com `mix phx.new`. Nesta lição você vai **compor** um e-mail, **enviá-lo** por um
+_mailer_, entender os **adapters** (do mailbox local em desenvolvimento ao SMTP/Sendgrid em
+produção) e, o mais importante para este módulo, **integrar o envio com o Oban**, enfileirando
+cada e-mail numa fila dedicada `:mailers`.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Swoosh** e as duas peças que ele separa: o **e-mail** (um dado) e o **Mailer**
+  (quem entrega).
+- Como **compor** um `Swoosh.Email` com `from/to/subject/text_body/html_body`.
+- Como **enviar** com `Mailer.deliver/1` e por que ele devolve uma tupla `{:ok, _}`/`{:error, _}`.
+- Os **adapters**: `Swoosh.Adapters.Local` (mailbox em `/dev/mailbox`) para desenvolvimento e
+  SMTP/Sendgrid/Mailgun para produção.
+- Como **enfileirar** o envio no **Oban**, na fila `:mailers`, para não prender a requisição.
+
+## 📖 Por que uma biblioteca só para e-mail?
+
+Enviar um e-mail parece trivial — "é só abrir uma conexão SMTP e mandar". Na prática, há muita
+coisa repetida: montar o cabeçalho corretamente, lidar com corpo em texto **e** em HTML,
+escapar conteúdo, configurar TLS, trocar de provedor (de SMTP para um serviço como Sendgrid)
+sem reescrever a aplicação, e — em desenvolvimento — **não** sair disparando e-mails reais
+para endereços de teste.
+
+O **Swoosh** resolve isso separando o problema em **duas peças bem distintas**:
+
+- O **e-mail** é só um **dado**: uma struct `%Swoosh.Email{}` que você constrói com funções.
+  Ela não sabe **como** será entregue.
+- O **Mailer** é **quem entrega**. Ele é configurado com um **adapter** (SMTP, Sendgrid,
+  Local...) e expõe `deliver/1`. Trocar de provedor é trocar o adapter na config — o código que
+  **compõe** o e-mail não muda.
+
+:::tip[Vindo de POO]
+Se você vem de Java/.NET, o Swoosh é o equivalente ao `JavaMailSender` do Spring ou ao
+`MailKit`/`System.Net.Mail` — com uma diferença filosófica que já é familiar a esta altura do
+curso: o e-mail aqui é **imutável e sem comportamento**. Você não tem um objeto `Email` com
+métodos `send()` escondendo uma conexão; você tem um **mapa de dados** (`%Swoosh.Email{}`) que
+passa por uma função `deliver/1`. Compor o e-mail e entregá-lo são passos **separados** — o que
+torna trivial testar a composição sem nunca tocar a rede.
+:::
+
+## 📖 Compondo um e-mail
+
+Um e-mail no Swoosh é uma struct construída por **pipeline**: você parte de `Swoosh.Email.new/0`
+e vai acrescentando campos com funções como `from/2`, `to/2`, `subject/2`, `text_body/2` e
+`html_body/2`. Cada uma devolve o e-mail atualizado, no estilo de pipeline que você já conhece.
+
+```elixir
+import Swoosh.Email
+
+email =
+  new()
+  |> from({"TaskFlow", "no-reply@taskflow.dev"})
+  |> to({"Carlos", "carlos@exemplo.com"})
+  |> subject("Bem-vindo ao TaskFlow!")
+  |> text_body("Olá, Carlos! Sua conta foi criada com sucesso.")
+  |> html_body("<h1>Olá, Carlos!</h1><p>Sua conta foi criada com sucesso.</p>")
+```
+
+Alguns pontos:
+
+- `from/2` e `to/2` aceitam tanto uma string `"carlos@exemplo.com"` quanto uma tupla
+  `{"Nome", "email@exemplo.com"}` — a tupla coloca um **nome amigável** no cabeçalho.
+- `text_body/2` é o corpo em **texto puro**; `html_body/2`, o corpo em **HTML**. O ideal é
+  enviar os **dois**: clientes de e-mail que não renderizam HTML caem no texto.
+- `to/2` também aceita uma **lista** de destinatários. Há ainda `cc/2`, `bcc/2` e `reply_to/2`
+  para os casos que precisar.
+
+O resultado é só uma **struct** — nada foi enviado ainda. Você pode inspecioná-la, passá-la
+adiante, testá-la. A entrega é um passo separado.
+
+## 📖 O Mailer: quem entrega
+
+Quem **envia** o e-mail é o **Mailer**, um módulo seu que usa `Swoosh.Mailer`. Num app gerado
+pelo Phoenix, ele já existe em `lib/minha_app/mailer.ex`:
+
+```elixir
+defmodule MinhaApp.Mailer do
+  use Swoosh.Mailer, otp_app: :minha_app
+end
+```
+
+O `otp_app: :minha_app` diz ao Swoosh **onde** ler a configuração (qual adapter usar, com
+quais credenciais). A partir daí, enviar é uma linha:
+
+```elixir
+MinhaApp.Mailer.deliver(email)
+# => {:ok, %{id: "..."}}   (sucesso)
+# => {:error, motivo}       (falha — SMTP fora do ar, credencial errada, etc.)
+```
+
+O `deliver/1` devolve uma **tupla** `{:ok, _}` ou `{:error, _}` — e isso é importante: **o
+envio pode falhar**. O servidor SMTP pode estar fora do ar, a API do provedor pode recusar a
+chamada, a rede pode cair. Tratar esse retorno (em vez de ignorá-lo) é o que abre caminho para
+a integração com o Oban, mais à frente: um e-mail que falhou é um e-mail para **tentar de
+novo**.
+
+:::note
+Existe também `deliver!/1` (com bang), que **levanta uma exceção** em vez de devolver
+`{:error, _}`. Dentro de um worker do Oban, qualquer uma das formas serve — tanto a exceção
+quanto o `{:error, _}` fazem o job ser reagendado. Fora de um worker, prefira a versão sem bang
+e trate a tupla.
+:::
+
+## 📖 Adapters: do mailbox local ao SMTP de produção
+
+O **adapter** é a peça que decide **como** o e-mail sai. Você o escolhe na configuração, e o
+mesmo código de composição funciona com qualquer um. Os mais comuns:
+
+- **`Swoosh.Adapters.Local`** — não envia nada de verdade. Guarda os e-mails **na memória** e
+  os exibe num **mailbox** que você abre no navegador. É o adapter de **desenvolvimento**, e o
+  Phoenix já o configura por padrão.
+- **`Swoosh.Adapters.SMTP`** — fala SMTP com um servidor real (exige a dependência `:gen_smtp`).
+- **`Swoosh.Adapters.Sendgrid`**, **`Swoosh.Adapters.Mailgun`**, **`Swoosh.Adapters.AmazonSES`**
+  — falam com as **APIs** desses provedores (exigem um cliente HTTP, normalmente `:finch`).
+
+### Desenvolvimento: o mailbox local
+
+Em `config/dev.exs`, o app já vem com o adapter local:
+
+```elixir
+config :minha_app, MinhaApp.Mailer, adapter: Swoosh.Adapters.Local
+```
+
+Para **ver** os e-mails capturados, monte o painel do mailbox no roteador. Em
+`lib/minha_app_web/router.ex`:
+
+```elixir
+if Application.compile_env(:minha_app, :dev_routes) do
+  scope "/dev" do
+    pipe_through :browser
+
+    forward "/mailbox", Plug.Swoosh.MailboxPreview
+  end
+end
+```
+
+Com isso, todo e-mail "enviado" em desenvolvimento aparece em
+`http://localhost:4000/dev/mailbox` — você vê o assunto, o destinatário e os corpos (texto e
+HTML) renderizados, **sem disparar nada de verdade**. É o equivalente do Mailtrap/MailHog, só
+que embutido.
+
+### Produção: SMTP ou um provedor
+
+Em produção, troque o adapter em `config/runtime.exs`, lendo segredos de variáveis de ambiente:
+
+```elixir
+config :minha_app, MinhaApp.Mailer,
+  adapter: Swoosh.Adapters.Sendgrid,
+  api_key: System.get_env("SENDGRID_API_KEY")
+```
+
+Ou, com SMTP puro:
+
+```elixir
+config :minha_app, MinhaApp.Mailer,
+  adapter: Swoosh.Adapters.SMTP,
+  relay: "smtp.exemplo.com",
+  username: System.get_env("SMTP_USERNAME"),
+  password: System.get_env("SMTP_PASSWORD"),
+  port: 587,
+  tls: :always
+```
+
+O ponto a fixar: **só a configuração muda**. O módulo que monta o e-mail e chama
+`Mailer.deliver/1` é **idêntico** em desenvolvimento e em produção. Essa é a vantagem de
+separar o e-mail (dado) do mailer (entrega).
+
+:::note
+Adapters que falam com APIs HTTP (Sendgrid, Mailgun, SES) precisam de um cliente HTTP
+configurado. Num app Phoenix recente, o padrão é o **Finch**: adicione
+`{:swoosh, :api_client}` apontando para `Swoosh.ApiClient.Finch` na config e inclua um
+`{Finch, name: Swoosh.Finch}` na árvore de supervisão. O `mix phx.new` já deixa isso pronto;
+em apps antigos, confira a documentação do adapter.
+:::
+
+## 📖 Integrando com o Oban: a fila `:mailers`
+
+Aqui o módulo se fecha. Lembra do problema da [introdução](./introducao-mensageria): enviar
+e-mail **dentro** da requisição prende o usuário e quebra o cadastro se o provedor cair. A
+solução que já conhecemos é o **Oban** — só que, até agora, o `perform/1` do worker chamava um
+`Mailer` imaginário. Vamos ligar as duas pontas de verdade: o **worker compõe e entrega** o
+e-mail com o Swoosh.
+
+Por convenção, e-mails ficam numa fila própria chamada **`:mailers`**. Primeiro, declare-a na
+config do Oban (`config/config.exs`):
+
+```elixir
+config :minha_app, Oban,
+  repo: MinhaApp.Repo,
+  queues: [
+    default: 10,
+    mailers: 20
+  ]
+```
+
+Agora o worker. Ele recebe o `usuario_id` nos args, recarrega o usuário, **compõe** o e-mail e
+o **entrega** — tudo dentro do `perform/1`, fora do caminho da requisição:
+
+```elixir
+defmodule MinhaApp.Workers.EmailBoasVindas do
+  use Oban.Worker, queue: :mailers, max_attempts: 5
+
+  import Swoosh.Email
+
+  alias MinhaApp.{Contas, Mailer}
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"usuario_id" => usuario_id}}) do
+    usuario = Contas.get_usuario!(usuario_id)
+
+    email =
+      new()
+      |> from({"MinhaApp", "no-reply@minhaapp.dev"})
+      |> to({usuario.nome, usuario.email})
+      |> subject("Bem-vindo à MinhaApp!")
+      |> text_body("Olá, #{usuario.nome}! Sua conta foi criada com sucesso.")
+      |> html_body("<h1>Olá, #{usuario.nome}!</h1><p>Sua conta foi criada.</p>")
+
+    # deliver/1 devolve {:ok, _} ou {:error, _}.
+    # Devolver a própria tupla deixa o Oban reagendar em caso de falha.
+    Mailer.deliver(email)
+  end
+end
+```
+
+Repare em **dois detalhes** que amarram tudo o que vimos no módulo:
+
+- O **valor de retorno de `deliver/1` casa com o contrato do Oban**: `{:ok, _}` marca o job como
+  concluído; `{:error, _}` faz o Oban reagendar com _backoff_. Não precisamos converter nada — o
+  Swoosh já devolve a tupla que o `perform/1` espera. Se o provedor estiver fora do ar agora, a
+  próxima tentativa pode dar certo.
+- Passamos só o **`usuario_id`** nos args (que vira JSON no Postgres) e recarregamos o usuário
+  dentro do worker — exatamente a regra de "passe ids, não structs" que vimos no Oban.
+
+E o enfileiramento, no contexto, fica igual ao que já praticamos — uma linha que não espera o
+e-mail:
+
+```elixir
+def criar_usuario(attrs) do
+  with {:ok, usuario} <- inserir_usuario(attrs) do
+    %{usuario_id: usuario.id}
+    |> MinhaApp.Workers.EmailBoasVindas.new()
+    |> Oban.insert()
+
+    {:ok, usuario}
+  end
+end
+```
+
+A requisição responde na hora; o e-mail sai depois, na fila `:mailers`, com **retries** se
+falhar. É o casamento entre o **Swoosh** (compor e entregar) e o **Oban** (durabilidade e
+tolerância a falhas) — cada um fazendo o que faz de melhor.
+
+:::tip[Vindo de POO]
+Em uma stack tradicional, o "envio assíncrono de e-mail" costuma virar um serviço de fila
+(RabbitMQ) somado a uma biblioteca de jobs e a um cliente de e-mail — três peças que você
+amarra na mão. Aqui são **duas bibliotecas pequenas** que se encaixam pelo **formato dos
+dados**: o Swoosh produz uma tupla `{:ok, _}`/`{:error, _}`, e o Oban já fala exatamente essa
+linguagem. Não há cola arquitetural a escrever; é composição de funções.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Enviar o e-mail dentro da requisição.** Chamar `Mailer.deliver/1` direto no controller ou no
+LiveView, de forma síncrona, traz de volta **todos** os problemas que abrimos o módulo
+combatendo: o usuário espera o provedor responder e, se ele cair, a ação inteira falha.
+E-mail é trabalho assíncrono por natureza — **enfileire** com o Oban (fila `:mailers`) em vez de
+entregar na hora.
+:::
+
+Outros tropeços frequentes:
+
+- **Ignorar o retorno de `deliver/1`.** Tratar o envio como se nunca falhasse (descartar o
+  `{:error, _}`) faz você perder e-mails em silêncio. Dentro de um worker, **devolva** a tupla
+  (ou use `deliver!/1`) para o Oban reagendar; fora dele, **case** no resultado.
+- **Esquecer de declarar a fila `:mailers`.** Se o worker usa `queue: :mailers` mas você não
+  listou `mailers` na config de `queues` do Oban, ninguém processa esses jobs — eles ficam
+  acumulando como `available` para sempre (o mesmo erro do módulo de Oban, agora com e-mails).
+- **Achar que o adapter `Local` envia de verdade.** Em desenvolvimento, o `Swoosh.Adapters.Local`
+  **não** dispara nada — ele só guarda no mailbox. Se você espera um e-mail real chegar na sua
+  caixa durante o `dev`, vai estranhar. Para testar o envio real, troque o adapter (ou use um
+  serviço como Mailtrap).
+- **Enviar só HTML, sem `text_body`.** Clientes que não renderizam HTML (ou filtros anti-spam)
+  ficam sem conteúdo legível. Envie **sempre** as duas versões — `text_body/2` e `html_body/2`.
+
+## ✏️ Exercícios
+
+Assuma um app Phoenix com Swoosh (já incluído) e o Oban instalado e supervisionado, como nas
+lições anteriores. Tente cada exercício **antes** de abrir a solução.
+
+**1. 🟢** Componha um `%Swoosh.Email{}` de redefinição de senha: remetente
+`{"Suporte", "suporte@app.dev"}`, destinatário `{"Ana", "ana@exemplo.com"}`, assunto
+`"Redefina sua senha"`, com **texto** e **HTML** contendo um link fictício
+`https://app.dev/redefinir/abc123`. Mostre o pipeline de composição.
+
+**2. 🟢** Em uma frase, explique a diferença entre o `Swoosh.Adapters.Local` (usado em
+desenvolvimento) e um adapter como `Swoosh.Adapters.Sendgrid` (usado em produção). Qual deles
+realmente entrega o e-mail ao destinatário?
+
+**3. 🟡** Escreva um worker `App.Workers.EmailRecibo` na fila `:mailers` (`max_attempts: 5`)
+que receba `%{"pedido_id" => id}` nos args, recarregue o pedido com
+`App.Vendas.get_pedido!/1`, componha um e-mail de recibo para `pedido.cliente_email` e o
+entregue com `App.Mailer.deliver/1`. Garanta que o valor de retorno permita ao Oban reagendar
+em caso de falha.
+
+**4. 🟡** Você precisa adicionar a fila `:mailers` à config do Oban e enfileirar o
+`EmailRecibo` a partir do contexto, na **mesma transação** em que o pedido é criado. Mostre (a)
+o trecho de `queues` na config e (b) o `Ecto.Multi` que insere o pedido e enfileira o job.
+
+**5. 🔴** O worker abaixo está **errado** em dois pontos relacionados ao que aprendemos no
+módulo. Encontre os dois bugs e corrija.
+
+```elixir
+defmodule App.Workers.EmailNotificacao do
+  use Oban.Worker, queue: :notificacoes, max_attempts: 5
+
+  import Swoosh.Email
+  alias App.{Contas, Mailer}
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{usuario_id: id}}) do
+    usuario = Contas.get_usuario!(id)
+
+    new()
+    |> to({usuario.nome, usuario.email})
+    |> from({"App", "no-reply@app.dev"})
+    |> subject("Você tem uma novidade")
+    |> text_body("Olá!")
+    |> Mailer.deliver()
+
+    :ok
+  end
+end
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+import Swoosh.Email
+
+email =
+  new()
+  |> from({"Suporte", "suporte@app.dev"})
+  |> to({"Ana", "ana@exemplo.com"})
+  |> subject("Redefina sua senha")
+  |> text_body("Acesse https://app.dev/redefinir/abc123 para redefinir sua senha.")
+  |> html_body(~s(<p>Para redefinir sua senha, <a href="https://app.dev/redefinir/abc123">clique aqui</a>.</p>))
+```
+
+(Usamos o sigil `~s(...)` para escrever o HTML com aspas duplas internas sem precisar
+escapá-las.)
+
+**2.** O `Swoosh.Adapters.Local` **não entrega** o e-mail a ninguém: ele apenas guarda a
+mensagem na memória e a exibe no mailbox local (`/dev/mailbox`), para você inspecionar durante
+o desenvolvimento. O `Swoosh.Adapters.Sendgrid` é quem **realmente entrega**, falando com a API
+do Sendgrid para despachar o e-mail ao destinatário real.
+
+**3.**
+
+```elixir
+defmodule App.Workers.EmailRecibo do
+  use Oban.Worker, queue: :mailers, max_attempts: 5
+
+  import Swoosh.Email
+  alias App.{Vendas, Mailer}
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"pedido_id" => id}}) do
+    pedido = Vendas.get_pedido!(id)
+
+    email =
+      new()
+      |> from({"App", "no-reply@app.dev"})
+      |> to(pedido.cliente_email)
+      |> subject("Seu recibo do pedido ##{pedido.id}")
+      |> text_body("Obrigado pela compra! Total: #{pedido.total}.")
+
+    # Devolver a tupla de deliver/1 deixa o Oban reagendar se o envio falhar.
+    Mailer.deliver(email)
+  end
+end
+```
+
+A chave dos args é **string** (`"pedido_id"`), por causa do JSON, e devolvemos a **tupla** de
+`deliver/1` (sem forçar `:ok`), para que `{:error, _}` faça o Oban tentar de novo.
+
+**4.**
+
+(a) A fila na config do Oban:
+
+```elixir
+config :app, Oban,
+  repo: App.Repo,
+  queues: [default: 10, mailers: 20]
+```
+
+(b) O contexto, enfileirando na mesma transação:
+
+```elixir
+def criar_pedido(attrs) do
+  changeset = Pedido.changeset(%Pedido{}, attrs)
+
+  Ecto.Multi.new()
+  |> Ecto.Multi.insert(:pedido, changeset)
+  |> Oban.insert(:email, fn %{pedido: pedido} ->
+    App.Workers.EmailRecibo.new(%{pedido_id: pedido.id})
+  end)
+  |> App.Repo.transaction()
+end
+```
+
+Se o `insert` do pedido falhar, **nenhum** e-mail é enfileirado; e como `Oban.insert` é só um
+insert no mesmo Postgres, os dois acontecem **atomicamente**.
+
+**5.** Os dois bugs:
+
+1. O pattern `%{usuario_id: id}` usa chave **átomo**, mas os args do Oban chegam como
+   **string** (`"usuario_id"`), por causa do JSON. O `perform/1` nunca casaria.
+2. O `perform/1` **descarta** o retorno de `Mailer.deliver/1` e devolve `:ok` fixo. Se o envio
+   falhar, o Oban achará que o job deu certo e **nunca** tentará de novo — o e-mail se perde em
+   silêncio. (Bônus: a fila `:notificacoes` poderia ser `:mailers` por convenção, mas o erro de
+   verdade está no contrato de retorno.)
+
+Versão corrigida:
+
+```elixir
+defmodule App.Workers.EmailNotificacao do
+  use Oban.Worker, queue: :mailers, max_attempts: 5
+
+  import Swoosh.Email
+  alias App.{Contas, Mailer}
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"usuario_id" => id}}) do
+    usuario = Contas.get_usuario!(id)
+
+    email =
+      new()
+      |> from({"App", "no-reply@app.dev"})
+      |> to({usuario.nome, usuario.email})
+      |> subject("Você tem uma novidade")
+      |> text_body("Olá!")
+
+    Mailer.deliver(email)
+  end
+end
+```
+
+Agora o pattern casa as chaves **string** e devolvemos a **tupla** de `deliver/1`, deixando o
+Oban reagendar quando o envio falhar.
+
+</details>
+
+## 📎 Resumo
+
+- O **Swoosh** é a biblioteca padrão de e-mail no Phoenix (já incluída em apps novos). Ela
+  separa o **e-mail** (uma struct `%Swoosh.Email{}`, só dados) do **Mailer** (quem entrega, via
+  um adapter).
+- Compõe-se o e-mail por pipeline: `new()` mais `from/2`, `to/2`, `subject/2`, `text_body/2` e
+  `html_body/2` — envie **texto e HTML**.
+- O **Mailer** (`use Swoosh.Mailer`) entrega com `deliver/1`, que devolve `{:ok, _}` ou
+  `{:error, _}` — o envio **pode falhar**, e tratar isso é essencial.
+- Os **adapters** trocam só a config: `Swoosh.Adapters.Local` (mailbox em `/dev/mailbox`) para
+  desenvolvimento; **SMTP**, **Sendgrid**, **Mailgun**, **SES** para produção.
+- A integração canônica com o **Oban** enfileira o envio na fila **`:mailers`**: o worker
+  **compõe e entrega** o e-mail no `perform/1`, e o retorno de `deliver/1` casa direto com o
+  contrato do Oban (sucesso conclui o job, erro reagenda com _backoff_).
+
+## ➡️ Próximos passos
+
+Você já sabe enviar e-mails de verdade, fora do caminho da requisição. Agora vamos **juntar
+todas as peças do módulo** num pedaço real do TaskFlow: enfileirar notificações na criação de
+uma tarefa, varrer prazos com um job agendado e deixar tudo idempotente. O mesmo padrão de
+Oban + entrega assíncrona que acabamos de ver com o Swoosh, aplicado ponta a ponta.
+
+👉 [Mini-projeto: notificações assíncronas](./mini-projeto)

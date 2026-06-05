@@ -1,0 +1,387 @@
+---
+sidebar_position: 7
+title: "Behaviours"
+description: "Contratos de módulo com @callback e @behaviour: o equivalente a interfaces para módulos."
+---
+
+# Behaviours
+
+Quando você quer que vários módulos sejam **intercambiáveis** — adaptadores de pagamento,
+parsers de formato, estratégias de envio — precisa de uma forma de dizer "todo módulo desse
+tipo tem que ter estas funções". Esse "contrato" é o que um **behaviour** define. Se você já
+implementou uma _interface_ em Java ou C#, vai se sentir em casa — só que aqui o contrato é
+sobre **módulos**, não sobre objetos.
+
+## 🎯 O que você vai aprender
+
+- O que é um **behaviour** e por que ele é o contrato de módulo do Elixir.
+- Como **declarar** um contrato com `@callback` e **adotá-lo** com `@behaviour`.
+- Para que serve o `@impl true` e por que vale a pena usá-lo sempre.
+- A diferença entre **behaviour** (contrato por módulo) e **protocol** (polimorfismo por tipo de dado).
+- Os avisos que o compilador dá quando você esquece de implementar um callback.
+
+## 📖 O contrato: `@callback`
+
+Um behaviour é, na essência, uma **lista de assinaturas de funções** que um módulo precisa
+implementar. Você o define num módulo "de contrato" usando `@callback`. Cada `@callback`
+descreve o **nome**, os **argumentos** e o **tipo de retorno** esperado — mas **não** traz
+implementação. É só a promessa.
+
+Vamos modelar um contrato `Parser`: dado um texto, devolver `{:ok, valor}` ou `{:error, motivo}`.
+
+```elixir
+defmodule Parser do
+  @callback parse(texto :: String.t()) :: {:ok, term()} | {:error, String.t()}
+  @callback formato() :: atom()
+end
+```
+
+Repare que esse módulo **não faz nada** sozinho — ele apenas declara que qualquer
+"parser de verdade" terá uma função `parse/1` e uma `formato/0`, com esses formatos. A
+sintaxe `texto :: String.t()` é uma anotação de tipo (uma _typespec_): documenta a intenção
+e ajuda ferramentas como o Dialyzer, sem afetar a execução.
+
+## 📖 Adotando o contrato: `@behaviour` e `@impl`
+
+Agora um módulo concreto "assina" o contrato com `@behaviour` e implementa cada função.
+Marcamos cada implementação com `@impl true` — isso diz ao compilador "esta função existe
+**porque** o behaviour pediu".
+
+```elixir
+defmodule ParserInteiro do
+  @behaviour Parser
+
+  @impl true
+  def parse(texto) do
+    case Integer.parse(texto) do
+      {numero, ""} -> {:ok, numero}
+      _ -> {:error, "não é um inteiro válido"}
+    end
+  end
+
+  @impl true
+  def formato, do: :inteiro
+end
+```
+
+Um segundo módulo pode implementar o **mesmo** contrato de um jeito completamente diferente:
+
+```elixir
+defmodule ParserBooleano do
+  @behaviour Parser
+
+  @impl true
+  def parse("true"), do: {:ok, true}
+  def parse("false"), do: {:ok, false}
+  def parse(_outro), do: {:error, "esperava true ou false"}
+
+  @impl true
+  def formato, do: :booleano
+end
+```
+
+Os dois módulos têm a **mesma forma externa** (`parse/1` e `formato/0`), então qualquer
+código que receba "um parser" pode trabalhar com qualquer um deles sem saber qual é. É
+exatamente isso que um contrato compartilhado nos compra: **intercambiabilidade**.
+
+:::tip[Vindo de POO]
+Pense em `@callback` como os métodos declarados numa `interface`, e em `@behaviour Parser`
+como `class ParserInteiro implements Parser`. O `@impl true` é o primo do `@Override` do
+Java: marca que aquela função cumpre uma exigência do contrato. A diferença de mentalidade é
+que aqui o contrato vale para um **módulo** (um conjunto de funções), não para uma
+**instância** de objeto — afinal, em Elixir não há objetos, há módulos e dados.
+:::
+
+## 📖 Programando contra o contrato
+
+A beleza aparece quando você escreve código que depende **só do contrato**, recebendo o
+módulo a usar como um argumento comum:
+
+```elixir
+defmodule Conversor do
+  # `parser` é qualquer módulo que adote o behaviour Parser.
+  def converter(parser, texto) do
+    case parser.parse(texto) do
+      {:ok, valor} -> "[#{parser.formato()}] valor = #{inspect(valor)}"
+      {:error, motivo} -> "[#{parser.formato()}] erro: #{motivo}"
+    end
+  end
+end
+```
+
+```elixir
+Conversor.converter(ParserInteiro, "42")
+# => "[inteiro] valor = 42"
+
+Conversor.converter(ParserBooleano, "talvez")
+# => "[booleano] erro: esperava true ou false"
+```
+
+`Conversor` não conhece `ParserInteiro` nem `ParserBooleano` — ele conhece apenas o
+**contrato**. Trocar a estratégia é trocar o módulo passado. Esse é o padrão "adapter" /
+"strategy" feito do jeito Elixir: sem herança, sem injeção de dependência cerimoniosa,
+apenas um módulo como valor.
+
+:::note Um nome de módulo é só um átomo
+Pode parecer estranho que `parser.parse(texto)` funcione quando `parser` é um **módulo** —
+"estou chamando um método num átomo?". A chave é: em Elixir, **um nome de módulo é apenas um
+átomo** (`ParserInteiro` é o átomo `:"Elixir.ParserInteiro"`). E `modulo.parse(texto)` é uma
+**chamada dinâmica**: "chame a função `parse/1` do módulo que está guardado na variável
+`modulo`". É exatamente assim que passamos **comportamento como valor** — guardamos o módulo
+numa variável, numa lista ou num campo, e chamamos suas funções quando quisermos. Nada de
+objetos: só um átomo e uma função.
+:::
+
+## 📖 Behaviour x Protocol: quem decide o "como"?
+
+Elixir tem **duas** ferramentas de polimorfismo, e confundi-las é comum. A pergunta-chave é:
+**o que escolhe a implementação?**
+
+| Aspecto | **Behaviour** | **Protocol** |
+|---|---|---|
+| Polimorfismo por... | **módulo** (você escolhe e passa o módulo) | **tipo de dado** (o Elixir despacha pelo tipo do 1º argumento) |
+| Você declara com... | `@callback` | `defprotocol` |
+| Implementa com... | `@behaviour` + funções | `defimpl ... for: Tipo` |
+| Pergunta que responde | "qual módulo cumpre este contrato?" | "como esta operação funciona para **este tipo de dado**?" |
+| Exemplo típico | adapters, parsers, `GenServer` | `Enumerable`, `String.Chars`, `Inspect` |
+
+Em uma frase: **behaviour** é "um contrato que um módulo promete cumprir"; **protocol** é
+"uma função que se comporta diferente conforme o **tipo** do dado que recebe". Quando você
+faz `Conversor.converter(ParserInteiro, "42")`, **você** escolheu o módulo — isso é
+behaviour. Quando você faz `Enum.count(algo)` e funciona para listas, maps e ranges sem você
+dizer nada — o despacho é pelo tipo do dado — isso é protocol.
+
+:::note
+Muitos behaviours famosos vêm da própria OTP: `GenServer`, `Supervisor` e `Application` são
+todos behaviours. Quando você escreve `use GenServer`, está adotando um contrato com
+callbacks como `init/1` e `handle_call/3`. Você já estava usando behaviours sem saber.
+:::
+
+## 📖 Callbacks opcionais
+
+Às vezes um callback faz sentido só para alguns módulos. Você pode marcá-lo como **opcional**
+com `@optional_callbacks`, e aí omiti-lo não gera aviso:
+
+```elixir
+defmodule Parser do
+  @callback parse(texto :: String.t()) :: {:ok, term()} | {:error, String.t()}
+  @callback formato() :: atom()
+  @optional_callbacks formato: 0
+end
+```
+
+A sintaxe `formato: 0` significa "a função `formato` de aridade 0 é opcional". Sem essa
+linha, todos os callbacks são obrigatórios.
+
+## 🧪 Experimente no IEx
+
+Salve os módulos abaixo num arquivo `parser.exs` e carregue com `iex parser.exs`:
+
+```elixir
+defmodule Parser do
+  @callback parse(texto :: String.t()) :: {:ok, term()} | {:error, String.t()}
+  @callback formato() :: atom()
+end
+
+defmodule ParserInteiro do
+  @behaviour Parser
+
+  @impl true
+  def parse(texto) do
+    case Integer.parse(texto) do
+      {numero, ""} -> {:ok, numero}
+      _ -> {:error, "não é um inteiro válido"}
+    end
+  end
+
+  @impl true
+  def formato, do: :inteiro
+end
+```
+
+Agora explore no prompt:
+
+```elixir
+# 1. Chamar a implementação diretamente
+iex> ParserInteiro.parse("42")
+{:ok, 42}
+
+iex> ParserInteiro.parse("12x")
+{:error, "não é um inteiro válido"}
+
+# 2. Descobrir o formato
+iex> ParserInteiro.formato()
+:inteiro
+
+# 3. Perguntar ao contrato quais callbacks ele exige
+iex> Parser.behaviour_info(:callbacks)
+[parse: 1, formato: 0]
+
+# 4. Chamar via uma variável que guarda o módulo (polimorfismo por módulo)
+iex> parser = ParserInteiro
+ParserInteiro
+iex> parser.parse("7")
+{:ok, 7}
+```
+
+O passo 3 mostra algo interessante: o behaviour é **introspecível**. `behaviour_info/1` é
+gerado automaticamente e lista os callbacks declarados — útil para metaprogramação e
+ferramentas.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer de implementar um callback.** O compilador **não erra**, mas emite um aviso:
+  `warning: function formato/0 required by behaviour Parser is not implemented (in module ParserInteiro)`.
+  Trate avisos como erros — esse aqui vira um `UndefinedFunctionError` em produção na hora em
+  que alguém chamar `formato/0`.
+- **Não usar `@impl true`.** Funciona, mas você perde uma rede de proteção valiosa: com
+  `@impl`, se você **digitar errado** o nome do callback (ex.: `def parser/1` em vez de
+  `parse/1`), o compilador avisa que aquela função `@impl` não corresponde a nenhum callback
+  do behaviour. Sem `@impl`, o erro passa despercebido até alguém quebrar.
+- **Misturar funções com e sem `@impl` no mesmo módulo.** Se você marca **uma** função com
+  `@impl`, o Elixir passa a cobrar `@impl` (ou `@impl false`) nas demais funções públicas e
+  avisa. A recomendação é simples: ou marca todas as implementações de callback, ou nenhuma.
+- **Confundir com protocol.** Se o que muda a implementação é o **tipo do dado** recebido,
+  você quer um `defprotocol`, não um behaviour. Behaviour é quando **você** escolhe e passa o
+  módulo.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução.
+
+**1. 🟢** Defina um behaviour `Saudacao` com um único callback `saudar(nome :: String.t()) ::
+String.t()`. Depois crie um módulo `SaudacaoFormal` que adote o behaviour e implemente
+`saudar/1` devolvendo `"Prezado(a) <nome>"` (use interpolação de string).
+
+**2. 🟡** Crie um segundo módulo `SaudacaoInformal` que também adote `Saudacao` e devolva
+`"E aí, <nome>!"`. Em seguida, escreva uma função `Recepcao.receber(modulo, nome)` que receba
+**o módulo** e o nome e devolva a saudação correspondente. Teste com os dois módulos.
+
+**3. 🟡** No `ParserInteiro` da lição, **remova** a função `formato/0` e compile o arquivo.
+Qual aviso o compilador exibe? Em qual situação esse aviso vira um erro de verdade em tempo
+de execução?
+
+**4. 🔴** Defina um behaviour `Notificador` com dois callbacks:
+`enviar(destino :: String.t(), mensagem :: String.t()) :: :ok | {:error, term()}` e
+`canal() :: atom()`. Crie
+`NotificadorEmail` e `NotificadorSMS` implementando ambos (pode simular o envio só devolvendo
+`:ok`). Por fim, escreva `Disparador.disparar_todos(notificadores, destino, msg)` que receba
+uma **lista de módulos** e chame `enviar/2` em cada um, devolvendo uma lista de tuplas
+`{canal, resultado}`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Saudacao do
+  @callback saudar(nome :: String.t()) :: String.t()
+end
+
+defmodule SaudacaoFormal do
+  @behaviour Saudacao
+
+  @impl true
+  def saudar(nome), do: "Prezado(a) #{nome}"
+end
+
+SaudacaoFormal.saudar("Ana") # => "Prezado(a) Ana"
+```
+
+**2.**
+
+```elixir
+defmodule SaudacaoInformal do
+  @behaviour Saudacao
+
+  @impl true
+  def saudar(nome), do: "E aí, #{nome}!"
+end
+
+defmodule Recepcao do
+  def receber(modulo, nome), do: modulo.saudar(nome)
+end
+
+Recepcao.receber(SaudacaoFormal, "Bia")   # => "Prezado(a) Bia"
+Recepcao.receber(SaudacaoInformal, "Bia") # => "E aí, Bia!"
+```
+
+**3.** O compilador exibe:
+
+```
+warning: function formato/0 required by behaviour Parser is not implemented (in module ParserInteiro)
+```
+
+É **só um aviso**: o módulo compila. Mas ele vira um erro de execução
+(`UndefinedFunctionError`) no instante em que **algum código chamar** `ParserInteiro.formato()`
+— por exemplo, dentro de `Conversor.converter/2`. Por isso avisos de callback não implementado
+nunca devem ser ignorados.
+
+**4.**
+
+```elixir
+defmodule Notificador do
+  @callback enviar(destino :: String.t(), mensagem :: String.t()) :: :ok | {:error, term()}
+  @callback canal() :: atom()
+end
+
+defmodule NotificadorEmail do
+  @behaviour Notificador
+
+  @impl true
+  def enviar(_destino, _mensagem), do: :ok
+
+  @impl true
+  def canal, do: :email
+end
+
+defmodule NotificadorSMS do
+  @behaviour Notificador
+
+  @impl true
+  def enviar(_destino, _mensagem), do: :ok
+
+  @impl true
+  def canal, do: :sms
+end
+
+defmodule Disparador do
+  def disparar_todos(notificadores, destino, msg) do
+    Enum.map(notificadores, fn modulo ->
+      {modulo.canal(), modulo.enviar(destino, msg)}
+    end)
+  end
+end
+
+Disparador.disparar_todos([NotificadorEmail, NotificadorSMS], "ana@x.com", "Oi!")
+# => [email: :ok, sms: :ok]
+```
+
+A saída `[email: :ok, sms: :ok]` é a forma como o IEx mostra uma lista de tuplas de dois
+elementos em que o primeiro é um átomo — é uma _keyword list_, equivalente a
+`[{:email, :ok}, {:sms, :ok}]`.
+
+</details>
+
+## 📌 Resumo
+
+- Um **behaviour** é um **contrato de módulo**: uma lista de funções que um módulo promete
+  implementar.
+- Declare o contrato com `@callback` (só assinaturas, sem código) e adote-o com `@behaviour`.
+- Marque cada implementação com `@impl true` para ganhar verificação do compilador contra
+  erros de digitação e callbacks esquecidos.
+- **Behaviour** dá polimorfismo **por módulo** (você passa o módulo); **protocol** dá
+  polimorfismo **por tipo de dado** (o Elixir despacha pelo tipo).
+- Esquecer um callback gera **aviso** na compilação e vira `UndefinedFunctionError` se a
+  função faltante for chamada — nunca ignore esse aviso.
+
+## ➡️ Próximos passos
+
+Você já sabe modelar contratos e dados com structs, protocols e behaviours. Falta uma peça
+central de qualquer aplicação real: o que fazer quando as coisas **dão errado**. A seguir,
+vamos ver as estratégias de tratamento de erros idiomáticas em Elixir.
+
+👉 [Tratamento de erros](./tratamento-de-erros)

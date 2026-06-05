@@ -1,0 +1,581 @@
+---
+sidebar_position: 7
+title: "Views e templates HEEx"
+description: "Renderizar HTML com HEEx: assigns, o sigil ~H, templates, layouts e interpolação segura."
+---
+
+# Views e templates HEEx
+
+Até aqui o controller decidiu **o que** responder. Agora vamos cuidar de **como** esse HTML
+nasce. No Phoenix 1.7+ a peça que gera HTML é o **HEEx** — _HTML + Embedded Elixir_ —, e ela é
+muito mais do que um "buscar e substituir" em strings: o HEEx **entende** a árvore HTML, escapa
+conteúdo perigoso por você e ainda casa lindamente com o pattern matching que você já conhece.
+
+## 🎯 O que você vai aprender
+
+- O que é o **HEEx** e o **sigil `~H`**, e por que ele não é só "string com `#{}`".
+- Como um controller renderiza HTML através de um módulo **`...HTML`** com `embed_templates`
+  e arquivos **`.html.heex`**.
+- O que são **assigns** (`@variavel`) e como passá-los do controller para o template.
+- Como **interpolar** valores no HEEx do Phoenix 1.7+ (com `{ }`) e a forma clássica do EEx
+  (`<%= %>`), e quando usar cada uma.
+- Como funcionam os **layouts** (`root` e `app`) que "embrulham" cada página.
+- Por que o HEEx **escapa HTML automaticamente** — sua primeira linha de defesa contra **XSS**.
+
+## 📖 O sigil `~H`: HTML que o compilador entende
+
+Em muita gente que vem de POO, "renderizar uma view" é montar uma string com pedaços de HTML.
+O HEEx é diferente: ele é **compilado**. O Phoenix lê a marcação, valida que as tags fecham,
+separa o que é estático do que é dinâmico e gera código eficiente. Você escreve HEEx dentro do
+sigil `~H`:
+
+```elixir
+defmodule MeuAppWeb.SaudacaoHTML do
+  use MeuAppWeb, :html
+
+  def ola(assigns) do
+    ~H"""
+    <h1>Olá, {@nome}!</h1>
+    """
+  end
+end
+```
+
+Repare em três coisas:
+
+1. A função recebe um único argumento chamado **`assigns`** — esse nome é **obrigatório**,
+   porque o `~H` precisa enxergar essa variável para resolver os `@`.
+2. Dentro do template, `@nome` lê a chave `:nome` do mapa `assigns`. O `@` é um atalho: `@nome`
+   vira `assigns.nome`.
+3. As chaves `{@nome}` interpolam o valor **no meio da tag**. Falaremos disso já já.
+
+Uma função como essa, que recebe `assigns` e devolve HEEx, é um **function component**. É a
+unidade básica de renderização no Phoenix moderno — guarde o nome, vamos voltar a ela na próxima
+lição.
+
+:::tip[Vindo de POO]
+Se você usou **Thymeleaf** (Spring), **Razor** (ASP.NET) ou **ERB** (Rails), a ideia geral é
+familiar: um arquivo de marcação com "buracos" que recebem dados. A diferença é que esses
+engines, no fim, fazem **substituição de texto**. O HEEx **conhece a estrutura HTML**: ele sabe
+o que é atributo, o que é tag, o que é conteúdo. Por isso ele consegue escapar cada parte do
+jeito certo e te avisar, **em tempo de compilação**, que você esqueceu de fechar uma `<div>` —
+algo que Razor ou ERB só descobririam (talvez) no navegador.
+:::
+
+## 📖 Como um controller renderiza HTML
+
+No Phoenix 1.7+, cada controller tem um módulo de **HTML** companheiro. Se você tem o
+`PageController`, o HTML dele mora no `PageHTML`. O controller só decide qual template chamar e
+quais dados passar; o `PageHTML` é quem sabe desenhar.
+
+O controller usa `render/3`, informando o **átomo** do template e os **assigns**:
+
+```elixir
+defmodule MeuAppWeb.PageController do
+  use MeuAppWeb, :controller
+
+  def home(conn, _params) do
+    conn
+    |> assign(:nome, "Ana")
+    |> render(:home)
+  end
+end
+```
+
+O `assign(conn, :nome, "Ana")` coloca o par `nome: "Ana"` nos assigns da conexão. O
+`render(:home)` diz: "use o template `home` do meu módulo HTML". E onde está esse módulo? Aqui:
+
+```elixir
+defmodule MeuAppWeb.PageHTML do
+  use MeuAppWeb, :html
+
+  embed_templates "page_html/*"
+end
+```
+
+O `embed_templates "page_html/*"` é a mágica do 1.7+: ele varre a pasta `page_html/` e
+transforma **cada arquivo `.html.heex`** numa função component com o nome do arquivo. Assim,
+`page_html/home.html.heex` vira a função `home/1`, que é exatamente o que o `render(:home)`
+chama.
+
+A estrutura de pastas fica assim:
+
+```bash
+lib/meu_app_web/
+├── controllers/
+│   ├── page_controller.ex
+│   ├── page_html.ex            # o módulo PageHTML
+│   └── page_html/
+│       └── home.html.heex      # o template que vira home/1
+```
+
+E o template `home.html.heex` é HEEx puro:
+
+```heex
+<h1>Bem-vinda, {@nome}!</h1>
+
+<p>Esta página foi renderizada pelo PageHTML.</p>
+```
+
+:::note
+Você tem **duas formas** de escrever um template: como um **arquivo** `.html.heex` (separado,
+ótimo para páginas grandes) ou como uma **função** com `~H` dentro do módulo (ótimo para
+componentes pequenos). As duas geram a mesma coisa — uma função que recebe `assigns`. O
+`embed_templates` só automatiza a primeira forma.
+:::
+
+## 📖 Assigns: os dados que viajam até o template
+
+Os **assigns** são o mapa de dados que o controller entrega ao template. Tudo o que você quer
+mostrar na tela precisa estar lá. Há três jeitos de colocar valores nos assigns, todos
+equivalentes no fim:
+
+```elixir
+# 1. Um de cada vez, encadeando (mais legível para poucos valores)
+conn
+|> assign(:nome, "Ana")
+|> assign(:plano, :pro)
+|> render(:home)
+
+# 2. Vários de uma vez, com merge_assigns/2 (recebe uma keyword list)
+conn
+|> merge_assigns(nome: "Ana", plano: :pro)
+|> render(:home)
+
+# 3. Passando os assigns direto no render
+render(conn, :home, nome: "Ana", plano: :pro)
+```
+
+:::caution
+Numa `conn` de controller, `assign/3` só aceita **um par por vez** — não existe `assign(conn, %{...})`.
+Para vários valores de uma vez, use `merge_assigns/2` (keyword list). A forma com **mapa**
+(`assign(%{...})`) existe só em `Phoenix.Component`/`Phoenix.LiveView`, operando sobre `assigns`/`socket`,
+não sobre a `conn`.
+:::
+
+No template, cada chave vira um `@`:
+
+```heex
+<h1>Olá, {@nome}</h1>
+<p>Seu plano é {@plano}.</p>
+```
+
+O ponto-chave para quem vem de POO: **o template não tem acesso a nada além dos assigns**. Não
+existe "variável global da view" nem "estado do objeto". Se um dado não foi colocado nos
+assigns, ele simplesmente **não existe** no template. Isso é ótimo: a "interface" entre controller
+e template fica explícita — basta olhar o `render` para saber tudo o que o HTML pode usar.
+
+:::tip[Vindo de POO]
+Em Spring MVC, você adiciona dados ao `Model` (`model.addAttribute("nome", "Ana")`) e o
+Thymeleaf lê com `${nome}`. Em Rails, você expõe uma `@variavel` de instância no controller e o
+ERB a enxerga. Os **assigns** do Phoenix são exatamente esse "saco de dados" da view — só que,
+em vez de variáveis de instância de um objeto mutável, são chaves de um **mapa imutável** que
+acompanha a `conn`. Sem efeito colateral escondido: o que está no mapa é o que o template vê.
+:::
+
+## 📖 Interpolação: as chaves `{ }` do HEEx e o clássico `<%= %>`
+
+Aqui mora uma das maiores novidades do Phoenix 1.7+. Existem **duas** sintaxes para colocar
+valores dinâmicos no HEEx, e vale entender as duas.
+
+### A forma moderna: chaves `{ }`
+
+Desde o Phoenix 1.7, você pode interpolar Elixir com **chaves** dentro de atributos e de
+conteúdo de texto. É curto e limpo:
+
+```heex
+<a href={@url} class={@classe}>
+  {@texto_do_link}
+</a>
+```
+
+As chaves valem para **expressões simples** — ler um assign, chamar uma função, fazer uma conta.
+Você as usa tanto **dentro de um atributo** (`href={@url}`) quanto **no conteúdo** de uma tag
+(`{@texto_do_link}`).
+
+### A forma clássica do EEx: `<%= %>`
+
+A sintaxe de toda a vida do EEx continua válida e é necessária para **blocos** — `if`, `for`,
+`case` — que não cabem em chaves simples:
+
+```heex
+<%= if @logado do %>
+  <p>Bem-vinda de volta, {@nome}!</p>
+<% else %>
+  <p>Faça login para continuar.</p>
+<% end %>
+
+<ul>
+  <%= for item <- @itens do %>
+    <li>{item}</li>
+  <% end %>
+</ul>
+```
+
+Note a diferença sutil, herdada do EEx:
+
+- `<%= ... %>` (com o **`=`**) **imprime** o resultado no HTML.
+- `<% ... %>` (sem o `=`) **executa** mas **não imprime** — usado para o `else`, o `end`, etc.
+
+A regra prática do 1.7+: use **chaves `{ }`** para valores simples (a maioria dos casos) e
+**`<%= %>`** quando precisar de um **bloco** de controle de fluxo. Dentro de um bloco, o
+conteúdo continua sendo HEEx normal, então você pode usar `{ }` lá dentro à vontade — como no
+`<li>{item}</li>` acima.
+
+:::warning
+As chaves `{ }` do HEEx **não** são o `#{}` das strings de Elixir. Em HEEx, escreva `{@nome}`,
+**sem** o cerquilha. O `#{...}` continua valendo dentro de strings normais de Elixir, mas no
+corpo do template a interpolação é só com `{ }`.
+:::
+
+## 📖 Layouts: o que embrulha cada página
+
+Você nunca renderiza só o `<h1>` da sua página solto no navegador — ele precisa de um `<html>`,
+um `<head>`, talvez uma barra de navegação. Quem fornece essa "moldura" são os **layouts**. O
+Phoenix usa **dois**, aninhados:
+
+1. **Root layout** (`root.html.heex`) — o esqueleto da página: `<html>`, `<head>` com CSS/JS, o
+   `<body>`. Renderizado **uma vez** por requisição.
+2. **App layout** (`app.html.heex`) — fica **dentro** do root e traz o que é comum a todas as
+   páginas da aplicação: cabeçalho, menu, área de mensagens flash. É aqui que o conteúdo da sua
+   página é injetado.
+
+O encadeamento é: **root** contém o **app**, que por sua vez contém o **seu template**. O ponto
+onde o conteúdo "de dentro" é injetado é o `@inner_content`:
+
+```heex
+<!-- root.html.heex (simplificado) -->
+<!DOCTYPE html>
+<html lang="pt-br">
+  <head>
+    <meta charset="utf-8" />
+    <title>Meu App</title>
+    <link phx-track-static rel="stylesheet" href={~p"/assets/app.css"} />
+  </head>
+  <body>
+    {@inner_content}
+  </body>
+</html>
+```
+
+```heex
+<!-- app.html.heex (simplificado) -->
+<header>
+  <nav>
+    <a href={~p"/"}>Início</a>
+  </nav>
+</header>
+
+<main>
+  {@inner_content}
+</main>
+```
+
+Repare no `~p"/assets/app.css"` e no `~p"/"`: são as **rotas verificadas** (o sigil `~p`) que
+você viu na lição de rotas. Use-as também nos layouts — assim, se uma rota mudar, o Phoenix
+avisa em tempo de compilação que o link quebrou.
+
+No Phoenix 1.8, os layouts ficam em um módulo `Layouts` (em `components/layouts.ex`) e o app
+layout costuma ser um **function component** (`<Layouts.app flash={@flash}>...</Layouts.app>`).
+A ideia é a mesma: uma moldura reaproveitável que recebe o conteúdo da página por dentro.
+
+:::tip[Vindo de POO]
+Esse aninhamento de layouts é o equivalente direto ao **`_Layout.cshtml`** do Razor (com
+`@RenderBody()`), ao **layout de fragmentos** do Thymeleaf, ou ao **`application.html.erb`** do
+Rails (com `<%= yield %>`). O `@inner_content` do Phoenix é o irmão gêmeo do `yield` do Rails e
+do `RenderBody()` do Razor: o lugar onde o miolo da página é encaixado dentro da moldura.
+:::
+
+## 📖 Escape automático de HTML: segurança por padrão
+
+Esta é, talvez, a parte mais importante da lição. Suponha que `@nome` venha de um formulário e
+um usuário mal-intencionado tenha digitado `<script>roubarCookies()</script>` como nome. O que
+acontece?
+
+```heex
+<p>Olá, {@nome}!</p>
+```
+
+O HEEx **escapa** esse valor automaticamente. No HTML final, os caracteres perigosos viram
+entidades inofensivas:
+
+```html
+<p>Olá, &lt;script&gt;roubarCookies()&lt;/script&gt;!</p>
+```
+
+O navegador **mostra** o texto literal em vez de **executar** o script. Isso te protege, por
+padrão, contra **XSS** (_Cross-Site Scripting_) — uma das falhas web mais comuns. Você não
+precisa lembrar de escapar nada: o HEEx faz isso para **todo** valor interpolado.
+
+E quando você **realmente** quer injetar HTML confiável (digamos, um trecho que você mesmo gerou
+de forma segura)? Aí você precisa dizer explicitamente "isto é seguro", marcando o valor com
+`Phoenix.HTML.raw/1`:
+
+```elixir
+def conteudo(assigns) do
+  assigns = assign(assigns, :html_confiavel, Phoenix.HTML.raw("<strong>negrito</strong>"))
+
+  ~H"""
+  <div>{@html_confiavel}</div>
+  """
+end
+```
+
+A palavra `raw` é deliberadamente assustadora: ela desliga a proteção. Use-a **apenas** com
+conteúdo que você controla e confia — **nunca** com algo que veio direto do usuário.
+
+:::tip[Vindo de POO]
+Razor (`@modelo.Texto`) e Thymeleaf (`th:text`) também escapam por padrão, e você "desliga" com
+`Html.Raw(...)` / `th:utext`. O ERB do Rails é parecido: `<%= %>` escapa, e você libera com
+`raw(...)` ou `.html_safe`. Em todos eles a lição é a mesma — **o escape é o padrão e desligá-lo
+deve ser uma decisão consciente**. O HEEx só leva isso mais a sério porque entende a estrutura
+HTML e escapa de forma diferente conforme o valor esteja num atributo ou no texto.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer o `@` ao ler um assign.** Dentro do HEEx, escrever `{nome}` procura uma variável
+local chamada `nome` — que normalmente **não existe** — em vez do assign. Os valores que vieram
+do controller estão em `assigns`, e você os lê com `@`:
+
+```heex
+<!-- ERRADO: procura uma variável local `nome` -->
+<h1>Olá, {nome}</h1>
+
+<!-- CERTO: lê o assign :nome -->
+<h1>Olá, {@nome}</h1>
+```
+
+A exceção é dentro de um bloco `<%= for item <- @itens do %>`: ali `item` é uma variável
+**local** do `for`, e você a usa **sem** `@` (`<li>{item}</li>`). A regra fica: dados do
+controller usam `@`; variáveis criadas dentro do próprio template (no `for`, no `case`) **não**.
+:::
+
+Outros tropeços frequentes:
+
+- **Confundir as chaves do HEEx com a interpolação de string.** No template é `{@nome}` (sem
+  cerquilha). O `#{@nome}` é a sintaxe de strings de Elixir e **não** funciona como interpolação
+  no corpo do HEEx.
+- **Usar `{ }` para um bloco `if`/`for`.** As chaves só carregam **expressões simples**. Para
+  controle de fluxo com várias linhas, use `<%= if ... do %> ... <% end %>`.
+- **Esquecer o `=` no EEx.** `<% @nome %>` (sem o `=`) **executa** mas **não imprime** nada na
+  tela. Para mostrar o valor, é `<%= @nome %>` — ou, melhor ainda no 1.7+, `{@nome}`.
+- **Passar HTML do usuário para `raw/1`.** Isso reabre exatamente o buraco de XSS que o escape
+  automático fecha. Só use `raw/1` com conteúdo que **você** gerou e confia.
+- **Renderizar um template sem ter posto o assign.** Se o template usa `{@nome}` mas o
+  controller nunca fez `assign(:nome, ...)`, você recebe um `KeyError` ou um aviso de assign
+  inexistente. O template só enxerga o que você colocou nos assigns.
+
+## 🛠️ Na prática
+
+Vamos montar uma página renderizada por um controller, do zero, num projeto Phoenix.
+
+**1. Crie o projeto** (se ainda não tiver um) e entre nele:
+
+```bash
+mix phx.new meu_app
+cd meu_app
+mix deps.get
+```
+
+**2. Crie a tabela do banco** (o gerador padrão já configura o Postgres no `config/dev.exs`):
+
+```bash
+mix ecto.create
+```
+
+**3. Adicione uma rota** em `lib/meu_app_web/router.ex`, dentro do `scope "/"`:
+
+```elixir
+scope "/", MeuAppWeb do
+  pipe_through :browser
+
+  get "/", PageController, :home
+  get "/saudacao", PageController, :saudacao
+end
+```
+
+**4. Adicione a action no controller** `lib/meu_app_web/controllers/page_controller.ex`:
+
+```elixir
+def saudacao(conn, _params) do
+  conn
+  |> assign(:nome, "Ana")
+  |> assign(:itens, ["Elixir", "Phoenix", "HEEx"])
+  |> render(:saudacao)
+end
+```
+
+**5. Garanta que o `PageHTML` embute os templates** (no projeto novo já vem assim):
+
+```elixir
+defmodule MeuAppWeb.PageHTML do
+  use MeuAppWeb, :html
+
+  embed_templates "page_html/*"
+end
+```
+
+**6. Crie o template** em `lib/meu_app_web/controllers/page_html/saudacao.html.heex`:
+
+```heex
+<h1>Olá, {@nome}!</h1>
+
+<p>Você está aprendendo:</p>
+
+<ul>
+  <%= for item <- @itens do %>
+    <li>{item}</li>
+  <% end %>
+</ul>
+```
+
+**7. Suba o servidor** e abra a página no navegador:
+
+```bash
+mix phx.server
+# Acesse http://localhost:4000/saudacao
+```
+
+Você verá o nome interpolado e a lista renderizada — e tudo isso já embrulhado pelos layouts
+`root` e `app` que vieram no projeto.
+
+## ✏️ Exercícios
+
+Resolva cada um no seu projeto Phoenix **antes** de abrir a solução.
+
+**1. 🟢** No template `saudacao.html.heex`, adicione um novo assign `:cidade` (passado pelo
+controller com o valor `"Recife"`) e mostre-o num parágrafo, algo como `Você está em Recife.`.
+
+**2. 🟢** Ainda no mesmo template, adicione um link para a página inicial (`/`) usando a rota
+verificada `~p` e o texto `Voltar ao início`.
+
+**3. 🟡** Adicione um assign booleano `:premium`. No template, use um bloco `<%= if ... %>` para
+mostrar `<p>Conta premium ✨</p>` quando `@premium` for `true` e `<p>Conta gratuita</p>` caso
+contrário.
+
+**4. 🟡** Crie um assign `:comentario` com o valor `"<b>Oi!</b>"`. Mostre-o em um parágrafo e
+**preveja** o que aparece na tela. Depois confira no navegador e explique, em uma frase, por que
+aparece daquele jeito.
+
+**5. 🔴** Transforme o miolo do template numa **função component**: crie, no `PageHTML`, uma
+função `cartao(assigns)` que receba um assign `:titulo` e devolva, com `~H`, um
+`<div class="cartao"><h2>{@titulo}</h2></div>`. Depois chame-a de dentro do
+`saudacao.html.heex` com `<.cartao titulo="Bem-vinda!" />`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+No controller:
+
+```elixir
+def saudacao(conn, _params) do
+  conn
+  |> assign(:nome, "Ana")
+  |> assign(:cidade, "Recife")
+  |> assign(:itens, ["Elixir", "Phoenix", "HEEx"])
+  |> render(:saudacao)
+end
+```
+
+No template:
+
+```heex
+<p>Você está em {@cidade}.</p>
+```
+
+**2.**
+
+```heex
+<a href={~p"/"}>Voltar ao início</a>
+```
+
+Usamos a rota verificada `~p"/"` em vez de escrever `"/"` à mão: assim o Phoenix valida, em
+compilação, que essa rota realmente existe.
+
+**3.**
+
+No controller, adicione `|> assign(:premium, true)`. No template:
+
+```heex
+<%= if @premium do %>
+  <p>Conta premium ✨</p>
+<% else %>
+  <p>Conta gratuita</p>
+<% end %>
+```
+
+Como é um **bloco** de controle de fluxo, usamos `<%= if ... do %> ... <% end %>`, não as chaves
+`{ }`.
+
+**4.**
+
+No controller, `|> assign(:comentario, "<b>Oi!</b>")`. No template:
+
+```heex
+<p>{@comentario}</p>
+```
+
+Na tela aparece o **texto literal** `<b>Oi!</b>` — e **não** um "Oi!" em negrito. O HEEx
+escapou os caracteres `<` e `>` automaticamente (viraram `&lt;` e `&gt;`), justamente para
+impedir que conteúdo de dados seja interpretado como HTML. Esse é o escape automático que
+protege contra XSS.
+
+**5.**
+
+No `PageHTML`, adicione a função component:
+
+```elixir
+defmodule MeuAppWeb.PageHTML do
+  use MeuAppWeb, :html
+
+  embed_templates "page_html/*"
+
+  def cartao(assigns) do
+    ~H"""
+    <div class="cartao">
+      <h2>{@titulo}</h2>
+    </div>
+    """
+  end
+end
+```
+
+No `saudacao.html.heex`, chame o componente:
+
+```heex
+<.cartao titulo="Bem-vinda!" />
+```
+
+A sintaxe `<.cartao .../>` (com o ponto) chama uma função component **do mesmo módulo**. Os
+atributos da tag (`titulo="..."`) viram os assigns que a função recebe — por isso, dentro de
+`cartao/1`, lemos `{@titulo}`. É exatamente o tema da próxima lição.
+
+</details>
+
+## 📎 Resumo
+
+- O **HEEx** (`~H`) é HTML **compilado**: ele entende a árvore HTML, valida tags e escapa
+  conteúdo — não é simples substituição de texto.
+- Um controller renderiza HTML com `render(conn, :template)`, e o módulo **`...HTML`** usa
+  `embed_templates` para transformar cada **`.html.heex`** numa função que recebe `assigns`.
+- **Assigns** são o mapa imutável de dados que o controller entrega ao template; no HEEx você os
+  lê com **`@chave`**. O template só enxerga o que está nos assigns.
+- Interpole valores simples com as **chaves `{ }`** do Phoenix 1.7+ e use **`<%= %>`** para
+  **blocos** (`if`, `for`, `case`). `<%= %>` imprime; `<% %>` só executa.
+- **Layouts** (`root` e `app`) embrulham cada página; o conteúdo interno entra no
+  **`@inner_content`** — o equivalente ao `yield` do Rails ou ao `RenderBody()` do Razor.
+- O HEEx **escapa HTML automaticamente**, protegendo contra **XSS** por padrão. Só desligue
+  isso com `raw/1`, e apenas para conteúdo que você confia.
+
+## ➡️ Próximos passos
+
+Você renderizou HTML com assigns e até espiou uma **função component** no último exercício. Na
+próxima lição vamos a fundo nelas: como criar componentes reaproveitáveis, usar os
+**core_components** (`<.input>`, `<.button>`, `<.form>`) e montar formulários de verdade com
+`to_form/1`.
+
+👉 [Componentes e forms](./components-e-forms)

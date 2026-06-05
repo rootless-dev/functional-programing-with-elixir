@@ -1,0 +1,675 @@
+---
+sidebar_position: 7
+title: "Streams e uploads"
+description: "Listas grandes eficientes com streams e upload de arquivos ao vivo, além de hooks JS."
+---
+
+# Streams e uploads
+
+Até agora todo o estado da tela morava nos _assigns_, e isso funcionou muito bem. Mas há um
+momento em que essa abordagem cobra um preço: **listas grandes**. Mostrar mil pedidos, dez
+mil linhas de log ou um feed infinito guardando **tudo** na memória do processo é um
+desperdício — e às vezes um problema sério. Esta lição apresenta as duas ferramentas que o
+LiveView oferece para esses casos: **streams** (coleções eficientes) e **uploads ao vivo**
+(arquivos vindos do usuário). No fim, tocamos rapidamente nos **hooks JS**, a porta de
+entrada para JavaScript quando você realmente precisa dele.
+
+:::note
+Os exemplos abaixo são **ilustrativos**: trechos de código pensados para explicar cada
+conceito. Para vê-los rodando de verdade, você precisa de um projeto Phoenix configurado —
+mostramos o setup na seção "Na prática".
+:::
+
+## 🎯 O que você vai aprender
+
+- Por que manter uma **lista gigante** num assign pesa na memória do servidor.
+- Como usar **streams** para renderizar e atualizar coleções grandes de forma eficiente
+  (`stream/3`, `stream_insert/4`, `stream_delete/2` e `phx-update="stream"`).
+- Como receber arquivos do usuário com **uploads ao vivo**: `allow_upload/3`, o componente
+  `<.live_file_input>`, validação e `consume_uploaded_entries/3`.
+- Quando recorrer a um **hook JS** (`phx-hook`) para integrar uma biblioteca JavaScript, e como
+  ele conversa com o servidor (`pushEvent`/`handleEvent` e o retorno `{:reply, map, socket}`).
+
+## 📖 O problema: a lista que não para de crescer
+
+Imagine uma tela que mostra mensagens de um chat. A primeira ideia, vinda das lições
+anteriores, é guardar a lista num assign e ir acrescentando itens:
+
+```elixir
+def mount(_params, _session, socket) do
+  {:ok, assign(socket, mensagens: carregar_mensagens())}
+end
+
+def handle_info({:nova_mensagem, msg}, socket) do
+  {:noreply, update(socket, :mensagens, fn lista -> [msg | lista] end)}
+end
+```
+
+Funciona — até a lista crescer. O problema é que **o assign vive na memória do processo**
+do LiveView, e cada tela aberta é um processo. Com dez mil mensagens por tela e mil usuários
+conectados, você está guardando dez milhões de mensagens na RAM do servidor, **só para
+exibi-las**. Pior: a cada nova mensagem, o LiveView precisa reavaliar a coleção inteira para
+calcular o diff.
+
+O que você realmente quer é: enviar cada item ao navegador **uma vez**, deixá-lo no DOM e
+nunca mais remexer nele no servidor. É exatamente isso que um **stream** faz.
+
+## 📖 Streams: coleções que vivem no DOM, não na memória
+
+Um **stream** é uma coleção que o LiveView gerencia **sem manter os itens no estado do
+servidor**. Você diz "insira este item", "remova aquele", e o LiveView traduz isso em
+operações pontuais no DOM do navegador. Os dados ficam no cliente; o servidor guarda apenas
+o necessário para identificar cada elemento.
+
+Inicializamos um stream no `mount` com `stream/3`:
+
+```elixir
+def mount(_params, _session, socket) do
+  pedidos = Vendas.listar_pedidos()
+  {:ok, stream(socket, :pedidos, pedidos)}
+end
+```
+
+O primeiro argumento depois do socket é o **nome** do stream (`:pedidos`); o segundo é a
+coleção inicial. A partir daqui, `:pedidos` **não** é um assign comum — é um stream, e o
+acessamos no template por `@streams.pedidos`.
+
+No HEEx, marcamos o contêiner com `phx-update="stream"` e iteramos sobre o stream. Cada item
+chega como uma tupla `{dom_id, item}`:
+
+```heex
+<table>
+  <tbody id="pedidos" phx-update="stream">
+    <tr :for={{dom_id, pedido} <- @streams.pedidos} id={dom_id}>
+      <td>{pedido.id}</td>
+      <td>{pedido.cliente}</td>
+      <td>{pedido.total}</td>
+    </tr>
+  </tbody>
+</table>
+```
+
+Três detalhes são **obrigatórios** e não dá para esquecer:
+
+- O contêiner (`<tbody>` aqui) precisa de um **`id`**.
+- O contêiner precisa de **`phx-update="stream"`** — é isso que diz ao LiveView para tratar
+  os filhos como itens gerenciados, e não substituir o bloco inteiro a cada render.
+- Cada filho direto precisa do **`id={dom_id}`** que veio do stream. É por esse `id` que o
+  LiveView sabe **qual** linha inserir, atualizar ou remover.
+
+### Inserindo e removendo itens
+
+Para adicionar um item, use `stream_insert/4` (com a opção `at:`); para remover, `stream_delete/2`:
+
+```elixir
+def handle_info({:novo_pedido, pedido}, socket) do
+  # Insere no topo da lista (at: 0). Sem :at, vai para o fim.
+  {:noreply, stream_insert(socket, :pedidos, pedido, at: 0)}
+end
+
+def handle_event("excluir", %{"id" => id}, socket) do
+  pedido = Vendas.buscar_pedido!(id)
+  Vendas.excluir_pedido(pedido)
+  {:noreply, stream_delete(socket, :pedidos, pedido)}
+end
+```
+
+Repare: em nenhum momento carregamos a lista inteira para mexer nela. `stream_insert` manda
+ao navegador "acrescente **esta** linha"; `stream_delete` manda "remova a linha com **este**
+id". O servidor não guarda as outras mil linhas — elas já estão no DOM, e lá ficam.
+
+:::note
+A função real é `Phoenix.LiveView.stream_insert/4` — `stream_insert(socket, name, item, opts)`,
+em que `opts` (como `at:`) tem um valor padrão. Por isso você a verá chamada com **3
+argumentos** quando usa os defaults (`stream_insert(socket, :pedidos, pedido)`) e com **4**
+quando passa opções (`stream_insert(socket, :pedidos, pedido, at: 0)`). O mesmo vale para
+`stream/3` vs `stream/4`: o `reset: true` é apenas a opção do quarto argumento.
+:::
+
+`stream_insert` também serve para **atualizar** um item existente: se o `dom_id` já está no
+DOM, o LiveView substitui aquela linha em vez de criar uma nova. Por isso, depois de editar
+um pedido, basta reinseri-lo.
+
+:::tip[Vindo de POO/SPA]
+Se você já sofreu com **listas longas** numa SPA, conhece a dor: renderizar dez mil linhas
+no React trava o navegador, então você recorre a **virtualização** (react-window,
+react-virtualized) — uma camada que só desenha as linhas visíveis e recicla nós do DOM
+conforme você rola. É eficaz, mas é mais código, mais estado no cliente e mais um lugar para
+bugs.
+
+Os **streams** atacam o problema do **outro lado**: em vez de guardar tudo no cliente e
+renderizar só um pedaço, o servidor envia cada item **uma vez** e nunca mais o mantém em
+memória. Você não escreve lógica de reciclagem nem se preocupa com o estado da lista no
+servidor — declara `phx-update="stream"` e usa `stream_insert`/`stream_delete`. É menos
+peça móvel para uma necessidade extremamente comum.
+:::
+
+### Resetando o stream
+
+Quando o usuário aplica um filtro ou troca a ordenação, você quer **trocar** a coleção
+inteira, não acrescentar. Para isso, passe `reset: true`:
+
+```elixir
+def handle_event("filtrar", %{"status" => status}, socket) do
+  pedidos = Vendas.listar_pedidos(status: status)
+  {:noreply, stream(socket, :pedidos, pedidos, reset: true)}
+end
+```
+
+O `reset: true` limpa o que estava no DOM e repõe com a nova lista — perfeito para filtros,
+busca e ordenação.
+
+## 📖 Uploads ao vivo: arquivos sem sair da tela
+
+Agora a segunda ferramenta. Receber arquivos costuma ser chato: você lida com
+`multipart/form-data`, barras de progresso na mão, validação de tipo e tamanho. O LiveView
+embute tudo isso. O upload acontece pela **mesma** conexão WebSocket, com progresso ao vivo,
+sem recarregar a página.
+
+Tudo começa declarando o upload no `mount` com `allow_upload/3`:
+
+```elixir
+def mount(_params, _session, socket) do
+  socket =
+    socket
+    |> assign(:uploaded_files, [])
+    |> allow_upload(:avatar,
+      accept: ~w(.jpg .jpeg .png),
+      max_entries: 1,
+      max_file_size: 5_000_000
+    )
+
+  {:ok, socket}
+end
+```
+
+O primeiro argumento (`:avatar`) é o **nome** do upload. As opções declaram as **regras**:
+`accept` limita as extensões/tipos aceitos, `max_entries` quantos arquivos por vez e
+`max_file_size` o limite em bytes. O LiveView valida isso **no cliente e no servidor** — o
+usuário recebe feedback imediato, e você não confia cegamente no navegador.
+
+### O formulário e o seletor de arquivo
+
+No template, usamos um `<.form>` com `phx-change` (para validar enquanto o usuário escolhe) e
+`phx-submit` (para concluir), e o componente `<.live_file_input>` ligado à configuração do
+upload:
+
+```heex
+<.form for={@form} phx-change="validar" phx-submit="salvar">
+  <.live_file_input upload={@uploads.avatar} />
+  <.button type="submit">Enviar</.button>
+</.form>
+```
+
+A configuração de cada upload vive em `@uploads.avatar`. Dentro dela, `@uploads.avatar.entries`
+é a lista de arquivos que o usuário selecionou — cada um com progresso, nome e eventuais
+erros. Dá para desenhar a própria barra de progresso e o botão de cancelar:
+
+:::note
+Dois identificadores nos trechos abaixo vêm "de fora": `@form` viria de um
+`to_form(...)` no `mount` (por exemplo, `assign(socket, :form, to_form(%{}))`), e
+`error_to_string/1` é uma função privada gerada automaticamente pelo `mix phx.gen.live`
+— ela traduz códigos de erro como `:too_large` ou `:not_accepted` em mensagens legíveis.
+Como este formulário serve só ao upload, você também pode usar `<.form for={%{}} ...>`
+e dispensar o `@form`.
+:::
+
+```heex
+<section :for={entry <- @uploads.avatar.entries}>
+  <p>{entry.client_name} — {entry.progress}%</p>
+
+  <progress value={entry.progress} max="100">{entry.progress}%</progress>
+
+  <button
+    type="button"
+    phx-click="cancelar"
+    phx-value-ref={entry.ref}
+    aria-label="cancelar"
+  >
+    cancelar
+  </button>
+
+  <p :for={err <- upload_errors(@uploads.avatar, entry)}>
+    {error_to_string(err)}
+  </p>
+</section>
+```
+
+O `entry.ref` identifica aquele arquivo específico — é por ele que cancelamos uma entrada
+individual no servidor.
+
+### Validando e cancelando
+
+O `phx-change="validar"` dispara a cada mudança no formulário. Aqui o trabalho é mínimo,
+porque o `allow_upload` já cuida das regras — geralmente basta um `noreply`. O cancelamento
+usa `cancel_upload/3`:
+
+```elixir
+def handle_event("validar", _params, socket) do
+  {:noreply, socket}
+end
+
+def handle_event("cancelar", %{"ref" => ref}, socket) do
+  {:noreply, cancel_upload(socket, :avatar, ref)}
+end
+```
+
+### Consumindo os arquivos no submit
+
+O ponto central é o `phx-submit="salvar"`. É aqui que **consumimos** os arquivos enviados com
+`consume_uploaded_entries/3`. Essa função entrega, para cada entrada, o caminho do arquivo
+**temporário** no servidor; você o copia para onde quiser (disco, S3, etc.) e devolve
+`{:ok, valor}`:
+
+```elixir
+def handle_event("salvar", _params, socket) do
+  caminhos =
+    consume_uploaded_entries(socket, :avatar, fn %{path: caminho_tmp}, _entry ->
+      destino =
+        Path.join([:code.priv_dir(:meu_app), "static", "uploads", Path.basename(caminho_tmp)])
+
+      File.cp!(caminho_tmp, destino)
+      {:ok, "/uploads/" <> Path.basename(destino)}
+    end)
+
+  {:noreply, update(socket, :uploaded_files, &(&1 ++ caminhos))}
+end
+```
+
+Por que **consumir**? Porque o arquivo temporário só existe durante o processamento — o
+LiveView o apaga depois. Consumir é o seu momento de dizer "peguei este arquivo, agora ele é
+meu": copie-o para um lugar permanente e retorne onde ele ficou. Depois do `consume`, as
+entradas saem da lista de `entries` automaticamente.
+
+:::tip[Vindo de POO/SPA]
+Numa SPA, um upload decente costuma envolver uma biblioteca de _widget_ (Dropzone, Uploadcare,
+FilePond) ou bastante código manual: um endpoint de upload na API, `FormData`, `XMLHttpRequest`
+ou `fetch` com eventos de progresso, e tratamento de erros nos dois lados. São, de novo, **dois**
+lugares para manter em sincronia.
+
+No LiveView, o upload viaja pela conexão que **já existe**. Você declara as regras uma vez
+(`allow_upload`), desenha o progresso com os dados de `@uploads.avatar.entries` e finaliza
+com `consume_uploaded_entries`. O progresso ao vivo, a validação de tipo/tamanho e o
+cancelamento vêm de fábrica — sem endpoint extra, sem biblioteca de cliente.
+:::
+
+## 📖 Hooks JS: a porta de saída para o JavaScript
+
+O LiveView cobre quase tudo sem JavaScript seu. Mas há casos em que você **precisa** de
+código rodando no navegador: integrar um mapa (Leaflet), um gráfico (Chart.js), um editor de
+texto rico, ou reagir a eventos do DOM que o servidor não enxerga. Para isso existem os
+**hooks**.
+
+Um hook é um objeto JavaScript com _callbacks_ de ciclo de vida (`mounted`, `updated`,
+`destroyed`, ...). Você o registra ao iniciar o `LiveSocket` e o conecta a um elemento via o
+atributo `phx-hook`:
+
+```js
+// assets/js/app.js
+let Hooks = {}
+
+Hooks.Chart = {
+  mounted() {
+    // `this.el` é o elemento que tem phx-hook="Chart"
+    this.chart = new Chart(this.el, {
+      type: "line",
+      data: JSON.parse(this.el.dataset.points)
+    })
+  },
+  destroyed() {
+    this.chart.destroy()
+  }
+}
+
+let liveSocket = new LiveSocket("/live", Socket, {
+  params: { _csrf_token: csrfToken },
+  hooks: Hooks
+})
+```
+
+No HEEx, o elemento precisa de um **`id`** e do atributo `phx-hook` apontando para o nome do
+hook. Dados podem ir via `data-*`:
+
+```heex
+<canvas id="grafico-vendas" phx-hook="Chart" data-points={Jason.encode!(@pontos)}></canvas>
+```
+
+### O handshake hook ↔ servidor: `pushEvent` e `handleEvent`
+
+Um hook não é uma ilha: ele **conversa** com o LiveView pelos dois lados. Dentro de um
+_callback_ do hook, você tem acesso a duas funções essenciais:
+
+- **`this.pushEvent(nome, payload, callback)`** — o hook **envia** um evento ao servidor,
+  exatamente como um `phx-click` faria. Cai num `handle_event/3` no seu LiveView.
+- **`this.handleEvent(nome, callback)`** — o hook **escuta** eventos que o servidor empurra
+  para o cliente com `push_event/3` (do lado Elixir). É como o servidor "fala" com o hook.
+
+Veja o ciclo dos dois lados. No JavaScript, um hook que copia um texto para a área de
+transferência e avisa o servidor quando termina:
+
+```js
+Hooks.Copiar = {
+  mounted() {
+    this.el.addEventListener("click", () => {
+      navigator.clipboard.writeText(this.el.dataset.texto)
+      // Envia um evento ao servidor (cai no handle_event "copiado").
+      this.pushEvent("copiado", { id: this.el.dataset.id })
+    })
+
+    // Escuta um evento que o servidor pode empurrar (push_event).
+    this.handleEvent("destacar", ({ id }) => {
+      document.getElementById(id)?.classList.add("destacado")
+    })
+  }
+}
+```
+
+No Elixir, o `handle_event/3` correspondente trata o evento que o hook mandou e, se quiser,
+empurra outro de volta com `push_event/3`:
+
+```elixir
+def handle_event("copiado", %{"id" => id}, socket) do
+  {:noreply,
+   socket
+   |> put_flash(:info, "Copiado!")
+   # Empurra um evento para o cliente; o handleEvent("destacar", ...) o recebe.
+   |> push_event("destacar", %{id: id})}
+end
+```
+
+### Fechando o ciclo: `{:reply, map, socket}`
+
+Lembra que, na lição de **[Eventos](./eventos)**, dissemos que o `handle_event/3` pode retornar
+`{:reply, map, socket}` em vez de `{:noreply, socket}`, "quando um hook JavaScript está
+esperando resposta"? É **aqui** que esse caso se concretiza. Quando o hook chama
+`this.pushEvent` passando um **callback** como terceiro argumento, ele fica aguardando uma
+resposta — e o servidor a fornece com `{:reply, map, socket}`:
+
+```js
+Hooks.Salvar = {
+  mounted() {
+    this.el.addEventListener("click", () => {
+      // O terceiro argumento (callback) recebe o `reply` do servidor.
+      this.pushEvent("salvar", { dado: 42 }, (resposta) => {
+        console.log("o servidor respondeu:", resposta.status)
+      })
+    })
+  }
+}
+```
+
+```elixir
+def handle_event("salvar", %{"dado" => dado}, socket) do
+  # Responde diretamente ao callback do pushEvent no cliente.
+  {:reply, %{status: "ok", recebido: dado}, socket}
+end
+```
+
+O `map` do `{:reply, map, socket}` é serializado e entregue ao **callback** do `pushEvent`. Por
+isso o `:reply` é "raro": só faz sentido quando há um hook do **outro lado** aguardando aquele
+retorno específico. Na imensa maioria dos eventos (cliques, forms), você atualiza assigns e
+devolve `{:noreply, socket}`.
+
+A regra de ouro: hooks são a **exceção**, não a regra. Use-os para integrar bibliotecas de
+cliente ou comportamento que só o navegador conhece — não para lógica que o servidor já
+poderia fazer com eventos e assigns.
+
+## 🛠️ Na prática
+
+Vamos preparar o terreno para experimentar streams e uploads num projeto real.
+
+**1.** Crie (ou use) um projeto Phoenix:
+
+```bash
+mix phx.new vendas
+cd vendas
+mix deps.get
+```
+
+**2.** Gere um recurso completo com LiveView (ele já vem com `stream` no `index`):
+
+```bash
+mix phx.gen.live Vendas Pedido pedidos cliente:string total:decimal status:string
+```
+
+O gerador imprime as linhas de rota a adicionar. Em `lib/vendas_web/router.ex`, dentro do
+`scope "/"`, acrescente:
+
+```elixir
+live "/pedidos", PedidoLive.Index, :index
+live "/pedidos/new", PedidoLive.Index, :new
+live "/pedidos/:id/edit", PedidoLive.Index, :edit
+live "/pedidos/:id", PedidoLive.Show, :show
+live "/pedidos/:id/show/edit", PedidoLive.Show, :edit
+```
+
+**3.** Rode as migrações e suba o servidor:
+
+```bash
+mix ecto.create
+mix ecto.migrate
+mix phx.server
+```
+
+**4.** Acesse `http://localhost:4000/pedidos`. Abra o arquivo
+`lib/vendas_web/live/pedido_live/index.ex` e procure por `stream`: o gerador do Phoenix 1.7+
+**já usa streams** no `mount`, e o template `index.html.heex` já tem `phx-update="stream"`.
+Você está olhando para o padrão recomendado na prática. Tente adicionar uma rota de filtro
+por `status` e um `handle_event` com `reset: true`, como mostramos acima.
+
+Para o upload, adicione um campo de imagem ao formulário: no `mount` do `FormComponent` (ou do
+LiveView), chame `allow_upload(:foto, accept: ~w(.png .jpg), max_entries: 1)`, coloque um
+`<.live_file_input upload={@uploads.foto} />` no `<.form>` e consuma no `save` com
+`consume_uploaded_entries/3`.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Manter a lista gigante num assign em vez de usar stream.** Este é o erro central da lição.
+Guardar dez mil itens em `assign(socket, :itens, lista)` infla a memória de **cada** processo
+LiveView e força o cálculo de diff sobre a coleção inteira a cada render. Para coleções que
+crescem, use `stream/3` — os itens vão para o DOM e saem da memória do servidor.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `id` no contêiner ou o `id={dom_id}` nos filhos.** Sem o `id` no elemento com
+  `phx-update="stream"`, ou sem o `id` em cada filho direto, o LiveView não consegue casar os
+  itens e a renderização quebra ou se comporta de forma errada. Os dois `id` são obrigatórios.
+- **Tentar iterar o stream como uma lista comum.** Dentro de `@streams.pedidos` cada item é
+  uma tupla `{dom_id, item}`, não o item solto. Desestruture: `{dom_id, pedido} <- @streams.pedidos`.
+- **Acessar `@pedidos` em vez de `@streams.pedidos`.** Um stream **não** é um assign normal e
+  não pode ser lido fora do `phx-update="stream"`. Você não consegue, por exemplo, contar os
+  itens com `length(@streams.pedidos)` — o servidor não os mantém.
+- **Esquecer de `consume_uploaded_entries` no submit.** Se você não consumir as entradas, o
+  arquivo temporário é descartado e você fica sem nada. O `consume` é o passo que transforma o
+  arquivo temporário em algo permanente.
+- **Faltar `phx-change` no `<.form>` do upload.** Sem o `phx-change`, o LiveView não recebe as
+  seleções de arquivo e `@uploads.avatar.entries` fica sempre vazio.
+
+## ✏️ Exercícios
+
+Estes exercícios assumem um projeto Phoenix rodando (veja "Na prática"). Tente cada um
+**antes** de abrir a solução.
+
+**1. 🟢** Você tem uma tabela de produtos renderizada com stream. Escreva o trecho HEEx do
+`<tbody>` que itere sobre `@streams.produtos`, com o `id` no contêiner e o `id={dom_id}` em
+cada `<tr>`, mostrando `produto.nome` e `produto.preco`.
+
+**2. 🟢** Escreva um `handle_event/3` para o evento `"remover"` que recebe `%{"id" => id}`,
+busca o produto com `Catalogo.buscar_produto!(id)`, exclui com `Catalogo.excluir_produto/1` e
+remove a linha do stream `:produtos`.
+
+**3. 🟡** No `mount`, configure um upload chamado `:planilha` que aceite **apenas** arquivos
+`.csv`, permita **no máximo 1** arquivo e limite o tamanho a **2 MB**. Lembre de iniciar
+também um assign `:importados` como lista vazia.
+
+**4. 🟡** Escreva o `handle_event("filtrar", ...)` que recebe `%{"q" => termo}`, busca os
+produtos com `Catalogo.buscar(termo)` e **troca** toda a coleção do stream `:produtos`
+(em vez de acrescentar).
+
+**5. 🔴** Escreva o `handle_event("importar", ...)` que consome o upload `:planilha`,
+copiando cada arquivo temporário para `priv/static/uploads/` e guardando o caminho público
+(`/uploads/<nome>`) no assign `:importados`. Use `consume_uploaded_entries/3` e
+`File.cp!/2`.
+
+**6. 🟡** Escreva um **hook JS** chamado `Copiar` que, ao clicar no elemento, copie o texto de
+`data-texto` para a área de transferência (`navigator.clipboard.writeText`) e envie ao servidor
+um evento `"copiado"` via `this.pushEvent`. Mostre também o `handle_event("copiado", ...)` no
+LiveView que apenas exibe um flash de sucesso (retornando `{:noreply, socket}`). Não esqueça o
+`phx-hook` e o `id` no elemento HEEx.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```heex
+<tbody id="produtos" phx-update="stream">
+  <tr :for={{dom_id, produto} <- @streams.produtos} id={dom_id}>
+    <td>{produto.nome}</td>
+    <td>{produto.preco}</td>
+  </tr>
+</tbody>
+```
+
+Os dois `id` são essenciais: um no `<tbody>` (o contêiner com `phx-update="stream"`) e um em
+cada `<tr>`, vindo do `dom_id` que o stream fornece.
+
+**2.**
+
+```elixir
+def handle_event("remover", %{"id" => id}, socket) do
+  produto = Catalogo.buscar_produto!(id)
+  {:ok, _} = Catalogo.excluir_produto(produto)
+  {:noreply, stream_delete(socket, :produtos, produto)}
+end
+```
+
+`stream_delete/2` recebe o **próprio** produto (ou algo com o mesmo id) e remove a linha
+correspondente do DOM, sem tocar nas outras.
+
+**3.**
+
+```elixir
+def mount(_params, _session, socket) do
+  socket =
+    socket
+    |> assign(:importados, [])
+    |> allow_upload(:planilha,
+      accept: ~w(.csv),
+      max_entries: 1,
+      max_file_size: 2_000_000
+    )
+
+  {:ok, socket}
+end
+```
+
+`max_file_size` é em bytes, então 2 MB ≈ `2_000_000`.
+
+**4.**
+
+```elixir
+def handle_event("filtrar", %{"q" => termo}, socket) do
+  produtos = Catalogo.buscar(termo)
+  {:noreply, stream(socket, :produtos, produtos, reset: true)}
+end
+```
+
+O `reset: true` é o que diferencia "trocar a coleção" de "acrescentar itens": ele limpa o
+que estava no DOM e repõe com o novo resultado.
+
+**5.**
+
+```elixir
+def handle_event("importar", _params, socket) do
+  caminhos =
+    consume_uploaded_entries(socket, :planilha, fn %{path: tmp}, _entry ->
+      destino =
+        Path.join([:code.priv_dir(:meu_app), "static", "uploads", Path.basename(tmp)])
+
+      File.cp!(tmp, destino)
+      {:ok, "/uploads/" <> Path.basename(destino)}
+    end)
+
+  {:noreply, update(socket, :importados, &(&1 ++ caminhos))}
+end
+```
+
+Cada arquivo temporário (`tmp`) é copiado para a pasta pública e o caminho público
+retornado em `{:ok, ...}`. `consume_uploaded_entries/3` devolve a lista desses valores, que
+acrescentamos ao assign `:importados`. Após o consumo, as entradas saem de
+`@uploads.planilha.entries` sozinhas.
+
+**6.**
+
+No `assets/js/app.js`, defina e registre o hook:
+
+```js
+let Hooks = {}
+
+Hooks.Copiar = {
+  mounted() {
+    this.el.addEventListener("click", () => {
+      navigator.clipboard.writeText(this.el.dataset.texto)
+      this.pushEvent("copiado", {})
+    })
+  }
+}
+
+let liveSocket = new LiveSocket("/live", Socket, {
+  params: { _csrf_token: csrfToken },
+  hooks: Hooks
+})
+```
+
+No HEEx, o elemento precisa de `id` e `phx-hook`, com o texto em `data-texto`:
+
+```heex
+<button id="btn-copiar" phx-hook="Copiar" data-texto={@codigo}>Copiar código</button>
+```
+
+E no LiveView, o evento que o `pushEvent` disparou:
+
+```elixir
+def handle_event("copiado", _params, socket) do
+  {:noreply, put_flash(socket, :info, "Copiado para a área de transferência!")}
+end
+```
+
+O `pushEvent` envia o evento como se fosse um `phx-click`; como o servidor não precisa devolver
+nada ao cliente, basta `{:noreply, socket}`. Se o hook precisasse de uma resposta, passaríamos
+um callback no `pushEvent` e o servidor retornaria `{:reply, map, socket}`.
+
+</details>
+
+## 📎 Resumo
+
+- Guardar **listas grandes** num assign pesa na memória de **cada** processo LiveView e
+  encarece o cálculo de diff — para coleções que crescem, use **streams**.
+- Um **stream** mantém os itens no **DOM**, não no servidor: inicialize com `stream/3`,
+  marque o contêiner com `phx-update="stream"` e dê `id` ao contêiner **e** a cada filho
+  (`id={dom_id}`).
+- Atualize o stream com `stream_insert/4` (inserir ou atualizar — chamado com 3 args quando
+  usa os defaults, com 4 ao passar `at:`), `stream_delete/2` (remover) e `stream(..., reset: true)`
+  (trocar a coleção inteira, ótimo para filtros).
+- **Uploads ao vivo** viajam pela própria conexão WebSocket: declare com `allow_upload/3`,
+  use `<.live_file_input>` num `<.form>` com `phx-change`/`phx-submit`, mostre o progresso
+  via `@uploads.nome.entries` e finalize com `consume_uploaded_entries/3`.
+- **Consumir** é obrigatório: o arquivo temporário é apagado depois, então copie-o para um
+  lugar permanente e retorne onde ele ficou.
+- **Hooks JS** (`phx-hook`) são a porta de saída para JavaScript — use-os para integrar
+  bibliotecas de cliente, como exceção, não como regra. O hook conversa com o servidor por
+  **`this.pushEvent`** (envia evento, cai num `handle_event`) e **`this.handleEvent`** (recebe
+  eventos empurrados por `push_event/3`); quando o `pushEvent` espera resposta, o servidor a dá
+  com **`{:reply, map, socket}`**.
+
+## ➡️ Próximos passos
+
+Você já sabe exibir coleções grandes e receber arquivos. Falta a **outra metade** de qualquer
+app real: **navegar** sem recarregar a página — trocar de aba, aplicar filtros que ficam na URL,
+abrir modais de `new`/`edit`. É disso que trata a próxima lição, com `handle_params`,
+`live_action` e a diferença crucial entre `push_patch` e `push_navigate`.
+
+👉 [Navegação ao vivo](./navegacao-ao-vivo)

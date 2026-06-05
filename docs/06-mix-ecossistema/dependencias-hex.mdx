@@ -1,0 +1,467 @@
+---
+sidebar_position: 3
+title: "Dependências e Hex"
+description: "Adicionar bibliotecas com Hex, entender versionamento semântico e o lockfile."
+---
+
+# Dependências e Hex
+
+Nenhum projeto sério vive só da biblioteca padrão. Mais cedo ou mais tarde você vai querer
+um cliente HTTP, uma biblioteca de banco de dados ou um framework web. Em Elixir, puxar
+código de terceiros é simples e previsível: você declara o que quer, o Mix busca, e um
+arquivo de trava garante que todo mundo na equipe rode exatamente as mesmas versões. Vamos
+entender cada peça dessa engrenagem.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Hex** (`hex.pm`) e por que ele é o repositório de pacotes do ecossistema.
+- Como **declarar dependências** na função `deps/0` do `mix.exs`, com versões, `git` e `path`.
+- Os comandos `mix deps.get`, `mix deps.update` e `mix deps.tree`.
+- O papel do **`mix.lock`** (o _lockfile_) e por que ele vai para o controle de versão.
+- **Versionamento semântico** e o operador `~>`: o que `~> 1.2` e `~> 1.2.3` realmente permitem.
+- Como **achar pacotes** no `hex.pm` (e pelo terminal, com `mix hex.search`/`mix hex.info`) e
+  ler a documentação no `hexdocs.pm`.
+
+## 📖 O Hex: o repositório de pacotes
+
+O **Hex** é o gerenciador de pacotes do ecossistema Erlang/Elixir. Pense nele como o
+catálogo central onde bibliotecas são publicadas e de onde o Mix as baixa. O site
+[`hex.pm`](https://hex.pm) é a "vitrine": você pesquisa um pacote, vê quantos downloads ele
+tem, qual a última versão e um link para a documentação.
+
+Cada pacote publicado no Hex tem:
+
+- um **nome** único (por exemplo, `jason`, `ecto`, `req`);
+- uma ou mais **versões** publicadas (`1.4.4`, `1.4.3`, ...);
+- a **documentação** correspondente, hospedada em [`hexdocs.pm`](https://hexdocs.pm).
+
+Na primeira vez que você for buscar dependências, o Mix pode pedir para instalar o próprio
+Hex localmente. É só confirmar:
+
+```bash
+mix local.hex
+```
+
+Na prática, vale instalar **dois** utilitários de uma vez na primeira configuração da máquina:
+
+```bash
+mix local.hex     # o gerenciador de pacotes (este capítulo)
+mix local.rebar   # o build do mundo Erlang, usado por algumas dependências
+```
+
+O `mix local.rebar` instala o **rebar3**, a ferramenta de build do Erlang. Muitas bibliotecas
+Elixir dependem, lá no fundo, de pacotes escritos em **Erlang**, e esses são compilados pelo
+rebar. Se ele faltar, um `mix deps.get` (ou a compilação seguinte) pode parar com um erro do
+tipo `Could not find rebar`. Instalar o par `local.hex` + `local.rebar` logo de cara evita
+esse bloqueio.
+
+:::tip[Vindo de POO]
+Se você vem do mundo Java, o Hex é o equivalente ao **Maven Central** (ou ao repositório do
+Gradle); se vem do JavaScript, é o **npm**. O papel é o mesmo: um lugar central de onde as
+bibliotecas são baixadas. A diferença é onde você **declara** o que precisa. Em Java isso
+fica no `pom.xml`/`build.gradle`; no Node, no `package.json`. Em Elixir, fica no **`mix.exs`**,
+que é o assunto da próxima seção.
+:::
+
+## 📖 Declarando dependências no `mix.exs`
+
+Quando você cria um projeto com `mix new`, o arquivo `mix.exs` já vem com uma função
+privada `deps/0`. É **lá** que as dependências moram. Ela devolve uma **lista** onde cada
+item é uma tupla `{:nome, requisito}`:
+
+```elixir
+# mix.exs
+defmodule MeuApp.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :meu_app,
+      version: "0.1.0",
+      elixir: "~> 1.19",
+      deps: deps()
+    ]
+  end
+
+  # A lista de dependências do projeto.
+  defp deps do
+    [
+      {:jason, "~> 1.4"},
+      {:req, "~> 0.5"}
+    ]
+  end
+end
+```
+
+Aqui pedimos duas bibliotecas: `jason` (codificação/decodificação de JSON) e `req` (um
+cliente HTTP moderno). Cada uma é uma tupla: o **átomo** com o nome do pacote no Hex e uma
+**string** com o requisito de versão. O operador `~>` define a **faixa** de versões aceitas
+— vamos detalhá-lo logo adiante.
+
+### Outras origens: `git` e `path`
+
+A maioria das dependências vem do Hex, mas nem todas. Às vezes você precisa de uma versão
+ainda não publicada (direto de um repositório Git) ou de uma biblioteca local que você está
+desenvolvendo ao lado (um caminho no disco). Para esses casos, a tupla muda:
+
+```elixir
+defp deps do
+  [
+    # Do Hex (o caso mais comum)
+    {:jason, "~> 1.4"},
+
+    # Direto de um repositório Git, fixando um branch ou uma tag
+    {:minha_lib, git: "https://github.com/usuario/minha_lib.git", branch: "main"},
+
+    # De um diretório local (útil para um pacote do mesmo monorepo)
+    {:lib_interna, path: "../lib_interna"}
+  ]
+end
+```
+
+Use `git` quando precisar de algo que ainda não foi publicado (ou de um _fork_ seu) e `path`
+quando estiver desenvolvendo duas bibliotecas em paralelo. No dia a dia, porém, o formato
+`{:nome, "~> x.y"}` apontando para o Hex é o que você mais vai escrever.
+
+## 📖 Buscar e instalar: `mix deps.get`
+
+Declarar a dependência no `mix.exs` **não** a baixa. Editar o arquivo é só dizer o que você
+**quer**. Para o Mix de fato resolver as versões, baixar o código e gravar o lockfile, você
+roda:
+
+```bash
+mix deps.get
+```
+
+A saída é parecida com esta (os números variam conforme as versões publicadas):
+
+```bash
+Resolving Hex dependencies...
+Resolution completed in 0.05s
+New:
+  jason 1.4.4
+  req 0.5.10
+* Getting jason (Hex package)
+* Getting req (Hex package)
+```
+
+A partir daí, as dependências ficam baixadas na pasta `deps/` do projeto e já podem ser
+usadas no seu código (com `import`, `alias` ou chamando os módulos diretamente). O Mix
+compila as dependências automaticamente na primeira vez que você compila o projeto.
+
+### Atualizar e inspecionar
+
+Outros dois comandos completam o ciclo:
+
+```bash
+# Atualiza UMA dependência para a versão mais nova permitida pelo requisito
+mix deps.update jason
+
+# Atualiza TODAS as dependências dentro das faixas declaradas
+mix deps.update --all
+
+# Mostra a árvore de dependências (incluindo as transitivas)
+mix deps.tree
+```
+
+O `mix deps.tree` é especialmente útil: ele mostra não só o que **você** pediu, mas também
+as dependências **das suas dependências** (as transitivas). A saída tem esta cara:
+
+```bash
+meu_app
+├── jason ~> 1.4 (Hex package)
+└── req ~> 0.5 (Hex package)
+    ├── finch ~> 0.13 (Hex package)
+    ├── jason ~> 1.0 (Hex package)
+    └── mime ~> 2.0 (Hex package)
+```
+
+Repare que `req` puxa `finch`, `jason` e `mime` por conta própria. Você não declarou essas
+três diretamente — elas vieram **junto**. Por isso o `deps.tree` é tão útil para entender de
+onde uma biblioteca surgiu.
+
+## 📖 Versionamento semântico e o operador `~>`
+
+Versões no Hex seguem o **versionamento semântico** (_SemVer_), no formato
+`MAJOR.MINOR.PATCH` — por exemplo, `1.4.4`. A ideia, em uma frase:
+
+- **MAJOR** (o `1`) muda quando há uma **quebra de compatibilidade**;
+- **MINOR** (o `4`) muda quando há **funcionalidade nova** compatível com o que já existia;
+- **PATCH** (o último `4`) muda em **correções** compatíveis.
+
+O operador `~>` (lê-se "_pessimista_") aproveita essa convenção para dizer "aceito
+atualizações **seguras**, mas não as que podem quebrar meu código". A regra prática é: o
+`~>` permite subir o **último número que você escreveu** e tudo abaixo dele, mas **não**
+deixa subir o número imediatamente à esquerda.
+
+| Requisito   | Aceita                                   | Significa, na prática                          |
+| ----------- | ---------------------------------------- | ---------------------------------------------- |
+| `~> 1.2`    | `>= 1.2.0` e `< 2.0.0`                    | Qualquer `1.x` a partir de `1.2`.              |
+| `~> 1.2.3`  | `>= 1.2.3` e `< 1.3.0`                    | Qualquer correção da série `1.2`, a partir de `1.2.3`. |
+
+Em outras palavras:
+
+- `~> 1.2` é **mais permissivo**: aceita `1.2.0`, `1.5.0`, `1.99.0`... mas **não** `2.0.0`.
+  Você confia que tudo dentro da major `1` é compatível.
+- `~> 1.2.3` é **mais restrito**: aceita `1.2.3`, `1.2.9`... mas **não** `1.3.0`. Você só
+  quer correções de bug dentro da minor `1.2`.
+
+Quanto mais à direita você fixa o número, mais apertada fica a faixa. Para a maioria das
+bibliotecas, `~> x.y` (duas casas) é o equilíbrio recomendado: você ganha funcionalidades e
+correções novas, sem o risco de uma mudança que quebre tudo.
+
+:::note
+Existem outros operadores (`>= 1.0.0`, `== 1.2.3`, e combinações com `and`), mas `~>` é de
+longe o mais usado em Elixir. Quando em dúvida, prefira o que a documentação do próprio
+pacote sugerir na página dele no `hex.pm` — ela costuma trazer a linha exata para colar.
+:::
+
+## 📖 O `mix.lock`: travando as versões reais
+
+O requisito `~> 1.4` descreve uma **faixa**, não uma versão exata. Mas, na hora de rodar, o
+seu código usa **uma** versão específica. Qual? A resposta fica no **`mix.lock`**, o
+_lockfile_ que o `mix deps.get` cria e atualiza. Ele guarda, para cada dependência, a
+versão **exata** que foi resolvida e um _hash_ para garantir a integridade do download:
+
+```elixir
+# mix.lock (trecho — gerado automaticamente, você não edita à mão)
+%{
+  "jason" => {:hex, :jason, "1.4.4", "b9226785a9aa77b6857ca22832cffa5d5011a667207eb2a0 ...", ...},
+  "req" => {:hex, :req, "0.5.10", "c3a82e35dbb04e6d5d61... ", ...}
+}
+```
+
+A diferença entre os dois arquivos é o ponto-chave:
+
+- O **`mix.exs`** diz o que você **aceita** (`~> 1.4` — uma faixa).
+- O **`mix.lock`** diz o que você está **usando agora** (`1.4.4` — exato).
+
+Isso resolve o clássico "na minha máquina funciona". Como o `mix.lock` é versionado junto
+com o código (ele **vai** para o Git), quando um colega clona o projeto e roda
+`mix deps.get`, o Mix respeita o lockfile e instala **exatamente** `1.4.4`, não a versão
+mais nova disponível naquele dia. Todos rodam o mesmo conjunto de bytes.
+
+O lockfile só muda quando você roda `mix deps.update` (que reresolve dentro das faixas e
+regrava as versões travadas) ou quando adiciona uma dependência nova.
+
+:::tip[Vindo de POO]
+Se você já usou Node, o `mix.lock` é o equivalente direto ao **`package-lock.json`** (ou ao
+`yarn.lock`); no Ruby, ao `Gemfile.lock`. A regra de ouro é a mesma nos três mundos:
+**comite o lockfile**. É ele que garante builds reproduzíveis na equipe e no servidor de CI.
+O Maven, por outro lado, historicamente não tem um lockfile tão central — então, se você vem
+do Java, esse hábito de versionar a trava pode ser novo.
+:::
+
+## 📖 Achando pacotes e lendo a documentação
+
+Quando você precisa de uma biblioteca, o fluxo é:
+
+1. **Procure no `hex.pm`.** Busque pelo que precisa (por exemplo, "http client" ou "json").
+   Avalie a quantidade de downloads, a data da última versão e se o projeto parece ativo.
+2. **Copie a linha de dependência.** A página de cada pacote no `hex.pm` mostra a tupla
+   pronta — algo como `{:req, "~> 0.5"}` — para você colar no `deps/0`.
+3. **Leia a documentação no `hexdocs.pm`.** Cada versão publicada tem sua documentação
+   gerada automaticamente em `hexdocs.pm/NOME`. Por exemplo, a doc do `req` fica em
+   [`hexdocs.pm/req`](https://hexdocs.pm/req). É lá que você encontra as funções, exemplos e
+   guias.
+
+Você também pode abrir a documentação de uma dependência **já instalada** direto do terminal:
+
+```bash
+mix hex.docs online req
+```
+
+### Buscando pacotes sem sair do terminal
+
+Nem sempre você precisa abrir o navegador. O Hex traz dois comandos que pesquisam o catálogo
+direto da linha de comando:
+
+```bash
+# Procura pacotes cujo nome contém "json"
+mix hex.search json
+
+# Mostra detalhes de um pacote: versão mais recente, licença, link da doc...
+mix hex.info jason
+
+# Detalhes de uma versão específica (inclui as deps daquela versão)
+mix hex.info jason 1.4.4
+```
+
+O `mix hex.search` é o atalho para descobrir o **nome** de um pacote quando você só tem uma
+ideia do que precisa; o `mix hex.info` é o "cartão de identidade" de um pacote — útil para
+conferir a última versão e copiar a linha de dependência sem abrir o `hex.pm`.
+
+## 🧪 Experimente no IEx
+
+Antes de tudo, você precisa de um projeto Mix com dependências baixadas. Os comandos abaixo
+são de terminal; o objetivo é ver, na prática, o ciclo declarar → baixar → travar:
+
+```bash
+# 1. Crie um projeto novo
+mix new exemplo_deps
+cd exemplo_deps
+
+# 2. Edite o mix.exs e adicione {:jason, "~> 1.4"} na função deps/0
+
+# 3. Baixe as dependências (isto cria o mix.lock)
+mix deps.get
+
+# 4. Veja a árvore de dependências
+mix deps.tree
+```
+
+Com as deps baixadas, abra o IEx **dentro do projeto** com `iex -S mix` — assim ele carrega
+o seu código **e** as dependências. Aí você pode usar o `jason` de verdade:
+
+```elixir
+# Abra com: iex -S mix
+iex> Jason.encode!(%{nome: "Ana", idade: 30})
+"{\"idade\":30,\"nome\":\"Ana\"}"
+
+iex> Jason.decode!(~s({"status":"ok","total":42}))
+%{"status" => "ok", "total" => 42}
+
+# Conferir a versão exata que foi travada no mix.lock:
+iex> Application.spec(:jason, :vsn)
+~c"1.4.4"
+```
+
+A última linha confirma o que discutimos: você pediu a **faixa** `~> 1.4`, mas o que está
+carregado de fato é a versão **exata** `1.4.4` — a que o lockfile travou.
+
+:::note
+`iex -S mix` é diferente de só `iex`. O `-S mix` diz "inicie o IEx **dentro** do projeto
+Mix", carregando suas dependências e seus módulos. Sem ele, o IEx não conhece o `Jason` nem
+o seu código.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de rodar `mix deps.get` depois de editar o `mix.exs`.** Adicionar a tupla na
+função `deps/0` **não** baixa nada. Se você tentar compilar ou abrir `iex -S mix` sem ter
+baixado, vê um erro como:
+
+```bash
+** (Mix) Unchecked dependencies for environment dev:
+* jason (Hex package)
+  the dependency is not available, run "mix deps.get"
+```
+
+A solução está no próprio recado: rode **`mix deps.get`**.
+:::
+
+Outros tropeços frequentes:
+
+- **Conflito de versões (`Resolution`).** Se duas dependências exigem faixas incompatíveis
+  da mesma biblioteca transitiva, o `mix deps.get` falha com uma mensagem de
+  `Hex dependency resolution failed`. Ela lista quem exige o quê. Em geral, você resolve
+  afrouxando um requisito seu ou atualizando o pacote que ainda pede uma versão antiga.
+- **Confundir `mix.exs` com `mix.lock`.** O `mix.exs` você **edita** (declara a faixa); o
+  `mix.lock` é **gerado** — não edite à mão. Para mudar uma versão travada, use
+  `mix deps.update NOME`, não um editor de texto.
+- **Não comitar o `mix.lock`.** Sem ele no repositório, cada colega pode acabar com versões
+  diferentes, reintroduzindo o "na minha máquina funciona". O lockfile **deve** ir para o Git.
+- **Ser permissivo demais com versões instáveis.** Pacotes na major `0` (como `~> 0.5`)
+  podem quebrar entre _minors_ — no SemVer, a major `0` não dá garantia de estabilidade.
+  Para esses, prefira fixar mais casas (`~> 0.5.2`) e leia o changelog antes de atualizar.
+
+## ✏️ Exercícios
+
+Tente cada um **antes** de abrir a solução. Para os que envolvem `mix.exs`, basta um projeto
+criado com `mix new`.
+
+**1. 🟢** Para um requisito `~> 2.3`, diga quais destas versões são aceitas: `2.3.0`,
+`2.4.1`, `2.9.9`, `3.0.0`. Justifique cada uma em uma frase.
+
+**2. 🟢** Escreva a função `deps/0` de um `mix.exs` que declare duas dependências do Hex:
+`jason` na faixa `1.4` (duas casas) e `decimal` na faixa `2.0` (duas casas).
+
+**3. 🟡** Para o requisito `~> 1.5.3`, indique se cada versão é aceita ou recusada e por quê:
+`1.5.2`, `1.5.3`, `1.5.9`, `1.6.0`.
+
+**4. 🟡** Você quer usar uma biblioteca `super_lib` que ainda **não** foi publicada no Hex,
+direto do branch `main` do repositório `https://github.com/exemplo/super_lib.git`. Escreva a
+tupla correspondente para colocar na lista de dependências.
+
+**5. 🔴** Explique, com suas palavras, a diferença de papéis entre `mix.exs` e `mix.lock`
+quando um colega clona o projeto e roda `mix deps.get`. Por que comitar o `mix.lock` evita o
+"na minha máquina funciona"?
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+`~> 2.3` significa `>= 2.3.0` e `< 3.0.0`:
+
+- `2.3.0` — **aceita** (é o piso da faixa).
+- `2.4.1` — **aceita** (`2.x` acima de `2.3`).
+- `2.9.9` — **aceita** (ainda dentro da major `2`).
+- `3.0.0` — **recusada** (subiu a major; `~> 2.3` não permite chegar a `3.0.0`).
+
+**2.**
+
+```elixir
+defp deps do
+  [
+    {:jason, "~> 1.4"},
+    {:decimal, "~> 2.0"}
+  ]
+end
+```
+
+**3.**
+
+`~> 1.5.3` significa `>= 1.5.3` e `< 1.6.0` (três casas travam a _minor_):
+
+- `1.5.2` — **recusada** (abaixo do piso `1.5.3`).
+- `1.5.3` — **aceita** (é exatamente o piso).
+- `1.5.9` — **aceita** (correção dentro da minor `1.5`).
+- `1.6.0` — **recusada** (subiu a minor; `~> 1.5.3` não chega a `1.6.0`).
+
+**4.**
+
+```elixir
+{:super_lib, git: "https://github.com/exemplo/super_lib.git", branch: "main"}
+```
+
+Como o pacote não está no Hex, em vez de uma string de versão usamos as opções `git:` (a
+URL do repositório) e `branch:` (qual referência seguir). Também seria possível fixar uma
+`tag:` ou um `ref:` (um commit específico) no lugar do `branch:`.
+
+**5.**
+
+O **`mix.exs`** declara as **faixas** aceitas (por exemplo, `~> 1.4` — qualquer `1.x` a
+partir de `1.4`). O **`mix.lock`** guarda as **versões exatas** que foram resolvidas (por
+exemplo, `1.4.4`). Quando o colega roda `mix deps.get`, o Mix encontra o `mix.lock` no
+repositório e instala **exatamente** as versões travadas ali, em vez de pegar a mais nova
+disponível dentro da faixa. Por isso comitar o `mix.lock` evita o "na minha máquina
+funciona": todos na equipe (e o servidor de CI) acabam com **o mesmo** conjunto de versões,
+em vez de cada um resolver a faixa em um momento diferente e obter algo distinto.
+
+</details>
+
+## 📎 Resumo
+
+- O **Hex** (`hex.pm`) é o repositório de pacotes do ecossistema; a documentação fica em
+  `hexdocs.pm`.
+- Dependências são declaradas na função **`deps/0`** do `mix.exs`, como tuplas
+  `{:nome, "~> x.y"}` (Hex), `{:nome, git: ...}` ou `{:nome, path: ...}`.
+- **`mix deps.get`** baixa e resolve; **`mix deps.update`** atualiza dentro das faixas;
+  **`mix deps.tree`** mostra as dependências, inclusive as transitivas.
+- O **versionamento semântico** é `MAJOR.MINOR.PATCH`. O operador **`~>`** aceita subir o
+  último número escrito (e abaixo), mas não o anterior: `~> 1.2` cobre toda a major `1` a
+  partir de `1.2`; `~> 1.2.3` cobre só a minor `1.2` a partir de `1.2.3`.
+- O **`mix.lock`** trava as **versões exatas** resolvidas — diferente do `mix.exs`, que só
+  descreve **faixas**. Comite o lockfile: ele garante builds reproduzíveis.
+- Esqueceu de baixar? O erro `Unchecked dependencies ... run "mix deps.get"` diz exatamente
+  o que fazer.
+
+## ➡️ Próximos passos
+
+Agora que seu projeto sabe puxar bibliotecas, o passo natural é aprender a **configurá-lo** —
+e como variar essa configuração entre desenvolvimento, teste e produção. É aí que entram os
+arquivos de config e o conceito de ambientes.
+
+👉 [Configuração e ambientes](./config-ambientes)

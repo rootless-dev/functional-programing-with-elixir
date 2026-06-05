@@ -1,0 +1,397 @@
+---
+sidebar_position: 5
+title: "Migrations em produção"
+description: "Rodar as migrations do Ecto com segurança a partir de um release, sem o Mix."
+---
+
+# Migrations em produção
+
+Na sua máquina, aplicar uma migration é tão simples quanto `mix ecto.migrate`. Em produção,
+porém, você vai descobrir que esse comando **não existe** — e isso não é um esquecimento, é
+uma consequência direta de como um release funciona. Esta lição mostra o jeito certo de
+evoluir o esquema do banco quando a app já está empacotada e rodando num servidor.
+
+## 🎯 O que você vai aprender
+
+- Por que `mix ecto.migrate` **não está disponível** dentro de um release.
+- Como gerar e usar o módulo **`MyApp.Release`** com as funções `migrate/0` e `rollback/2`.
+- Como invocá-las de fora com `bin/minha_app eval "..."`.
+- **Onde** encaixar as migrations no pipeline de _deploy_ (como um passo separado).
+- O cuidado central: escrever migrations **compatíveis** com a versão antiga durante o _rollout_.
+
+## 📖 Por que o `mix` some em produção
+
+Quando você roda `mix ecto.migrate`, está pedindo ao **Mix** — a ferramenta de build do
+Elixir — que execute uma _task_. O Mix conhece o seu projeto, o código-fonte, as
+dependências, tudo. Ele é perfeito para desenvolvimento.
+
+Um **release**, porém, é outra coisa. Ele empacota apenas o código **já compilado** mais a
+BEAM, e **não** inclui o Mix nem o código-fonte das dependências de build. O servidor de
+produção recebe um artefato auto-contido — e, dentro dele, não há `mix` para chamar. Logo:
+
+```bash
+# No servidor, dentro do release:
+mix ecto.migrate
+# => command not found: mix   (ou o Mix simplesmente não está lá)
+```
+
+Então como aplicamos as migrations? O segredo é que tudo que `mix ecto.migrate` faz por
+baixo dos panos é chamar um módulo do próprio Ecto: o **`Ecto.Migrator`**. Esse módulo
+**está** no release (faz parte da dependência `:ecto_sql`, que sobe em runtime). Só
+precisamos de uma pequena função que o chame — e de uma forma de executá-la sem o Mix.
+
+:::tip[Vindo de POO]
+Se você usa **Flyway** ou **Liquibase** num projeto Java/.NET, a ideia é a mesma de sempre:
+as migrations **não** rodam dentro do servidor de aplicação que atende requisições; elas
+rodam como um **passo separado do pipeline de deploy** (`flyway migrate`, `liquibase update`),
+antes ou logo após publicar a nova versão. Em Elixir não é diferente: a função `migrate/0`
+do release é o seu "`flyway migrate`", e você a chama no pipeline, não de dentro do processo
+web. O `Ecto.Migrator` cumpre o papel do motor do Flyway; o módulo `Release` é só a casca
+fina que o aciona.
+:::
+
+## 📖 Gerando o módulo Release
+
+O Phoenix já automatiza isso. O comando abaixo cria o módulo de release **e** os scripts de
+build:
+
+```bash
+mix phx.gen.release
+```
+
+Ele gera, entre outras coisas, o arquivo `lib/minha_app/release.ex` com algo assim:
+
+```elixir
+defmodule MinhaApp.Release do
+  @moduledoc """
+  Tarefas executadas a partir do release, sem depender do Mix.
+  """
+  @app :minha_app
+
+  def migrate do
+    load_app()
+
+    for repo <- repos() do
+      {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :up, all: true))
+    end
+  end
+
+  def rollback(repo, version) do
+    load_app()
+    {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :down, to: version))
+  end
+
+  defp repos do
+    Application.fetch_env!(@app, :ecto_repos)
+  end
+
+  defp load_app do
+    Application.load(@app)
+  end
+end
+```
+
+Vamos ler isso com calma, porque cada linha tem um motivo:
+
+- **`load_app/0`** carrega a aplicação **sem iniciá-la**. As migrations não precisam da sua
+  árvore de supervisão, dos `Endpoint`s ou dos _workers_ subindo — só precisam saber a
+  configuração (como a URL do banco, lida em `config/runtime.exs`). `Application.load/1`
+  carrega a config sem disparar o `start/2`.
+- **`repos/0`** lê a lista de repositórios em `:ecto_repos` da config. Se o seu projeto tem
+  mais de um repo, todos são migrados no `for`.
+- **`Ecto.Migrator.with_repo/2`** é o truque que torna isso seguro: ele **sobe o repo**
+  (abre o _pool_ de conexões), roda a função que você passou e **desliga o repo** ao
+  terminar. Você não fica com conexões penduradas.
+- **`Ecto.Migrator.run(repo, :up, all: true)`** aplica **todas** as migrations pendentes,
+  na ordem. É exatamente o que `mix ecto.migrate` faz.
+- Em `rollback/2`, `:down` com `to: version` desfaz as migrations **até** (e incluindo) a
+  versão indicada — o equivalente a `mix ecto.rollback --to`.
+
+:::note
+Repare que `@app :minha_app` é o nome da sua aplicação OTP (o `:app` do `mix.exs`). O módulo
+gerado já vem com o nome certo; aqui usamos `minha_app` apenas como exemplo. Em todos os
+comandos a seguir, troque `minha_app` pelo nome real do seu projeto.
+:::
+
+## 📖 Invocando a migration sem o Mix
+
+Com o release construído, o binário de operação vive em `_build/prod/rel/minha_app/bin/minha_app`
+(ou, dentro do contêiner, em `/app/bin/minha_app`). Para rodar uma função arbitrária do seu
+código **sem** subir a aplicação inteira, use o subcomando `eval`:
+
+```bash
+bin/minha_app eval "MinhaApp.Release.migrate()"
+```
+
+O `eval` arranca uma BEAM **temporária**, carrega o seu código, executa a expressão e
+encerra. É perfeito para tarefas pontuais como migrar o banco: nada do servidor web sobe,
+nenhuma porta é aberta, nenhum _worker_ começa a processar trabalho. Roda, migra, sai.
+
+Para um _rollback_, você passa o repo e a versão-alvo (o número no início do nome do arquivo
+da migration, como `20260604120000_cria_pedidos.exs`):
+
+```bash
+bin/minha_app eval "MinhaApp.Release.rollback(MinhaApp.Repo, 20260601090000)"
+```
+
+:::tip[Vindo de POO]
+O `bin/minha_app eval "..."` é o primo do `java -cp app.jar com.exemplo.Migrate`: você
+aponta para o artefato já empacotado e pede que ele rode **uma** função utilitária, sem
+levantar o servidor. A diferença é que aqui não há classpath para montar nem JVM para
+instalar — o release já carrega a máquina virtual e todo o código compilado.
+:::
+
+## 📖 Na prática: onde encaixar no deploy
+
+A pergunta importante não é só **como** rodar, mas **quando**. A recomendação geral é tratar
+a migration como um **passo separado e explícito** do _deploy_, e rodá-la **antes** de subir
+a nova versão da aplicação. O fluxo típico, em ordem:
+
+```bash
+# 1. Construa a imagem/release com o código novo (no CI).
+docker build -t registro.exemplo.com/minha-app:v2 .
+
+# 2. Publique a imagem no registro.
+docker push registro.exemplo.com/minha-app:v2
+
+# 3. Rode as migrations como um passo isolado, usando a imagem nova.
+#    (um contêiner descartável, só para migrar; ele migra e morre)
+docker run --rm \
+  -e DATABASE_URL="$DATABASE_URL" \
+  -e SECRET_KEY_BASE="$SECRET_KEY_BASE" \
+  registro.exemplo.com/minha-app:v2 \
+  bin/minha_app eval "MinhaApp.Release.migrate()"
+
+# 4. Só agora faça o rollout da aplicação web para a v2.
+kubectl rollout restart deployment/minha-app   # ou o que seu orquestrador usar
+```
+
+Por que **migrar antes** de subir a nova app? Porque o código novo geralmente **espera** que
+o esquema novo já exista. Se a v2 subir e só depois você migrar, há uma janela em que o
+código novo bate num banco antigo — e quebra.
+
+:::note
+Repare que o passo 3 reaproveita a **mesma imagem** da v2. Isso é importante: as migrations
+que você roda precisam ser **exatamente** as que vieram com o código sendo publicado. Rodar
+migrations de uma imagem e código de outra é pedir para os dois saírem de sincronia.
+:::
+
+Muitos times automatizam o passo 3 como um _init container_ (Kubernetes), um _release task_
+(Fly.io, Gigalixir) ou um _job_ de CI. O mecanismo muda; o princípio não: **um passo
+dedicado, com a imagem certa, antes do rollout.**
+
+## 📖 O cuidado que salva o deploy: migrations compatíveis
+
+Aqui está a parte que a maioria dos tutoriais não conta — e que mais derruba produção.
+
+Durante um _rollout_, por um tempo as **duas versões convivem**: instâncias antigas (v1)
+ainda atendendo requisições enquanto as novas (v2) sobem. Se você migrar o banco para o
+formato da v2 e a v1 **ainda estiver rodando** contra esse banco mudado, a v1 pode quebrar.
+
+O exemplo clássico é **renomear ou remover uma coluna**. Suponha que a v2 renomeie a coluna
+`nome` para `nome_completo`:
+
+```elixir
+# migration "destrutiva" — perigosa durante um rollout
+defmodule MinhaApp.Repo.Migrations.RenomeiaNome do
+  use Ecto.Migration
+
+  def change do
+    rename table(:usuarios), :nome, to: :nome_completo
+  end
+end
+```
+
+Se essa migration roda **antes** do _rollout_ terminar, toda instância v1 ainda viva vai
+tentar ler/gravar a coluna `nome` — que **não existe mais** — e estourar erro a cada
+requisição. Você acabou de causar um incidente no meio de um deploy que deveria ser tranquilo.
+
+A solução é o padrão **expand/contract** (expandir e contrair): quebre uma mudança
+destrutiva em passos **compatíveis com as duas versões** e espalhe-os por **vários deploys**.
+Para o exemplo do rename:
+
+1. **Deploy 1 (expand):** adicione a coluna nova `nome_completo` (sem remover a antiga) e
+   faça o código passar a **escrever nas duas**. O banco aceita as duas versões do código.
+
+   ```elixir
+   def change do
+     alter table(:usuarios) do
+       add :nome_completo, :string
+     end
+   end
+   ```
+
+2. **Backfill:** copie os dados de `nome` para `nome_completo` (numa migration de dados ou
+   num _job_ em segundo plano, se a tabela for grande).
+
+3. **Deploy 2:** o código passa a **ler** de `nome_completo`. Agora nenhuma versão em
+   produção depende mais de `nome`.
+
+4. **Deploy 3 (contract):** só agora, com certeza de que ninguém usa `nome`, você remove a
+   coluna antiga.
+
+   ```elixir
+   def change do
+     alter table(:usuarios) do
+       remove :nome
+     end
+   end
+   ```
+
+Parece trabalhoso — e é mais trabalho do que um `rename` numa linha. Mas é a diferença entre
+um deploy invisível e um incidente. A regra prática: **toda migration deve ser segura para a
+versão do código que está rodando agora E para a que está subindo.** Adições puras (colunas
+e tabelas novas, índices criados de forma concorrente) costumam ser seguras; remoções,
+renomeações e mudanças de tipo exigem o ritmo do expand/contract.
+
+:::note
+Criar índices em tabelas grandes também merece atenção: por padrão, `create index(...)`
+trava a tabela para escrita. Em Postgres, use a forma concorrente para não bloquear o tráfego:
+
+```elixir
+defmodule MinhaApp.Repo.Migrations.IndiceEmail do
+  use Ecto.Migration
+  @disable_ddl_transaction true
+  @disable_migration_lock true
+
+  def change do
+    create index(:usuarios, [:email], concurrently: true)
+  end
+end
+```
+
+O `@disable_ddl_transaction true` é obrigatório porque o `CREATE INDEX CONCURRENTLY` do
+Postgres não pode rodar dentro de uma transação.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Tentar usar `mix` no servidor de produção.** Dentro de um release **não há Mix**. Comandos
+como `mix ecto.migrate`, `mix ecto.rollback` ou `mix run` simplesmente não existem ali. Use
+sempre `bin/minha_app eval "MinhaApp.Release.migrate()"` (ou a função correspondente). Se
+você se viu instalando o Elixir e copiando o código-fonte para o servidor só para rodar
+`mix`, parou no caminho errado — esse é justamente o atrito que o release elimina.
+:::
+
+Outros tropeços frequentes:
+
+- **Migration incompatível com a versão em execução.** Rodar um `rename`/`remove` destrutivo
+  enquanto a versão antiga ainda atende requisições derruba a app antiga. Use **expand/contract**
+  e espalhe a mudança por deploys.
+- **Migrar com a imagem errada.** Rodar `migrate` a partir de uma imagem diferente da que
+  está sendo publicada faz código e esquema saírem de sincronia. Use **a mesma imagem** do
+  release que vai para produção.
+- **Migrar dentro do `Endpoint` ou da árvore de supervisão.** Não chame `migrate/0` no
+  `start/2` da aplicação web "para garantir". Isso atrasa o arranque, corre com várias
+  instâncias ao mesmo tempo (condição de corrida) e mistura responsabilidades. Migration é
+  passo de **deploy**, não de **boot** do servidor web.
+- **Esquecer o `Ecto.Migrator.with_repo/2`.** Chamar `Ecto.Migrator.run/3` sem antes subir o
+  repo resulta em erro de "repo não iniciado". A função `with_repo/2` cuida de ligar e
+  desligar o _pool_ — não pule essa etapa.
+- **Versão errada no rollback.** O segundo argumento de `rollback/2` é a versão **para a qual
+  você quer voltar** (`to:`), não a que quer desfazer. Confira o _timestamp_ no nome do
+  arquivo da migration.
+
+## ✏️ Exercícios
+
+**1. 🟢** Em uma frase, explique por que `mix ecto.migrate` não funciona dentro de um release
+e qual é o comando correto para aplicar as migrations em produção.
+
+**2. 🟢** Escreva o comando de _shell_ que aplica todas as migrations pendentes de um release
+cujo binário se chama `loja`, usando o módulo `Loja.Release`.
+
+**3. 🟡** No módulo `Release`, explique o que cada uma destas três peças faz e por que ela é
+necessária: `Application.load/1`, `Ecto.Migrator.with_repo/2` e `Ecto.Migrator.run(repo, :up, all: true)`.
+
+**4. 🟡** Você precisa **renomear** a coluna `email` para `email_principal` numa tabela
+grande e movimentada, sem causar erros durante o _rollout_. Descreva a sequência de deploys
+(expand/contract) que faz isso com segurança.
+
+**5. 🔴** Escreva uma migration que crie um índice na coluna `:cpf` da tabela `:clientes` **sem
+travar a tabela** para escrita em Postgres, e explique por que ela precisa de um atributo
+especial.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+Um release empacota apenas o código já compilado mais a BEAM, **sem o Mix** nem o código de
+build — por isso a _task_ `mix ecto.migrate` não está disponível ali. O comando correto é
+`bin/minha_app eval "MinhaApp.Release.migrate()"`, que chama o `Ecto.Migrator` diretamente
+através do módulo de release.
+
+**2.**
+
+```bash
+bin/loja eval "Loja.Release.migrate()"
+```
+
+**3.**
+
+- **`Application.load/1`** carrega a aplicação (e a sua configuração de runtime, como a URL
+  do banco) **sem** iniciar a árvore de supervisão. As migrations precisam da config, mas não
+  do servidor web nem dos _workers_, então carregamos sem dar `start`.
+- **`Ecto.Migrator.with_repo/2`** sobe o repositório (abre o _pool_ de conexões), executa a
+  função recebida e desliga o repo ao final. Sem ele, o `run/3` falharia porque o repo não
+  estaria iniciado — e ainda deixaríamos conexões abertas.
+- **`Ecto.Migrator.run(repo, :up, all: true)`** aplica todas as migrations pendentes, em
+  ordem, no sentido `:up`. É exatamente o que `mix ecto.migrate` faz por baixo.
+
+**4.**
+
+Uma sequência segura, em deploys separados:
+
+1. **Expand:** adicione a coluna `email_principal` (sem remover `email`) e faça o código
+   **escrever nas duas** colunas. As duas versões do código convivem com esse banco.
+2. **Backfill:** copie os valores de `email` para `email_principal` (migration de dados ou
+   _job_ em segundo plano, dado o tamanho da tabela).
+3. **Deploy de leitura:** mude o código para **ler** de `email_principal`. Agora nenhuma
+   versão em produção depende mais de `email`.
+4. **Contract:** com certeza de que `email` não é mais usada, remova a coluna antiga.
+
+A ideia central: cada passo deixa o banco compatível tanto com a versão antiga quanto com a
+nova do código durante o _rollout_.
+
+**5.**
+
+```elixir
+defmodule Loja.Repo.Migrations.IndiceCpf do
+  use Ecto.Migration
+  @disable_ddl_transaction true
+  @disable_migration_lock true
+
+  def change do
+    create index(:clientes, [:cpf], concurrently: true)
+  end
+end
+```
+
+O atributo `@disable_ddl_transaction true` é necessário porque o `CREATE INDEX CONCURRENTLY`
+do Postgres (que não trava a tabela para escrita) **não pode** rodar dentro de uma transação,
+e o Ecto envolve cada migration numa transação por padrão. Desligá-la permite a criação
+concorrente do índice.
+
+</details>
+
+## 📎 Resumo
+
+- Em produção, com um **release**, **não existe `mix`** — logo, `mix ecto.migrate` não está
+  disponível.
+- A solução é o módulo **`MinhaApp.Release`** (gerado por `mix phx.gen.release`), com
+  `migrate/0` e `rollback/2` chamando o **`Ecto.Migrator`** diretamente.
+- Você o invoca com `bin/minha_app eval "MinhaApp.Release.migrate()"`, que roda a função numa
+  BEAM temporária, **sem** subir o servidor web.
+- Trate a migration como um **passo separado do deploy**, rodado **antes** do _rollout_ e com
+  a **mesma imagem** que vai para produção.
+- Migrations destrutivas (rename/remove/mudança de tipo) podem quebrar a **versão antiga**
+  durante o rollout — use o padrão **expand/contract**, espalhando a mudança por vários deploys.
+
+## ➡️ Próximos passos
+
+Com o banco migrado e a app de pé, falta entender como as instâncias se **enxergam**, como o
+orquestrador sabe que elas estão **saudáveis** e como subir uma versão nova **sem derrubar**
+o serviço.
+
+👉 [Clustering e saúde](./clustering-e-saude)

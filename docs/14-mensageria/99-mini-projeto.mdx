@@ -1,0 +1,565 @@
+---
+sidebar_position: 8
+title: "Mini-projeto: notificações assíncronas"
+description: "Use Oban para enviar notificações e lembretes do TaskFlow fora do caminho da requisição."
+---
+
+# Mini-projeto: notificações assíncronas
+
+Chegou a hora de juntar as peças do módulo num pedaço real do **TaskFlow**. O objetivo é
+simples de enunciar e ótimo para fixar o Oban: **quando uma tarefa é criada**, dispare uma
+notificação **fora** do caminho da requisição; e, **uma vez por dia**, varra o banco em busca
+de tarefas com prazo vencendo e avise quem precisa saber. Nada disso pode travar o usuário
+que só queria criar uma tarefa.
+
+A notificação em si vai ser **simulada** — um e-mail "de mentira" que, na verdade, só faz um
+`Logger.info` e dispara um **broadcast via PubSub** para o board ao vivo. Isso mantém o foco
+no que importa aqui: **enfileirar trabalho durável**, deixar o Oban cuidar de **retries** e
+**agendamento**, e integrar tudo a partir do **contexto** — sem precisar de um servidor SMTP
+de verdade para acompanhar a lição.
+
+## 🎯 O que você vai aprender
+
+- Como **adicionar um campo de prazo** (`due_on`) ao schema `Task` para sabermos o que está
+  vencendo.
+- Como escrever um **Worker** que envia uma notificação (e-mail simulado + log + broadcast).
+- Como **enfileirar** o job **a partir do contexto** `TaskFlow.Tasks`, na **mesma transação**
+  que cria a tarefa.
+- Como configurar um **job agendado (cron)** que roda **todo dia** procurando prazos vencendo.
+- Como deixar o job **idempotente** com **unique jobs** — e como montar um **digest semanal**
+  (nos desafios).
+
+## 📖 O plano em uma figura
+
+Antes do código, o desenho do fluxo. Há **dois gatilhos** que enfileiram jobs, e **um worker**
+que executa a notificação:
+
+```text
+[criar tarefa] ──(mesma transação Ecto)──► enfileira NotificarTarefa ──► fila :notificacoes
+                                                                              │
+[cron diário 8h] ──► VerificarPrazos varre o banco ──► enfileira N x NotificarTarefa
+                                                                              │
+                                                                              ▼
+                                              NotificarTarefa.perform/1
+                                              ├─ "envia" e-mail (Logger.info)
+                                              └─ broadcast PubSub p/ o board ao vivo
+```
+
+Repare na divisão de responsabilidades: **quem enfileira** (o contexto e o cron) não sabe
+**como** a notificação é entregue; **quem entrega** (o worker) não sabe **por que** foi
+chamado. Cada peça faz uma coisa só.
+
+## 📖 Na prática: pré-requisitos
+
+Este mini-projeto assume o que montamos no módulo de Ecto: o projeto **TaskFlow** com
+**Postgres**, o `TaskFlow.Repo`, o contexto `TaskFlow.Tasks` e o schema `TaskFlow.Tasks.Task`
+(com `title`, `status` e `project_id`). Também assume o **Oban instalado e supervisionado**,
+exatamente como vimos na lição [Jobs com Oban](./oban-jobs). Se você pulou aquela parte, o
+resumo do setup é:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    # ... outras deps
+    {:oban, "~> 2.19"}
+  ]
+end
+```
+
+```bash
+mix deps.get
+mix ecto.gen.migration add_oban_jobs_table
+# (edite a migration para chamar Oban.Migration.up/down)
+mix ecto.migrate
+```
+
+E o Oban na árvore de supervisão, lendo a config do `config/config.exs`. Vamos definir essa
+config logo abaixo, já com a fila e o cron que este projeto precisa.
+
+## 📖 Passo 1: um prazo para a tarefa
+
+Para saber o que está "vencendo", a tarefa precisa de uma **data de prazo**. Vamos adicionar
+o campo `due_on` (uma `:date`) ao schema. Primeiro, a migration:
+
+```bash
+mix ecto.gen.migration add_due_on_to_tasks
+```
+
+```elixir
+defmodule TaskFlow.Repo.Migrations.AddDueOnToTasks do
+  use Ecto.Migration
+
+  def change do
+    alter table(:tasks) do
+      add :due_on, :date
+    end
+
+    create index(:tasks, [:due_on])
+  end
+end
+```
+
+O **índice** em `due_on` é importante: a consulta diária vai filtrar tarefas por data, e sem
+índice ela faria uma varredura completa da tabela toda vez. Aplique com `mix ecto.migrate`.
+
+Agora o schema. Acrescentamos `field :due_on, :date` e o incluímos no `cast` do changeset:
+
+```elixir
+defmodule TaskFlow.Tasks.Task do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  @statuses ~w(pending in_progress done)
+
+  schema "tasks" do
+    field :title, :string
+    field :status, :string, default: "pending"
+    field :due_on, :date
+    field :project_id, :id
+
+    timestamps()
+  end
+
+  @doc "Changeset de uma tarefa. O status precisa estar na lista de valores válidos."
+  def changeset(task, attrs) do
+    task
+    |> cast(attrs, [:title, :status, :due_on, :project_id])
+    |> validate_required([:title, :status, :project_id])
+    |> validate_inclusion(:status, @statuses)
+  end
+end
+```
+
+Note que `due_on` **não** está no `validate_required`: uma tarefa pode não ter prazo, e tudo
+bem. A notificação na criação acontece de qualquer jeito; já a varredura diária só olha as
+que **têm** prazo.
+
+## 📖 Passo 2: a fila e o cron na config
+
+Vamos declarar uma fila dedicada `:notificacoes` e registrar o job agendado. No
+`config/config.exs`:
+
+```elixir
+config :task_flow, Oban,
+  repo: TaskFlow.Repo,
+  queues: [
+    default: 10,
+    notificacoes: 20
+  ],
+  plugins: [
+    # roda VerificarPrazos todo dia às 8h da manhã
+    {Oban.Plugins.Cron,
+     crontab: [
+       {"0 8 * * *", TaskFlow.Workers.VerificarPrazos}
+     ]}
+  ]
+```
+
+A fila `notificacoes` processa até 20 jobs em paralelo — notificações são leves, então
+podemos ser generosos. A expressão cron `"0 8 * * *"` significa **minuto 0 da hora 8, todos os
+dias**: às 8h da manhã o Oban enfileira automaticamente um job do `VerificarPrazos`. Em um
+ambiente com vários nós, o plugin Cron garante que isso aconteça **uma vez só**, não uma por
+nó.
+
+:::note
+Lembre de desligar o processamento em `config/test.exs` com
+`config :task_flow, Oban, testing: :inline` (ou `:manual`). Assim seus testes rodam os jobs
+de forma previsível, sem depender de filas girando em background.
+:::
+
+## 📖 Passo 3: o Worker que notifica
+
+Este é o coração do projeto. O `NotificarTarefa` recebe um `task_id`, recarrega a tarefa do
+banco e "entrega" a notificação de três formas: **log**, **e-mail simulado** e **broadcast**
+para o board ao vivo.
+
+```elixir
+defmodule TaskFlow.Workers.NotificarTarefa do
+  use Oban.Worker,
+    queue: :notificacoes,
+    max_attempts: 5,
+    # idempotência: durante 60s, um mesmo task_id + motivo conta como o mesmo job
+    unique: [period: 60, fields: [:worker, :args], keys: [:task_id, :motivo]]
+
+  require Logger
+
+  alias TaskFlow.Tasks
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"task_id" => task_id, "motivo" => motivo}}) do
+    case Tasks.get_task(task_id) do
+      nil ->
+        # a tarefa pode ter sido apagada entre o enfileiramento e a execução.
+        # Isso NÃO é um erro: não há o que notificar, então damos o job por concluído.
+        Logger.info("NotificarTarefa: tarefa #{task_id} não existe mais, ignorando")
+        :ok
+
+      task ->
+        "enviei um e-mail (simulado) sobre a tarefa ##{task.id} — #{motivo}"
+        |> tap(&Logger.info/1)
+
+        Phoenix.PubSub.broadcast(
+          TaskFlow.PubSub,
+          "tarefas:#{task.project_id}",
+          {:notificacao, %{task_id: task.id, titulo: task.title, motivo: motivo}}
+        )
+
+        :ok
+    end
+  end
+end
+```
+
+Três decisões importantes aqui:
+
+- **Recarregamos a tarefa pelo `id`.** Os args do Oban viram JSON no Postgres, então passamos
+  só o `task_id` (um inteiro), não a struct inteira. Dentro do `perform/1`, buscamos a versão
+  **atual** da tarefa — pode ter mudado desde o enfileiramento.
+- **Tarefa inexistente não é falha.** Se a tarefa foi apagada, devolvemos `:ok` e o job
+  encerra. Devolver `{:error, _}` aqui faria o Oban tentar de novo 5 vezes à toa.
+- **O `broadcast/3` publica no tópico do projeto** (`"tarefas:PROJECT_ID"`). Qualquer LiveView
+  ou channel inscrito naquele board recebe a mensagem `{:notificacao, ...}` em tempo real — é
+  o mesmo PubSub que o TaskFlow já usava nos módulos de tempo real.
+
+:::tip[Vindo de POO]
+O `keys` dentro de `unique:` faz aqui o papel de uma **chave de idempotência** — algo que, no
+mundo Java/.NET, você normalmente implementaria à mão com uma tabela de "mensagens já
+processadas" ou um `idempotency-key` no header. Em vez de você escrever esse controle, o Oban
+o oferece **declarativamente**: "durante 60 segundos, dois jobs com o mesmo `task_id` e
+`motivo` são o mesmo job". Menos código de plumbing, menos chance de errar.
+:::
+
+:::note[Contra quais estados o `unique` deduplica?]
+Não declaramos a opção **`states`** aqui, então vale o **padrão** do Oban: a deduplicação conta
+os estados ativos (`available`, `scheduled`, `executing`, `retryable`) **e** `completed` dentro
+do `period`. Para esta notificação isso é o que queremos — não enviar de novo nem mesmo se a
+primeira já terminou, contanto que esteja na janela. Se você quisesse permitir um novo job
+**assim que o anterior terminasse**, restringiria com `states: [:available, :scheduled,
+:executing, :retryable]`. Revisamos essa opção na [lição de Oban](./oban-jobs).
+:::
+
+## 📖 Passo 4: enfileirar a partir do contexto
+
+Agora ligamos o worker ao **contexto**. A regra de ouro: **o LiveView/controller chama o
+contexto; o contexto decide enfileirar o job.** A camada web não deveria conhecer o Oban
+diretamente.
+
+A criação da tarefa e o enfileiramento da notificação precisam acontecer **juntos** — ou os
+dois, ou nenhum. Para isso usamos `Ecto.Multi`, exatamente como na lição de transações:
+
+```elixir
+defmodule TaskFlow.Tasks do
+  import Ecto.Query, warn: false
+
+  alias TaskFlow.Repo
+  alias TaskFlow.Tasks.Task
+  alias TaskFlow.Workers.NotificarTarefa
+
+  @doc "Busca uma tarefa por id, devolvendo nil se não existir."
+  def get_task(id), do: Repo.get(Task, id)
+
+  @doc """
+  Cria uma tarefa e, na mesma transação, enfileira a notificação de criação.
+  Ou as duas coisas acontecem, ou nenhuma.
+  """
+  def create_task(attrs) do
+    changeset = Task.changeset(%Task{}, attrs)
+
+    Ecto.Multi.new()
+    |> Ecto.Multi.insert(:task, changeset)
+    |> Ecto.Multi.run(:notificar, fn _repo, %{task: task} ->
+      %{task_id: task.id, motivo: "tarefa criada"}
+      |> NotificarTarefa.new()
+      |> Oban.insert()
+    end)
+    |> Repo.transaction()
+    |> case do
+      {:ok, %{task: task}} -> {:ok, task}
+      {:error, _step, changeset_ou_motivo, _changes} -> {:error, changeset_ou_motivo}
+    end
+  end
+end
+```
+
+O que ganhamos com a transação: se o `insert` da tarefa falhar (status inválido, por exemplo),
+**nenhum job é enfileirado**. E se, por algum motivo, o `Oban.insert` falhar, a tarefa também
+não é gravada. Não existe o estado intermediário "tarefa criada, mas notificação perdida" —
+um problema clássico de quem dispara o job **fora** da transação.
+
+Como `Oban.insert/1` é só um `INSERT` numa tabela do mesmo banco, ele participa naturalmente da
+transação do Ecto. Esse é o detalhe que torna o Oban tão confortável de integrar: a fila e os
+dados **vivem no mesmo lugar**.
+
+:::tip[Vindo de POO]
+Em uma stack com fila externa (RabbitMQ + serviço de jobs), garantir "salvou no banco **E**
+publicou na fila" exige padrões trabalhosos como _outbox_ ou _two-phase commit_ — porque o
+banco e o broker são sistemas **separados**, e um pode confirmar enquanto o outro falha. Como
+o Oban guarda os jobs no **próprio Postgres**, esse problema some: um `Ecto.Multi` resolve com
+três linhas o que lá seria um padrão arquitetural inteiro.
+:::
+
+## 📖 Passo 5: o job agendado que varre prazos
+
+Falta o segundo gatilho: o job diário. O `VerificarPrazos` é enfileirado pelo cron (que
+configuramos no Passo 2), busca as tarefas que vencem **hoje ou amanhã** e ainda não foram
+concluídas, e enfileira **um** `NotificarTarefa` para cada uma.
+
+```elixir
+defmodule TaskFlow.Workers.VerificarPrazos do
+  use Oban.Worker, queue: :notificacoes, max_attempts: 3
+
+  import Ecto.Query
+
+  alias TaskFlow.Repo
+  alias TaskFlow.Tasks.Task
+  alias TaskFlow.Workers.NotificarTarefa
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{}) do
+    hoje = Date.utc_today()
+    limite = Date.add(hoje, 1)
+
+    jobs =
+      Task
+      |> where([t], t.status != "done")
+      |> where([t], not is_nil(t.due_on))
+      |> where([t], t.due_on >= ^hoje and t.due_on <= ^limite)
+      |> select([t], t.id)
+      |> Repo.all()
+      |> Enum.map(fn task_id ->
+        NotificarTarefa.new(%{task_id: task_id, motivo: "prazo vencendo"})
+      end)
+
+    # insert_all enfileira todos os jobs de uma vez, numa única ida ao banco
+    Oban.insert_all(jobs)
+
+    :ok
+  end
+end
+```
+
+Leia a query: pegamos tarefas **não concluídas** (`status != "done"`), com **prazo definido**
+(`not is_nil(due_on)`) e que vencem **entre hoje e amanhã**. Selecionamos só os `id` (é tudo
+que o `NotificarTarefa` precisa) e, para cada um, montamos um job. O `Oban.insert_all/1`
+insere a leva inteira de uma vez — bem mais eficiente do que um `Oban.insert` por tarefa.
+
+E a **idempotência fecha o ciclo**: como o `NotificarTarefa` é `unique` por `task_id` +
+`motivo` numa janela de tempo, se o cron rodar duas vezes perto demais (ou se uma tarefa foi
+criada **e** está vencendo no mesmo dia), o usuário **não** recebe a mesma notificação
+duplicada. O Oban deduplica para você.
+
+## 📖 Na prática: vendo funcionar no IEx
+
+Com tudo no lugar, suba o `iex -S mix` e experimente. Para enxergar o broadcast, inscreva o
+**próprio IEx** no tópico do projeto antes de criar a tarefa:
+
+```elixir
+# 1. Inscreve este processo (o IEx) no board do projeto 1
+iex> Phoenix.PubSub.subscribe(TaskFlow.PubSub, "tarefas:1")
+:ok
+
+# 2. Cria uma tarefa com prazo para hoje — isso enfileira NotificarTarefa na transação
+iex> {:ok, task} =
+...>   TaskFlow.Tasks.create_task(%{
+...>     title: "Revisar o PR",
+...>     status: "pending",
+...>     due_on: Date.utc_today(),
+...>     project_id: 1
+...>   })
+{:ok, %TaskFlow.Tasks.Task{id: 7, title: "Revisar o PR", ...}}
+
+# 3. O worker roda na fila e você vê o log do "e-mail" simulado:
+# [info] enviei um e-mail (simulado) sobre a tarefa #7 — tarefa criada
+
+# 4. ...e o broadcast chega como mensagem no mailbox do IEx:
+iex> flush()
+{:notificacao, %{task_id: 7, titulo: "Revisar o PR", motivo: "tarefa criada"}}
+:ok
+
+# 5. Dispara a varredura diária manualmente (sem esperar as 8h):
+iex> %{} |> TaskFlow.Workers.VerificarPrazos.new() |> Oban.insert()
+{:ok, %Oban.Job{worker: "TaskFlow.Workers.VerificarPrazos", ...}}
+```
+
+No passo 5 enfileiramos o `VerificarPrazos` na mão só para testar — em produção é o **cron**
+que faz isso sozinho, todo dia às 8h.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Enfileirar a notificação fora da transação.** É tentador escrever `Repo.insert(task)` e, na
+linha seguinte, `NotificarTarefa.new(...) |> Oban.insert()`. O problema: se a app cair **entre**
+as duas linhas, a tarefa existe mas a notificação **nunca** será enfileirada — ou, ao
+contrário, o job roda antes de a tarefa estar visível. Coloque o `Oban.insert` **dentro** do
+`Ecto.Multi` para que tarefa e job sejam atômicos.
+:::
+
+Outros tropeços frequentes neste projeto:
+
+- **Chaves de args como átomo no `perform/1`.** Enfileiramos com `%{task_id: id}` (átomo), mas
+  no `perform/1` o args chega como `%{"task_id" => id}` (**string**), por causa do JSON. Faça
+  o pattern matching com as chaves entre **aspas**, ou o job falha com `FunctionClauseError`.
+
+- **Passar a struct inteira nos args.** `NotificarTarefa.new(%{task: task})` não funciona: a
+  `%Task{}` tem campos como `DateTime` e structs que não sobrevivem ao JSON. Passe o **id** e
+  recarregue dentro do worker.
+
+- **Tratar "tarefa apagada" como erro.** Se você devolver `{:error, :not_found}` quando a
+  tarefa sumiu, o Oban vai tentar de novo 5 vezes — desperdício garantido, já que a tarefa não
+  vai voltar. Devolva `:ok` para encerrar o job.
+
+- **Esquecer o índice em `due_on`.** Sem o índice, a varredura diária faz um _full scan_ da
+  tabela `tasks`. Com poucas tarefas ninguém nota; com milhões, o job vira um problema de
+  performance todo dia às 8h.
+
+## ✏️ Desafios
+
+Estes desafios estendem o projeto. Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** O `NotificarTarefa` está com `max_attempts: 5`. Adicione um `backoff/1` customizado
+para que a espera entre tentativas seja `15 segundos × número da tentativa`. Mostre só o
+trecho a acrescentar no worker.
+
+**2. 🟡** Hoje a varredura diária notifica tarefas que vencem **hoje ou amanhã**. Altere a
+query do `VerificarPrazos` para incluir também as tarefas **já vencidas** (prazo **anterior** a
+hoje) que ainda não foram concluídas — afinal, prazo estourado é o que mais importa avisar.
+
+**3. 🟡** A idempotência atual deduplica por **60 segundos**. Para a notificação de "prazo
+vencendo", queremos no máximo **uma por dia** por tarefa. Ajuste a opção `unique` do
+`NotificarTarefa` para uma janela de 24 horas e explique por que o `motivo` precisa continuar
+na chave de unicidade.
+
+**4. 🔴** Monte um **digest semanal**: um worker `ResumoSemanal` que roda **toda
+segunda-feira às 9h** (via cron) e, para cada projeto, conta quantas tarefas foram concluídas
+na última semana, "enviando" (log + broadcast) um resumo. Mostre o worker, a query de
+contagem e a entrada de cron.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Basta implementar o callback `backoff/1`, que recebe o `%Oban.Job{}` com o número da
+tentativa atual:
+
+```elixir
+@impl Oban.Worker
+def backoff(%Oban.Job{attempt: attempt}) do
+  15 * attempt
+end
+```
+
+Na 1ª retentativa o Oban espera 15s; na 2ª, 30s; na 3ª, 45s; e assim por diante. Isso dá
+folga para uma falha transitória (um broadcast que não chegou, por exemplo) se resolver
+sozinha.
+
+**2.** Trocamos a condição de data: em vez de exigir `due_on >= hoje`, aceitamos qualquer
+prazo **até amanhã** (o que inclui o passado), mantendo o filtro de não concluídas:
+
+```elixir
+limite = Date.add(Date.utc_today(), 1)
+
+Task
+|> where([t], t.status != "done")
+|> where([t], not is_nil(t.due_on))
+|> where([t], t.due_on <= ^limite)
+|> select([t], t.id)
+|> Repo.all()
+```
+
+Removemos o piso `due_on >= hoje`: agora `due_on <= amanhã` casa tanto com prazos vencidos
+quanto com os de hoje e amanhã. O filtro `status != "done"` evita incomodar com tarefas já
+finalizadas.
+
+**3.** A janela vira `period: 86_400` (24 horas em segundos):
+
+```elixir
+use Oban.Worker,
+  queue: :notificacoes,
+  max_attempts: 5,
+  unique: [period: 86_400, fields: [:worker, :args], keys: [:task_id, :motivo]]
+```
+
+O `motivo` **precisa** continuar na chave porque uma mesma tarefa pode gerar notificações por
+razões diferentes no mesmo dia — "tarefa criada" e "prazo vencendo". Se removêssemos o `motivo`
+da chave, a notificação de criação **bloquearia** a de prazo (ou vice-versa) durante 24h, e o
+usuário deixaria de receber um aviso legítimo.
+
+**4.** O worker conta tarefas concluídas por projeto na última semana e notifica cada um:
+
+```elixir
+defmodule TaskFlow.Workers.ResumoSemanal do
+  use Oban.Worker, queue: :notificacoes, max_attempts: 3
+
+  import Ecto.Query
+  require Logger
+
+  alias TaskFlow.Repo
+  alias TaskFlow.Tasks.Task
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{}) do
+    uma_semana_atras = DateTime.add(DateTime.utc_now(), -7, :day)
+
+    Task
+    |> where([t], t.status == "done")
+    |> where([t], t.updated_at >= ^uma_semana_atras)
+    |> group_by([t], t.project_id)
+    |> select([t], {t.project_id, count(t.id)})
+    |> Repo.all()
+    |> Enum.each(fn {project_id, total} ->
+      Logger.info("Resumo semanal do projeto #{project_id}: #{total} tarefa(s) concluída(s)")
+
+      Phoenix.PubSub.broadcast(
+        TaskFlow.PubSub,
+        "tarefas:#{project_id}",
+        {:resumo_semanal, %{project_id: project_id, concluidas: total}}
+      )
+    end)
+
+    :ok
+  end
+end
+```
+
+E a entrada de cron, ao lado da que já temos:
+
+```elixir
+plugins: [
+  {Oban.Plugins.Cron,
+   crontab: [
+     {"0 8 * * *", TaskFlow.Workers.VerificarPrazos},
+     {"0 9 * * 1", TaskFlow.Workers.ResumoSemanal}
+   ]}
+]
+```
+
+A expressão `"0 9 * * 1"` significa "minuto 0, hora 9, dia da semana 1" — ou seja, **toda
+segunda-feira às 9h**. O `group_by` + `count` faz o trabalho pesado de contagem no Postgres, e
+o `Enum.each` apenas emite um resumo por projeto.
+
+</details>
+
+## 📎 Resumo
+
+- O projeto enfileira notificações em **dois gatilhos** — na **criação** da tarefa e num
+  **cron diário** que varre prazos — e as entrega num **único worker** `NotificarTarefa`.
+- A notificação é **simulada**: `Logger.info` (e-mail de mentira) mais um **broadcast PubSub**
+  para o board ao vivo, sem precisar de SMTP de verdade.
+- O enfileiramento na criação acontece **dentro de um `Ecto.Multi`**, garantindo que tarefa e
+  job sejam **atômicos** — nada de "tarefa criada, notificação perdida".
+- O **cron** (`Oban.Plugins.Cron`) dispara `VerificarPrazos` todo dia; ele usa uma query com
+  **índice em `due_on`** e enfileira em lote com `Oban.insert_all/1`.
+- **Unique jobs** tornam o worker **idempotente**: notificações duplicadas são deduplicadas por
+  `task_id` + `motivo` dentro de uma janela de tempo.
+- Cuidados de ouro: chaves de args em **string** no `perform/1`, passe **ids** (não structs),
+  trate "tarefa apagada" como **sucesso**, e enfileire **dentro** da transação.
+
+## ➡️ Próximos passos
+
+Você agora tem trabalho assíncrono **durável** rodando no TaskFlow — mas como saber, em
+produção, quantos jobs falharam, quanto tempo cada notificação levou e se a fila está
+acumulando? Mover trabalho para o background sem **enxergar** o que ele faz é dirigir no
+escuro. O próximo módulo é justamente sobre dar **olhos** ao sistema: métricas, traces e logs
+estruturados.
+
+👉 [Observabilidade](/docs/observabilidade)

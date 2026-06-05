@@ -1,0 +1,478 @@
+---
+sidebar_position: 3
+title: "Setup do projeto"
+description: "Criar o esqueleto do TaskFlow com mix phx.new e adicionar as dependências do projeto."
+---
+
+# Setup do projeto
+
+Chegou a hora de colocar a primeira pedra do **TaskFlow** — o app que vamos construir, fatia
+por fatia, até o fim deste projeto final. Neste capítulo não há teoria nova: vamos **criar o
+esqueleto** Phoenix, ligar o Postgres e, num só lugar, **adicionar todas as dependências
+pesadas** que os próximos capítulos vão usar (Oban, Absinthe, Dataloader e observabilidade).
+
+A ideia é deixar o terreno pronto. Quando o capítulo de jobs chegar, o Oban já estará no
+`mix.exs` e na supervisão; quando o de GraphQL chegar, o Absinthe já estará lá. Você vai
+**editar** essas peças, não instalá-las às pressas. É assim que se começa um projeto Phoenix
+de verdade: deixa-se o setup redondo antes de escrever a primeira regra de negócio.
+
+## 🎯 O que vamos construir
+
+- O projeto `task_flow` (módulo `TaskFlow`, web `TaskFlowWeb`) com `mix phx.new`, usando Postgres.
+- O banco de desenvolvimento criado e a página inicial do Phoenix no ar.
+- O bloco `deps` do `mix.exs` com **Oban**, **Absinthe** (`absinthe` + `absinthe_plug`),
+  **Dataloader** e a peça de **observabilidade** (Prometheus).
+- A **configuração inicial** do Oban (no `config/config.exs` e na árvore de supervisão) e o
+  esqueleto do **schema Absinthe**, prontos para os próximos capítulos preencherem.
+
+Ao final, você terá um esqueleto que **compila, sobe e migra** — com todas as bibliotecas no
+lugar, esperando para serem usadas.
+
+## 📖 Pré-requisitos: Elixir, Postgres e o gerador
+
+Você precisa do **Elixir 1.19**, do **PostgreSQL rodando** e do gerador de projetos do Phoenix.
+Se ainda não instalou o gerador, instale-o (Phoenix 1.8):
+
+```bash
+mix archive.install hex phx_new
+```
+
+Suba um Postgres de desenvolvimento — a forma mais rápida é um container:
+
+```bash
+docker run --name pg-taskflow -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d postgres:16
+```
+
+:::tip[Vindo de POO]
+Se você vem de **Spring Boot** ou do ecossistema **.NET**, este passo equivale a configurar o
+`pom.xml`/`csproj` e subir o banco antes de rodar a aplicação. A diferença é que aqui o gerador
+(`mix phx.new`) já entrega um projeto **completo e funcional** — servidor, banco, testes,
+assets — em vez de um esqueleto vazio que você precisa montar peça por peça.
+:::
+
+## 📖 Criando o projeto com `mix phx.new`
+
+Vamos criar o app chamado `task_flow`. O `--module TaskFlow` garante que o módulo raiz do
+domínio seja `TaskFlow` e o da web seja `TaskFlowWeb` — os nomes que usamos em **todos** os
+capítulos do TaskFlow:
+
+```bash
+mix phx.new task_flow --module TaskFlow
+cd task_flow
+```
+
+O gerador pergunta se pode instalar as dependências — responda **sim**. Ele já traz `phoenix`,
+`ecto_sql`, `postgrex`, `phoenix_live_view`, `phoenix_html`, `swoosh` (e-mail) e o resto do
+necessário. Para referência, o bloco `deps` **gerado** se parece com isto (as versões podem
+variar conforme a data):
+
+```elixir
+# mix.exs (trecho gerado pelo Phoenix)
+defp deps do
+  [
+    {:phoenix, "~> 1.8.0"},
+    {:phoenix_ecto, "~> 4.5"},
+    {:ecto_sql, "~> 3.13"},
+    {:postgrex, ">= 0.0.0"},
+    {:phoenix_html, "~> 4.1"},
+    {:phoenix_live_view, "~> 1.0"},
+    {:phoenix_live_dashboard, "~> 0.8.3"},
+    {:telemetry_metrics, "~> 1.0"},
+    {:telemetry_poller, "~> 1.0"},
+    {:swoosh, "~> 1.16"},
+    {:jason, "~> 1.2"},
+    {:bandit, "~> 1.5"}
+    # ... outras deps geradas pelo Phoenix
+  ]
+end
+```
+
+Repare que o Phoenix **já** traz `telemetry_metrics`, `telemetry_poller` e o
+`phoenix_live_dashboard` — a base da observabilidade que vamos estender no capítulo dedicado.
+Não precisamos reinstalar nada disso; vamos só **somar** o que falta.
+
+:::tip[Vindo de POO]
+O `mix.exs` é o equivalente ao `pom.xml` (Maven) ou ao `package.json` (Node): declara as
+dependências e os metadados do projeto. A grande diferença é que ele é **Elixir de verdade** —
+o `deps/0` é uma função que devolve uma lista, não um XML/JSON estático. Você pode usar `if`,
+variáveis e funções para montar a lista, embora na prática a gente mantenha simples.
+:::
+
+A estrutura de pastas gerada é a que vamos habitar o projeto inteiro:
+
+```bash
+task_flow/
+├── lib/
+│   ├── task_flow/            # o domínio: Repo, contextos, schemas, workers
+│   │   ├── application.ex     # a árvore de supervisão da aplicação
+│   │   └── repo.ex            # TaskFlow.Repo
+│   ├── task_flow_web/        # a camada web: router, controllers, LiveViews
+│   │   ├── endpoint.ex        # TaskFlowWeb.Endpoint
+│   │   ├── router.ex
+│   │   └── telemetry.ex       # TaskFlowWeb.Telemetry
+│   └── task_flow.ex
+├── config/                    # config.exs, dev.exs, prod.exs, runtime.exs, test.exs
+├── priv/repo/migrations/
+└── mix.exs
+```
+
+Se a estrutura do projeto Mix (deps, config, supervisão) ainda parecer nebulosa, vale revisitar
+o módulo que ensinou tudo isso: [Mix & ecossistema](/docs/mix-ecossistema).
+
+## 📖 Configurando o banco e criando-o
+
+Confira a conexão do banco em `config/dev.exs`. O gerador já preenche com os valores padrão;
+ajuste **usuário e senha** se o seu Postgres for diferente do container acima:
+
+```elixir
+# config/dev.exs (trecho)
+config :task_flow, TaskFlow.Repo,
+  username: "postgres",
+  password: "postgres",
+  hostname: "localhost",
+  database: "task_flow_dev",
+  stacktrace: true,
+  show_sensitive_data_on_connection_error: true,
+  pool_size: 10
+```
+
+Agora crie o banco de desenvolvimento:
+
+```bash
+mix ecto.create
+```
+
+```bash
+The database for TaskFlow.Repo has been created
+```
+
+O `mix ecto.create` lê a config de `TaskFlow.Repo` e cria a base `task_flow_dev`. Toda a
+mecânica de `Repo`, migrations e changesets vem do módulo [Ecto & banco de dados](/docs/ecto-banco-de-dados)
+— aqui só ligamos a infraestrutura; os schemas (`User`, `Project`, `Task`, `Comment`) entram
+nos próximos capítulos.
+
+Suba o servidor para confirmar que o esqueleto está vivo:
+
+```bash
+mix phx.server
+```
+
+Abra `http://localhost:4000` — a página de boas-vindas do Phoenix deve aparecer. Funcionou?
+Ótimo. Pare o servidor (`Ctrl+C` duas vezes) e vamos somar as dependências do projeto.
+
+## 📖 Adicionando as dependências do TaskFlow
+
+Aqui está o coração deste capítulo. Vamos abrir o `mix.exs` e **somar** quatro grupos de
+bibliotecas ao bloco `deps` que o Phoenix gerou:
+
+- **Oban** — fila de jobs em background, sobre o próprio Postgres. Será o motor dos workers
+  `NotificationWorker` e `DeadlineReminderWorker`.
+- **Absinthe** + **`absinthe_plug`** — a camada GraphQL. O `absinthe` é o motor de schema; o
+  `absinthe_plug` o expõe via HTTP (no `forward "/api/graphql"`).
+- **Dataloader** — resolve associações no GraphQL em lote, evitando o problema N+1.
+- **`telemetry_metrics_prometheus_core`** — expõe as métricas de Telemetry no formato
+  Prometheus, base do capítulo de observabilidade.
+
+Edite o `deps/0` do `mix.exs` para ficar assim (mantenha o que o Phoenix já gerou e **acrescente**
+as linhas marcadas):
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    # --- deps geradas pelo Phoenix (mantenha as suas) ---
+    {:phoenix, "~> 1.8.0"},
+    {:phoenix_ecto, "~> 4.5"},
+    {:ecto_sql, "~> 3.13"},
+    {:postgrex, ">= 0.0.0"},
+    {:phoenix_html, "~> 4.1"},
+    {:phoenix_live_view, "~> 1.0"},
+    {:phoenix_live_dashboard, "~> 0.8.3"},
+    {:telemetry_metrics, "~> 1.0"},
+    {:telemetry_poller, "~> 1.0"},
+    {:swoosh, "~> 1.16"},
+    {:jason, "~> 1.2"},
+    {:bandit, "~> 1.5"},
+
+    # --- dependências do TaskFlow (acrescente) ---
+    {:oban, "~> 2.18"},
+    {:absinthe, "~> 1.7"},
+    {:absinthe_plug, "~> 1.5"},
+    {:dataloader, "~> 2.0"},
+    {:telemetry_metrics_prometheus_core, "~> 1.2"}
+  ]
+end
+```
+
+Baixe tudo:
+
+```bash
+mix deps.get
+```
+
+```bash
+* Getting oban (Hex package)
+* Getting absinthe (Hex package)
+* Getting absinthe_plug (Hex package)
+* Getting dataloader (Hex package)
+* Getting telemetry_metrics_prometheus_core (Hex package)
+Resolving Hex dependencies...
+```
+
+:::tip[Vindo de POO]
+Você acabou de adicionar uma fila de jobs (**Oban**) sem subir Redis, RabbitMQ ou qualquer
+broker à parte — ela usa o **próprio Postgres** que você já tem. Para quem está acostumado a
+Sidekiq (Ruby) ou a um Quartz + broker no mundo Java, isso elimina uma peça inteira de
+infraestrutura. Menos serviços para operar, transações que cercam o enfileiramento do job junto
+com a escrita no banco. Voltamos a esse ganho no capítulo de mensageria.
+:::
+
+## 📖 Configurando o Oban
+
+O Oban precisa de duas coisas para funcionar: **config** (qual repo, quais filas, qual cron) e
+**estar na árvore de supervisão**. Vamos deixar as duas prontas agora.
+
+Primeiro, a configuração base em `config/config.exs`. Definimos o repo, as filas `:default` e
+`:mailers` (a biblia do projeto), e o **plugin de cron** com um job diário de lembrete de prazo:
+
+```elixir
+# config/config.exs (adicione)
+config :task_flow, Oban,
+  repo: TaskFlow.Repo,
+  queues: [default: 10, mailers: 5],
+  plugins: [
+    # Remove jobs concluídos com mais de 7 dias.
+    {Oban.Plugins.Pruner, max_age: 7 * 24 * 60 * 60},
+    # Agendamento cron: lembrete diário de prazos às 08:00.
+    {Oban.Plugins.Cron,
+     crontab: [
+       {"0 8 * * *", TaskFlow.Workers.DeadlineReminderWorker}
+     ]}
+  ]
+```
+
+Em **teste** não queremos jobs rodando de verdade nem cron disparando. O modo `:manual` **não**
+executa os jobs automaticamente: ele apenas os registra, e você inspeciona a fila com
+`assert_enqueued/1` (ou os executa de propósito com `Oban.drain_queue/1`). É o modo que os testes do
+TaskFlow usam no [capítulo de Testes](./testes), por isso já o deixamos ligado aqui no setup, e
+**mantemos esse mesmo valor** o módulo inteiro. Ajuste `config/test.exs`:
+
+```elixir
+# config/test.exs (adicione)
+config :task_flow, Oban, testing: :manual
+```
+
+Agora coloque o Oban na **árvore de supervisão**, em `lib/task_flow/application.ex`. Ele entra
+**depois** do `Repo` (precisa do banco para funcionar) e antes do endpoint:
+
+```elixir
+# lib/task_flow/application.ex
+defmodule TaskFlow.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      TaskFlowWeb.Telemetry,
+      TaskFlow.Repo,
+      {DNSCluster, query: Application.get_env(:task_flow, :dns_cluster_query) || :ignore},
+      {Phoenix.PubSub, name: TaskFlow.PubSub},
+      # Oban: lê a config de :task_flow, Oban definida acima.
+      {Oban, Application.fetch_env!(:task_flow, Oban)},
+      # Inicia o endpoint por último (já com tudo no ar).
+      TaskFlowWeb.Endpoint
+    ]
+
+    opts = [strategy: :one_for_one, name: TaskFlow.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+
+  # ... config_change/3 gerado pelo Phoenix
+end
+```
+
+Repare no `{Phoenix.PubSub, name: TaskFlow.PubSub}`: esse é o **`TaskFlow.PubSub`** que o board
+em tempo real vai assinar mais à frente. Já está no lugar desde o setup.
+
+:::warning
+A **ordem** dos filhos importa. O `{Oban, ...}` precisa vir **depois** de `TaskFlow.Repo` —
+caso contrário ele tenta usar o repo antes de o pool de conexões existir, e a aplicação não
+sobe. A regra geral: o que **depende** de algo vem **depois** desse algo na lista de `children`.
+:::
+
+O Oban grava os jobs numa tabela própria. Ele virá com uma migration nos próximos capítulos
+(quando criarmos o primeiro worker), mas você pode adiantá-la gerando-a agora:
+
+```bash
+mix ecto.gen.migration add_oban_jobs_table
+```
+
+E preenchendo a migration com as funções que o próprio Oban oferece:
+
+```elixir
+# priv/repo/migrations/XXXXXX_add_oban_jobs_table.exs
+defmodule TaskFlow.Repo.Migrations.AddObanJobsTable do
+  use Ecto.Migration
+
+  def up, do: Oban.Migration.up(version: 12)
+  def down, do: Oban.Migration.down(version: 1)
+end
+```
+
+```bash
+mix ecto.migrate
+```
+
+## 📖 Esboçando o schema do Absinthe
+
+O GraphQL completo (tipos, queries, mutations, subscriptions, Dataloader) é assunto do capítulo
+dedicado — mas vamos deixar o **esqueleto do schema** no lugar para o projeto compilar com a
+dependência já presente. Crie `lib/task_flow_web/schema.ex`:
+
+```elixir
+# lib/task_flow_web/schema.ex
+defmodule TaskFlowWeb.Schema do
+  use Absinthe.Schema
+
+  # Os tipos :project, :task, :user e :comment entram no capítulo de GraphQL.
+
+  query do
+    @desc "Ponto de entrada das queries do TaskFlow."
+    field :ping, :string do
+      resolve fn _parent, _args, _resolution ->
+        {:ok, "pong"}
+      end
+    end
+  end
+end
+```
+
+E exponha o GraphQL no router, com `forward` para o `Absinthe.Plug` e o **GraphiQL** só em
+desenvolvimento. Abra `lib/task_flow_web/router.ex` e acrescente:
+
+```elixir
+# lib/task_flow_web/router.ex (acrescente)
+scope "/api" do
+  pipe_through :api
+
+  forward "/graphql", Absinthe.Plug, schema: TaskFlowWeb.Schema
+end
+
+# Interface visual do GraphQL, apenas em dev.
+if Application.compile_env(:task_flow, :dev_routes) do
+  scope "/api" do
+    pipe_through :api
+
+    forward "/graphiql", Absinthe.Plug.GraphiQL,
+      schema: TaskFlowWeb.Schema,
+      interface: :playground
+  end
+end
+```
+
+Compile e rode o servidor para conferir que tudo se encaixa:
+
+```bash
+mix compile
+mix phx.server
+```
+
+Com o servidor no ar, abra `http://localhost:4000/api/graphiql` e dispare a query mínima:
+
+```graphql
+query {
+  ping
+}
+```
+
+```js
+{
+  "data": {
+    "ping": "pong"
+  }
+}
+```
+
+Um `"pong"` confirma que o Absinthe está plugado de ponta a ponta. O resto do schema —
+incluindo o **Dataloader** para as associações — chega no capítulo de GraphQL.
+
+## 📖 O estado do projeto ao fim deste capítulo
+
+Vale fixar exatamente onde paramos. Ao terminar este capítulo, o TaskFlow está assim:
+
+- ✅ Projeto `task_flow` criado (módulos `TaskFlow` e `TaskFlowWeb`), Postgres ligado, banco
+  `task_flow_dev` criado e a página inicial do Phoenix no ar.
+- ✅ Dependências instaladas: **Oban**, **Absinthe** + **`absinthe_plug`**, **Dataloader** e
+  **`telemetry_metrics_prometheus_core`** (somadas à base de Telemetry que o Phoenix já trazia).
+- ✅ **Oban** configurado (filas `:default` e `:mailers`, cron diário de lembrete) e iniciado na
+  supervisão, com a tabela de jobs migrada.
+- ✅ **Absinthe** plugado: schema mínimo (`ping`), `forward "/api/graphql"` e GraphiQL em dev.
+- ⬜ Ainda **sem** os schemas de domínio (`User`, `Project`, `Task`, `Comment`), sem
+  autenticação, sem LiveView e sem os workers — tudo isso vem a seguir.
+
+É um esqueleto que **compila, sobe e migra**. A fundação está pronta; agora começamos a erguer
+as paredes.
+
+## ⚠️ Armadilhas
+
+:::warning
+**Oban antes do Repo na supervisão.** Se você colocar `{Oban, ...}` **antes** de `TaskFlow.Repo`
+na lista de `children`, a aplicação falha ao iniciar porque o Oban precisa do pool de conexões
+do banco. Mantenha a ordem: `Repo` primeiro, `Oban` depois.
+:::
+
+Outros tropeços frequentes neste setup:
+
+- **Esquecer `mix deps.get` depois de editar o `mix.exs`.** Adicionar uma linha em `deps/0` não
+  baixa nada sozinho. Se o `mix compile` reclamar de um módulo desconhecido (`Oban`, `Absinthe`),
+  quase sempre faltou rodar `mix deps.get`.
+- **Versão errada da migration do Oban.** O `Oban.Migration.up(version: 12)` precisa de uma
+  versão compatível com a sua versão do Oban. Use a mais recente suportada pela `~> 2.18`; se a
+  migration falhar, confira o `CHANGELOG` do Oban para o número correto.
+- **GraphiQL em produção.** A interface visual nunca deve ficar exposta em produção. Por isso ela
+  fica **dentro** do `if Application.compile_env(:task_flow, :dev_routes)` — o mesmo guard que o
+  Phoenix usa para o LiveDashboard de dev. Não tire esse `if`.
+- **Cron rodando nos testes.** Sem o `config :task_flow, Oban, testing: :manual` no
+  `config/test.exs`, o plugin de cron pode disparar jobs durante a suíte e deixar os testes não
+  determinísticos. Configure o modo de teste já no setup.
+
+## 🧩 Desafios
+
+Ideias para estender o setup antes de seguir — cada uma deixa a fundação mais robusta:
+
+**1. 🟢** **Adicione uma fila própria.** Crie uma fila `:reports` no Oban (em `config/config.exs`,
+no `queues:`) pensando num futuro relatório semanal. Rode `mix phx.server` e confira nos logs do
+Oban que a nova fila foi iniciada.
+
+**2. 🟡** **Exponha o `runtime.exs` para o Oban.** Em produção, a config do Oban (concorrência das
+filas, por exemplo) costuma vir de variáveis de ambiente. Mova parte da config do Oban para
+`config/runtime.exs`, lendo `System.get_env/1` com um padrão. Dica: o `runtime.exs` roda **no
+boot**, não na compilação — ideal para segredos e ajustes por ambiente.
+
+**3. 🔴** **Quebre o schema do Absinthe em arquivos.** Antecipando o crescimento, crie um diretório
+`lib/task_flow_web/schema/` e mova os tipos para módulos `import_types` separados (ex.: um
+`Types.Project`). Mantenha o `TaskFlowWeb.Schema` enxuto, só com `import_types`, `query`,
+`mutation` e `subscription`. Você vai colher esse desenho no capítulo de GraphQL.
+
+## 📎 Resumo
+
+- Criamos o esqueleto do TaskFlow com `mix phx.new task_flow --module TaskFlow` (Postgres),
+  configuramos `TaskFlow.Repo` e criamos o banco com `mix ecto.create`.
+- Somamos ao `mix.exs`, num só lugar, as dependências pesadas do projeto: **Oban** (jobs),
+  **Absinthe** + **`absinthe_plug`** (GraphQL), **Dataloader** (associações) e
+  **`telemetry_metrics_prometheus_core`** (observabilidade).
+- Configuramos o **Oban** (filas `:default`/`:mailers`, cron diário) no `config/config.exs`, o
+  iniciamos na **árvore de supervisão** (depois do `Repo`) e migramos a tabela de jobs.
+- Plugamos o **Absinthe** com um schema mínimo (`ping`), `forward "/api/graphql"` e o GraphiQL
+  restrito ao ambiente de dev.
+- O projeto agora **compila, sobe e migra** — uma fundação pronta para receber os schemas de
+  domínio e as features dos próximos capítulos.
+
+## ➡️ Próximos passos
+
+Com o terreno preparado, o primeiro tijolo real é saber **quem** usa o TaskFlow. No próximo
+capítulo vamos gerar a autenticação completa com `mix phx.gen.auth`, criando o contexto
+`TaskFlow.Accounts` e o schema `TaskFlow.Accounts.User` — a base sobre a qual projetos, tarefas
+e comentários vão se apoiar (tudo escopado por usuário).
+
+👉 [Autenticação](./autenticacao)

@@ -1,0 +1,562 @@
+---
+sidebar_position: 3
+title: "Schema e tipos"
+description: "Definir o schema do Absinthe com objects, fields, scalars e tipos não-nulos e listas."
+---
+
+# Schema e tipos
+
+No GraphQL, tudo começa pelo **schema**: um documento que descreve, de forma rígida, **quais
+dados existem** na sua API e **que formato** cada um tem. Nesta lição vamos aprender a
+escrever esse schema em Elixir, usando a DSL do **Absinthe** — a biblioteca de GraphQL para
+Phoenix. Os exemplos são ilustrativos: a ideia é entender o vocabulário (objects, fields,
+scalars, `non_null`, `list_of`) antes de ligar tudo a resolvers e ao banco na próxima lição.
+
+## 🎯 O que você vai aprender
+
+- O que é o **schema** do Absinthe e por que ele é o **contrato** da sua API.
+- Como descrever tipos com `object` e seus campos com `field`.
+- Os **scalars embutidos** (`:id`, `:string`, `:integer`, `:boolean`, `:float`).
+- Os modificadores de tipo `non_null` (não-nulo) e `list_of` (lista).
+- A existência de tipos customizados e **enums** (`enum`).
+- Como **evoluir o schema** marcando campos como obsoletos com `deprecate:` (a `@deprecated`).
+- O bloco `query` do **schema raiz** como ponto de entrada da API.
+- Como uma **query GraphQL** escrita pelo cliente se parece.
+
+## 📖 O schema é um contrato
+
+Um schema GraphQL é um **contrato fortemente tipado**. Ele declara, sem ambiguidade, que
+existe um tipo `Project`, que esse tipo tem um campo `title` do tipo texto, e assim por
+diante. O cliente (um app React, um mobile) consulta esse contrato e sabe **exatamente** o
+que pode pedir e o que vai receber — antes mesmo de fazer a primeira requisição.
+
+No Absinthe, o schema é só um **módulo Elixir** que usa `Absinthe.Schema`:
+
+```elixir
+defmodule MeuAppWeb.Schema do
+  use Absinthe.Schema
+
+  # Aqui dentro vão os tipos e o ponto de entrada da API.
+end
+```
+
+O `use Absinthe.Schema` traz a **DSL** (uma linguagem de marcação feita de macros Elixir)
+com a qual descrevemos os tipos. Repare: é tudo Elixir. Não há um arquivo `.graphql`
+separado — o schema **é** código Elixir que, em tempo de compilação, vira a definição
+GraphQL.
+
+:::tip[Vindo de POO]
+Pense no schema como o conjunto de **DTOs** (Data Transfer Objects) e contratos da sua API,
+declarados em um lugar central. Em Spring/Java você anotaria uma classe `ProjectDTO` com os
+campos expostos; no .NET teria uma `record ProjectResponse`. A diferença é que aqui o
+contrato é **executável e introspectável**: o próprio servidor sabe descrever todos os seus
+tipos em tempo de execução, e ferramentas como o GraphiQL leem isso para te dar
+autocompletar. Não é documentação que envelhece num Confluence — é o próprio código.
+:::
+
+## 📖 `object`: descrevendo um tipo
+
+A peça central de um schema é o `object`. Ele descreve um **tipo composto** — algo com vários
+campos, como um registro do seu domínio. Dentro dele, cada `field` declara um campo e o
+**tipo** desse campo:
+
+```elixir
+defmodule MeuAppWeb.Schema do
+  use Absinthe.Schema
+
+  object :project do
+    field :id, :id
+    field :title, :string
+    field :description, :string
+    field :stars, :integer
+  end
+end
+```
+
+Lê-se assim: "existe um tipo `project`; ele tem um campo `id` do tipo `:id`, um campo
+`title` do tipo `:string`, um `description` (texto) e um `stars` (inteiro)". O primeiro
+argumento de `field` é o **nome do campo**; o segundo é o **tipo** dele.
+
+:::note
+Por convenção, escrevemos os nomes em `snake_case` no Elixir (`:project`, `:my_field`). O
+Absinthe converte automaticamente para `camelCase` na fronteira GraphQL, que é a convenção do
+ecossistema (`myField`). Então um `field :is_public, :boolean` aparece como `isPublic` para o
+cliente. É só uma tradução de estilo; você continua escrevendo Elixir idiomático.
+:::
+
+## 📖 Scalars embutidos: os tipos primitivos
+
+Os **scalars** são os tipos "folha" — valores simples que não têm campos internos. O Absinthe
+já traz os scalars padrão do GraphQL:
+
+```elixir
+object :project do
+  field :id, :id           # identificador único (serializado como string)
+  field :title, :string    # texto
+  field :stars, :integer   # número inteiro
+  field :rating, :float    # número de ponto flutuante
+  field :public, :boolean  # verdadeiro/falso
+end
+```
+
+Um detalhe importante sobre `:id`: ele representa um **identificador opaco**. No GraphQL, um
+`ID` sempre trafega como **string**, mesmo que no seu banco seja um inteiro. A ideia é que o
+cliente trate o `id` como uma "etiqueta" sem fazer contas com ele. Os demais (`:string`,
+`:integer`, `:float`, `:boolean`) são exatamente o que o nome diz.
+
+## 📖 `non_null`: tornando um campo obrigatório
+
+Por padrão, **todo campo no GraphQL é anulável** (pode vir `null`). Isso muitas vezes não é o
+que você quer: o `id` de um projeto **nunca** deveria ser nulo. Para marcar um campo como
+obrigatório, envolvemos o tipo em `non_null`:
+
+```elixir
+object :project do
+  field :id, non_null(:id)
+  field :title, non_null(:string)
+  field :description, :string        # opcional: pode vir null
+  field :stars, non_null(:integer)
+end
+```
+
+Aqui `id`, `title` e `stars` são **garantidamente** presentes; `description` é opcional. Isso
+não é só decoração: o cliente lê esse contrato e sabe que **nunca** precisa checar se `title`
+é nulo. É uma garantia que vale para toda a API.
+
+:::tip[Vindo de POO]
+`non_null` é o equivalente, no contrato da API, a marcar um campo como não-nulável. É o
+`@NotNull` do Bean Validation, ou o `string` (sem `?`) versus `string?` do C# 8+, ou o tipo
+sem `| null` do TypeScript. A diferença é que aqui a anulabilidade faz parte do **tipo
+público** da API e é verificada na fronteira: se um resolver devolver `nil` para um campo
+`non_null`, o Absinthe transforma isso num erro de execução, em vez de mandar um `null`
+silencioso para o cliente.
+:::
+
+## 📖 `list_of`: campos que são listas
+
+Quando um campo guarda **vários** valores, usamos `list_of`. Um repositório tem uma lista de
+contribuidores; um projeto tem uma lista de tags:
+
+```elixir
+object :project do
+  field :id, non_null(:id)
+  field :title, non_null(:string)
+  field :tags, list_of(:string)
+end
+```
+
+`list_of` e `non_null` **se combinam**, e a ordem em que você os aninha muda o significado.
+São três formas comuns, e vale entender a diferença:
+
+```elixir
+field :tags, list_of(:string)
+# A lista inteira pode ser null, e cada item pode ser null.
+
+field :tags, non_null(list_of(:string))
+# A lista nunca é null (no mínimo vem []), mas itens individuais podem ser null.
+
+field :tags, non_null(list_of(non_null(:string)))
+# A lista nunca é null E nenhum item dentro dela é null. O caso mais comum.
+```
+
+Na maior parte das listas "de verdade" você quer a terceira forma: a lista sempre existe
+(mesmo que vazia) e não há buracos `null` no meio. Vale pensar nisso campo a campo.
+
+## 📖 Objects que apontam para outros objects
+
+Um campo não precisa ser um scalar — ele pode ser **outro object**. É assim que o grafo do
+GraphQL ganha forma: tipos referenciando tipos. Um projeto tem um dono (`owner`), que é um
+usuário:
+
+```elixir
+defmodule MeuAppWeb.Schema do
+  use Absinthe.Schema
+
+  object :user do
+    field :id, non_null(:id)
+    field :name, non_null(:string)
+    field :email, :string
+  end
+
+  object :project do
+    field :id, non_null(:id)
+    field :title, non_null(:string)
+    field :owner, non_null(:user)                  # aponta para o object :user
+    field :collaborators, list_of(non_null(:user)) # lista de usuários
+  end
+end
+```
+
+Repare que `:user` aparece como tipo de um campo **exatamente como** um scalar apareceria. Para
+o Absinthe, tanto faz: ele só precisa que o tipo `:user` **exista** em algum lugar do schema.
+É essa capacidade de aninhar tipos que permite ao cliente, numa única requisição, pedir um
+projeto **e** o nome do dono **e** os e-mails dos colaboradores.
+
+## 📖 Enums: um conjunto fechado de valores
+
+Quando um campo só pode assumir alguns valores fixos — um status, um nível de acesso — um
+**enum** descreve isso melhor do que uma string solta. Em vez de `:string`, definimos um tipo
+`enum` com os valores válidos:
+
+```elixir
+enum :project_status do
+  value :active
+  value :archived
+  value :draft
+end
+
+object :project do
+  field :id, non_null(:id)
+  field :title, non_null(:string)
+  field :status, non_null(:project_status)
+end
+```
+
+Agora `status` só aceita `ACTIVE`, `ARCHIVED` ou `DRAFT` (o GraphQL usa `MAIÚSCULAS` para
+valores de enum). Qualquer outro valor é recusado pelo próprio Absinthe, antes de chegar à sua
+lógica. É o mesmo ganho que um `enum` te dá em qualquer linguagem: o tipo documenta e
+restringe ao mesmo tempo.
+
+## 📖 Evoluindo o schema: o `deprecate`
+
+Uma API viva muda: um campo ganha um nome melhor, outro deixa de fazer sentido. No REST, "tirar
+de circulação" um campo costuma quebrar clientes silenciosamente. O GraphQL tem uma saída mais
+elegante: **marcar o campo como obsoleto** sem removê-lo, com a opção `deprecate:`. Ele
+**continua funcionando**, mas passa a vir com um aviso na introspeção — e o GraphiQL o exibe
+riscado, com a razão:
+
+```elixir
+object :project do
+  field :id, non_null(:id)
+  field :title, non_null(:string)
+
+  field :name, :string, deprecate: "use `title` no lugar de `name`"
+end
+```
+
+Na linguagem GraphQL, isso aparece como a diretiva **`@deprecated`** no schema (o `deprecate:`
+do Absinthe gera exatamente essa marcação). O cliente que ainda pede `name` recebe o dado
+normalmente, mas as ferramentas avisam que ele está em desuso — dando tempo para a migração
+antes da remoção definitiva. É a forma idiomática de **evoluir o contrato** sem quebrar quem
+depende dele.
+
+:::tip[Vindo de POO]
+É o equivalente direto da anotação `@Deprecated` (Java) ou do atributo `[Obsolete]` (C#): o
+elemento continua lá, compilando e respondendo, mas sinaliza "não use mais isto, prefira
+aquilo". A diferença é que aqui o aviso viaja **pela introspeção da API**, então chega até o
+desenvolvedor do **cliente**, não só a quem mexe no servidor.
+:::
+
+## 📖 O `query`: o ponto de entrada do schema
+
+Definir objects não basta — eles ainda são só "formas" de dados. O cliente precisa de uma
+**porta de entrada** para pedir dados. Essa porta é o bloco `query` do **schema raiz**: um
+object especial que lista as consultas que a API oferece.
+
+```elixir
+defmodule MeuAppWeb.Schema do
+  use Absinthe.Schema
+
+  object :project do
+    field :id, non_null(:id)
+    field :title, non_null(:string)
+    field :description, :string
+  end
+
+  # O ponto de entrada da API: tudo que o cliente pode CONSULTAR.
+  query do
+    field :projects, list_of(non_null(:project))
+    field :project, :project
+  end
+end
+```
+
+O `query do ... end` descreve as consultas disponíveis. Aqui dizemos: "o cliente pode pedir
+`projects` (uma lista de projetos) ou um único `project`". Por enquanto esses campos não
+**fazem** nada — falta o **resolver**, a função que de fato vai buscar os dados. É exatamente
+o tema da próxima lição. Aqui o foco é a **forma**: o `query` é a raiz a partir da qual toda
+consulta começa.
+
+:::tip[Vindo de POO]
+O bloco `query` faz o papel das **rotas** ou dos **endpoints** de uma API REST. Em Spring,
+cada método anotado com `@GetMapping` é um ponto de entrada; no Rails, cada `get` no
+`routes.rb`. A diferença do GraphQL é que existe **um único endpoint HTTP** (geralmente
+`/api/graphql`), e os "endpoints lógicos" são os campos dentro de `query`. Em vez de o
+servidor decidir o formato da resposta, é o **cliente** que monta a consulta pedindo só os
+campos que precisa.
+:::
+
+## 📖 Como o cliente consulta: a query GraphQL
+
+Com esse schema no ar, o cliente escreve uma **query** — um documento que diz **quais campos
+quer**. Esta é a linguagem do GraphQL propriamente dita (não é Elixir):
+
+```graphql
+query {
+  projects {
+    id
+    title
+    description
+  }
+}
+```
+
+O cliente listou exatamente os campos que deseja (`id`, `title`, `description`) e a resposta
+vem no **mesmo formato**, em JSON:
+
+```json
+{
+  "data": {
+    "projects": [
+      { "id": "1", "title": "Absinthe", "description": "GraphQL em Elixir" },
+      { "id": "2", "title": "Phoenix", "description": "Framework web" }
+    ]
+  }
+}
+```
+
+Se o cliente quisesse também o dono de cada projeto, bastaria pedir o campo aninhado — sem
+mudar nada no servidor, contanto que o schema já tenha esse campo:
+
+```graphql
+query {
+  projects {
+    title
+    owner {
+      name
+    }
+  }
+}
+```
+
+Essa é a grande virada de chave em relação a REST: **quem decide a forma da resposta é o
+cliente**, dentro do que o schema permite. O servidor só garante o contrato.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Referenciar um tipo que não existe** quebra a compilação do schema. Se você escreve
+`field :owner, :user` mas nunca definiu `object :user`, o Absinthe acusa um tipo desconhecido:
+
+```elixir
+field :owner, :user
+# ** (Absinthe.Schema.Error) ... :owner ... type :user is not defined ...
+```
+
+A solução é definir o `object :user` (e garantir que o nome do átomo bate **exatamente** —
+`:user`, não `:users` nem `:User`).
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `non_null` e tudo virar opcional.** No GraphQL o padrão é **anulável**. Se você
+  escrever `field :id, :id`, o cliente é obrigado a tratar `id` como possivelmente nulo. Para
+  um campo que sempre existe, use `non_null(:id)`. É fácil esquecer e acabar com um contrato
+  frouxo.
+- **Confundir as camadas de `list_of`/`non_null`.** `list_of(non_null(:string))` (sem nulos
+  **dentro** da lista) é diferente de `non_null(list_of(:string))` (a **lista** não é nula,
+  mas pode ter nulos dentro). Decida campo a campo o que faz sentido.
+- **Achar que `:id` é inteiro.** O scalar `:id` **sempre** trafega como string no GraphQL,
+  mesmo que sua chave primária seja um inteiro no Postgres. Não faça aritmética com ele do
+  lado do cliente.
+- **Esquecer o bloco `query`.** Um schema só com `object`s não expõe nada para consultar. Sem
+  um `query do ... end` com pelo menos um `field`, o Absinthe nem considera o schema válido.
+
+## ✏️ Exercícios
+
+Os exercícios são de **modelagem** de schema. Escreva a DSL do Absinthe e, quando pedido, a
+query GraphQL correspondente.
+
+**1. 🟢** Defina um `object :book` com os campos: `id` (do tipo `:id`, obrigatório), `title`
+(texto, obrigatório) e `year` (inteiro, opcional).
+
+**2. 🟢** Escreva a **query GraphQL** (não o schema) que um cliente usaria para pedir, de uma
+consulta chamada `books`, apenas os campos `title` e `year` de cada livro.
+
+**3. 🟡** Defina um `object :author` com `id` (obrigatório) e `name` (texto, obrigatório).
+Depois, no `object :book`, adicione um campo `authors` que seja uma **lista não-nula de
+autores não-nulos** (a lista sempre existe e não tem buracos `null`).
+
+**4. 🟡** Crie um `enum :genre` com os valores `:fiction`, `:nonfiction` e `:poetry`. Adicione
+ao `object :book` um campo `genre` desse tipo, obrigatório.
+
+**5. 🔴** Monte um schema **completo e válido**: o módulo com `use Absinthe.Schema`, os objects
+`:author` e `:book` (com o campo `authors` do exercício 3 e o `genre` do exercício 4) e um
+bloco `query` que ofereça `books` (lista não-nula de livros não-nulos) e `book` (um único
+livro, opcional). Você não precisa escrever resolvers.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+object :book do
+  field :id, non_null(:id)
+  field :title, non_null(:string)
+  field :year, :integer
+end
+```
+
+**2.**
+
+```graphql
+query {
+  books {
+    title
+    year
+  }
+}
+```
+
+**3.**
+
+```elixir
+object :author do
+  field :id, non_null(:id)
+  field :name, non_null(:string)
+end
+
+object :book do
+  field :id, non_null(:id)
+  field :title, non_null(:string)
+  field :year, :integer
+  field :authors, non_null(list_of(non_null(:author)))
+end
+```
+
+O aninhamento `non_null(list_of(non_null(:author)))` garante as duas coisas: a **lista** nunca
+é nula (no mínimo vem `[]`) e **cada item** dentro dela também não é nulo.
+
+**4.**
+
+```elixir
+enum :genre do
+  value :fiction
+  value :nonfiction
+  value :poetry
+end
+
+object :book do
+  field :id, non_null(:id)
+  field :title, non_null(:string)
+  field :year, :integer
+  field :genre, non_null(:genre)
+end
+```
+
+**5.**
+
+```elixir
+defmodule MeuAppWeb.Schema do
+  use Absinthe.Schema
+
+  enum :genre do
+    value :fiction
+    value :nonfiction
+    value :poetry
+  end
+
+  object :author do
+    field :id, non_null(:id)
+    field :name, non_null(:string)
+  end
+
+  object :book do
+    field :id, non_null(:id)
+    field :title, non_null(:string)
+    field :year, :integer
+    field :genre, non_null(:genre)
+    field :authors, non_null(list_of(non_null(:author)))
+  end
+
+  query do
+    field :books, non_null(list_of(non_null(:book)))
+    field :book, :book
+  end
+end
+```
+
+Repare que `enum :genre` e os objects precisam estar **definidos** antes (ou ao menos no mesmo
+módulo) para que `query` possa referenciá-los. A ordem entre as definições no módulo não
+importa para o Absinthe — ele resolve tudo em tempo de compilação —, mas todos os tipos
+citados **precisam existir**.
+
+</details>
+
+## 🛠️ Na prática
+
+Para experimentar de verdade, você precisa de um projeto Phoenix com o Absinthe instalado.
+Em resumo, o caminho é este (faremos isso em detalhe na lição de queries):
+
+```bash
+# 1. Crie o projeto Phoenix (sem o frontend de assets, só a API, se quiser)
+mix phx.new meu_app --no-assets
+cd meu_app
+```
+
+Adicione o Absinthe ao `mix.exs`:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    # ... outras dependências do Phoenix ...
+    {:absinthe, "~> 1.7"},
+    {:absinthe_plug, "~> 1.5"}
+  ]
+end
+```
+
+Baixe as dependências e crie o módulo do schema:
+
+```bash
+mix deps.get
+```
+
+```elixir
+# lib/meu_app_web/schema.ex
+defmodule MeuAppWeb.Schema do
+  use Absinthe.Schema
+
+  object :project do
+    field :id, non_null(:id)
+    field :title, non_null(:string)
+    field :description, :string
+  end
+
+  query do
+    field :projects, non_null(list_of(non_null(:project)))
+    # O resolver virá na próxima lição.
+  end
+end
+```
+
+Com o servidor rodando (`mix phx.server`) e o `Absinthe.Plug.GraphiQL` montado no router,
+você abre o **GraphiQL** no navegador, um explorador interativo onde dá para navegar pelo
+schema e testar queries. Ligar o router e escrever o resolver que de fato devolve dados é
+justamente o assunto da próxima lição.
+
+## 📎 Resumo
+
+- O **schema** é o **contrato fortemente tipado** da API: um módulo Elixir com
+  `use Absinthe.Schema`.
+- `object` descreve um **tipo composto**; cada `field` declara um campo e o seu tipo.
+- Os **scalars embutidos** são `:id`, `:string`, `:integer`, `:float` e `:boolean`. O `:id`
+  sempre trafega como **string**.
+- `non_null` torna um campo **obrigatório** (o padrão do GraphQL é anulável); `list_of`
+  descreve **listas**. Os dois se combinam, e o aninhamento muda o significado.
+- Um campo pode apontar para **outro object**, formando o grafo; `enum` descreve um **conjunto
+  fechado** de valores.
+- Para **evoluir** o contrato sem quebrar clientes, marque um campo com `deprecate: "razão"` (a
+  diretiva `@deprecated`): ele continua respondendo, mas a introspeção e o GraphiQL avisam.
+- O bloco **`query`** do schema raiz é o **ponto de entrada** das consultas — quem chama
+  decide a forma da resposta pedindo só os campos que quer.
+
+## ➡️ Próximos passos
+
+Já sabemos descrever **o que** a API oferece. Falta a parte que faz os campos realmente
+**buscarem dados**: os **resolvers**. Na próxima lição vamos ligar cada `field` do `query` a
+uma função que consulta o contexto do projeto e devolve os valores de verdade.
+
+👉 [Queries e resolvers](./queries-e-resolvers)

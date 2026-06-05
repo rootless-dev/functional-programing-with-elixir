@@ -1,0 +1,347 @@
+---
+sidebar_position: 3
+title: "Imutabilidade e variáveis"
+description: "O que muda quando nada pode ser modificado: rebinding, criação de novos valores e seus benefícios."
+---
+
+# Imutabilidade e variáveis
+
+Em Elixir, **nenhum valor pode ser modificado depois de criado**. Essa frase parece simples,
+mas ela vira do avesso muito do que você aprendeu em POO. Nesta lição vamos entender o que
+**realmente** acontece quando você "muda uma variável" e por que isso, no fim das contas,
+torna seu código mais seguro.
+
+## 🎯 O que você vai aprender
+
+- Por que valores em Elixir são **imutáveis** — e o que isso significa na prática.
+- A diferença entre **religar** uma variável (_rebinding_) e **mutar** um valor (que não existe).
+- Como operações sobre **listas** e **maps** criam **novas** estruturas, deixando as originais intactas.
+- Por que a imutabilidade **elimina bugs de aliasing** e facilita a concorrência.
+
+:::note[Tuplas, listas e maps de forma introdutória]
+Para ilustrar a imutabilidade, esta lição usa **listas** (`[1, 2, 3]`) e **maps**
+(`%{chave: valor}`) já a partir de agora. Elas foram apresentadas de prévia em
+[Tipos básicos](./tipos-basicos); aqui usamos só o necessário. O estudo completo dessas
+estruturas está no [Módulo 04](/docs/estruturas-abstracoes).
+:::
+
+## 📖 Imutável significa "não muda, nunca"
+
+Quando você cria um valor em Elixir — um número, uma lista, um mapa — ele é gravado na
+memória e **jamais** será alterado. Nenhuma função, nenhum trecho de código consegue chegar
+naquele valor e mexer nele "por dentro".
+
+Isso vale para tudo: listas, mapas, tuplas, strings. Se você quer "uma versão diferente" de
+um valor, você não o modifica — você **cria um novo valor** a partir do antigo.
+
+```elixir
+lista = [2, 3, 4]
+nova = [1 | lista]   # cria uma lista NOVA com o 1 na frente
+
+lista # => [2, 3, 4]   (a original continua igualzinha)
+nova  # => [1, 2, 3, 4]
+```
+
+Repare: `lista` não virou `[1, 2, 3, 4]`. Ela continua sendo `[2, 3, 4]`. O que fizemos foi
+**produzir uma estrutura nova** (`nova`) que aproveita a antiga, sem tocá-la.
+
+## 📖 Religar (_rebinding_) não é mutar
+
+"Mas espera", você pensa, "eu vejo código que reatribui variáveis o tempo todo!". E vê
+mesmo. A pegadinha está na diferença entre **religar uma variável** e **mutar um valor**.
+
+```elixir
+x = 1
+x = x + 1
+x # => 2
+```
+
+Parece que mudamos o `1`. **Não mudamos.** O número `1` continua sendo `1` na memória — ele
+é imutável. O que aconteceu foi que a **variável** `x`, que antes apontava para `1`, passou
+a apontar para um **valor novo** (`2`). Isso se chama **rebinding** (religação): mexemos no
+**rótulo**, não no valor.
+
+A distinção fica clara com um exemplo que **prova** que o valor antigo continua vivo:
+
+```elixir
+mensagem = "antigo"
+imprime = fn -> mensagem end   # esta função "lembra" o valor de agora
+
+mensagem = "novo"             # religa `mensagem` a uma string nova
+
+imprime.()  # => "antigo"
+```
+
+A função `imprime` capturou o valor `"antigo"` no momento em que foi definida. Religar
+`mensagem` depois **não afetou** aquele valor — porque valores não mudam. Se "mudar uma
+variável" realmente alterasse o valor, `imprime.()` devolveria `"novo"`. Não devolve.
+
+:::tip[Vindo de POO]
+Em POO, um _setter_ como `conta.setSaldo(150)` **modifica o objeto no lugar**: o saldo antigo
+deixa de existir e qualquer um que tivesse referência àquela conta vê a mudança. Em Elixir
+não há setters nem estado mutável: você cria um **novo** valor e religa uma variável a ele.
+A "mudança" fica restrita ao seu rótulo local — ninguém mais é afetado.
+:::
+
+## 📖 Listas: operações criam listas novas
+
+Toda operação que "modifica" uma lista, na verdade, devolve uma **lista nova**. A original
+nunca é tocada.
+
+```elixir
+lista = [2, 3, 4]
+
+[1 | lista]          # => [1, 2, 3, 4]  (prepend: adiciona na frente)
+lista ++ [5]         # => [2, 3, 4, 5]  (concatena no fim)
+hd(lista)            # => 2             (head: o PRIMEIRO elemento)
+tl(lista)            # => [3, 4]        (tail: a CAUDA — tudo menos o primeiro)
+List.delete_at(lista, 0)  # => [3, 4]   (uma lista nova sem o índice 0)
+
+lista # => [2, 3, 4]   ← intacta depois de tudo isso
+```
+
+:::note[head e tail]
+`hd/1` (de _head_, cabeça) devolve o **primeiro** elemento; `tl/1` (de _tail_, cauda)
+devolve **todo o resto** menos o primeiro. São os mesmos "head" e "tail" do padrão
+`[head | tail]` que você verá na próxima lição — só que aqui como funções, em vez de pattern
+matching.
+:::
+
+Adicionar na **frente** (`[novo | lista]`) é a operação preferida e mais barata em Elixir:
+a lista nova **compartilha** toda a cauda com a original, sem copiar nada. Por isso o padrão
+`[head | tail]` que você verá em recursão é tão natural — ele combina perfeitamente com a
+forma como listas são construídas.
+
+## 📖 Maps: atualizar também cria um map novo
+
+Com mapas é a mesma história. A sintaxe `%{mapa | chave: valor}` lê-se "um novo mapa **igual**
+a `mapa`, mas com `chave` valendo `valor`":
+
+```elixir
+conta = %{titular: "Ana", saldo: 100}
+
+nova_conta = %{conta | saldo: 150}
+
+conta.saldo      # => 100   (a original não mudou)
+nova_conta.saldo # => 150
+```
+
+Funções do módulo `Map` seguem a mesma regra: recebem um mapa e devolvem **outro**.
+
+```elixir
+conta = %{titular: "Ana", saldo: 100}
+
+Map.put(conta, :cidade, "Recife")  # => %{titular: "Ana", saldo: 100, cidade: "Recife"}
+
+conta # => %{titular: "Ana", saldo: 100}   ← continua sem :cidade
+```
+
+A diferença entre `%{conta | ...}` e `Map.put/3` é importante: a sintaxe com `|` **exige** que
+a chave já exista (serve para **atualizar**), enquanto `Map.put/3` **insere ou atualiza**. Em
+ambos os casos o mapa original permanece intocado.
+
+## 📖 Por que isso vale a pena
+
+A primeira reação costuma ser: "ficar criando estruturas novas o tempo todo não é um
+desperdício de memória?". Por dois motivos, não:
+
+1. **Compartilhamento estrutural.** A BEAM (a máquina virtual do Elixir) é construída em torno
+   da imutabilidade. Como o valor antigo nunca muda, a estrutura nova pode **reaproveitar com
+   segurança** as partes que não mudaram, em vez de copiar tudo.
+2. **Zero bugs de aliasing.** Quando dois trechos de código apontam para o "mesmo" valor, um
+   **não** consegue surpreender o outro com uma mudança — porque o valor não muda. O que entra
+   numa função nunca é alterado "pelas suas costas".
+
+```elixir
+a = [1, 2, 3]
+b = a              # `b` aponta para o mesmo valor de `a`
+
+b = [0 | b]        # cria uma lista nova e religa `b`
+
+a # => [1, 2, 3]   ← `a` continua intacta, sem surpresas
+b # => [0, 1, 2, 3]
+```
+
+E há um bônus enorme: **concorrência**. Como nenhum valor pode ser modificado, vários
+processos podem ler os mesmos dados ao mesmo tempo **sem travas, sem _locks_, sem condições
+de corrida**. Não existe "dois processos escrevendo no mesmo lugar" quando ninguém escreve em
+lugar nenhum. Esse é um dos segredos por trás da fama do Elixir para sistemas concorrentes.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite linha por linha, observando que as estruturas originais nunca mudam:
+
+```elixir
+# 1. Rebinding: a variável aponta para um novo valor
+iex> x = 1
+1
+iex> x = x + 1
+2
+iex> x
+2
+
+# 2. Listas: prepend cria uma lista nova, original intacta
+iex> lista = [2, 3, 4]
+[2, 3, 4]
+iex> [1 | lista]
+[1, 2, 3, 4]
+iex> lista
+[2, 3, 4]
+
+# 3. Maps: update cria um mapa novo
+iex> conta = %{titular: "Ana", saldo: 100}
+%{titular: "Ana", saldo: 100}
+iex> %{conta | saldo: 150}
+%{titular: "Ana", saldo: 150}
+iex> conta
+%{titular: "Ana", saldo: 100}
+
+# 4. Map.put também devolve um novo mapa
+iex> Map.put(conta, :cidade, "Recife")
+%{titular: "Ana", saldo: 100, cidade: "Recife"}
+iex> conta
+%{titular: "Ana", saldo: 100}
+
+# 5. Strings também são imutáveis
+iex> s = "abc"
+"abc"
+iex> s <> "d"
+"abcd"
+iex> s
+"abc"
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Achar que pode mudar "no lugar".** Escrever `Map.put(conta, :cidade, "Recife")` e esperar
+  que `conta` passe a ter `:cidade` é o erro nº 1 de quem vem de POO. A função **devolve** um
+  novo mapa — se você não capturar o retorno (`conta = Map.put(...)`), a "mudança" se perde.
+- **Esquecer de usar o retorno.** Como nada é mutado no lugar, **o valor importante está sempre
+  no retorno** da função. `Enum.map(lista, ...)`, `List.delete_at(lista, 0)`, `String.upcase(s)`
+  — todas devolvem algo novo. Ignorar o retorno é jogar o trabalho fora.
+- **Confundir rebinding com mutação.** `x = x + 1` **não** muda nenhum valor: religa `x` a um
+  valor novo. A diferença importa quando uma função (ou _closure_) já capturou o valor antigo.
+- **Tentar atualizar uma chave inexistente com `|`.** `%{conta | cidade: "Recife"}` quando
+  `conta` não tem `:cidade` gera `KeyError`. Use `Map.put/3` para inserir chaves novas.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Dado `numeros = [10, 20, 30]`, crie uma lista nova chamada `com_zero` que tenha o
+`0` na frente. Em seguida, confirme que `numeros` continua sendo `[10, 20, 30]`.
+
+**2. 🟢** Dado `produto = %{nome: "Caneta", preco: 3}`, crie um `produto_caro` com o preço
+atualizado para `5`, **sem** alterar `produto`. Confirme que `produto.preco` ainda vale `3`.
+
+**3. 🟡** Crie `carrinho = %{cliente: "Bia", total: 0}`. Use `Map.put/3` para adicionar a chave
+`:itens` com valor `2`, guardando o resultado em `carrinho2`. Depois imprima `carrinho` e
+`carrinho2` e explique por que eles são diferentes.
+
+**4. 🟡** Sem rodar, **preveja** o que cada linha imprime e depois confira no IEx:
+
+```elixir
+nome = "antigo"
+saudacao = fn -> "Olá, " <> nome end
+nome = "novo"
+saudacao.()
+nome
+```
+
+Explique, em uma frase, por que `saudacao.()` não usa o valor `"novo"`.
+
+**5. 🔴** Você tem `conta = %{saldo: 100}`. Tente, no IEx, `%{conta | bonus: 10}` e observe o
+erro. Em seguida, escreva a forma **correta** de obter um mapa com a chave `:bonus` valendo
+`10` a partir de `conta`, sem que `conta` seja alterada.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+numeros = [10, 20, 30]
+com_zero = [0 | numeros]
+com_zero # => [0, 10, 20, 30]
+numeros  # => [10, 20, 30]   (intacta)
+```
+
+**2.**
+
+```elixir
+produto = %{nome: "Caneta", preco: 3}
+produto_caro = %{produto | preco: 5}
+produto_caro.preco # => 5
+produto.preco      # => 3   (não mudou)
+```
+
+**3.**
+
+```elixir
+carrinho = %{cliente: "Bia", total: 0}
+carrinho2 = Map.put(carrinho, :itens, 2)
+
+carrinho  # => %{total: 0, cliente: "Bia"}
+carrinho2 # => %{total: 0, cliente: "Bia", itens: 2}
+```
+
+São diferentes porque `Map.put/3` **não modifica** `carrinho`: ela devolve um **mapa novo**
+(`carrinho2`) com a chave extra. O original permanece imutável.
+
+:::note
+A **ordem** em que as chaves aparecem ao imprimir um mapa **não é garantida** e pode mudar
+entre versões do Elixir — não confie nela para nada. Aqui, por exemplo, `cliente` aparece
+depois de `total` mesmo tendo sido inserida antes. O que importa é o **conteúdo** do mapa, não
+a ordem de exibição.
+:::
+
+**4.**
+
+```elixir
+nome = "antigo"
+saudacao = fn -> "Olá, " <> nome end  # captura "antigo" agora
+nome = "novo"                          # religa `nome`, não muda nada
+saudacao.()  # => "Olá, antigo"
+nome         # => "novo"
+```
+
+A função `saudacao` capturou o **valor** `"antigo"` no momento em que foi definida. Religar
+`nome` depois apenas mudou o rótulo `nome` — o valor capturado pela _closure_ continua sendo
+`"antigo"`, porque valores são imutáveis.
+
+**5.**
+
+```elixir
+conta = %{saldo: 100}
+
+%{conta | bonus: 10}
+# ** (KeyError) key :bonus not found in: %{saldo: 100}
+# A sintaxe com `|` só ATUALIZA chaves que já existem.
+
+# Forma correta para inserir uma chave nova:
+com_bonus = Map.put(conta, :bonus, 10)
+com_bonus # => %{saldo: 100, bonus: 10}
+conta     # => %{saldo: 100}   (intacta)
+```
+
+</details>
+
+## 📌 Resumo
+
+- Em Elixir, **valores são imutáveis**: depois de criados, nunca mudam.
+- **Religar (_rebinding_)** uma variável (`x = x + 1`) muda o **rótulo**, não o valor — não é mutação.
+- Operações sobre **listas** (`[h | t]`, `++`, `List.delete_at`) e **maps** (`%{m | k: v}`,
+  `Map.put`) sempre criam **estruturas novas**; as originais ficam intactas.
+- O **valor importante está no retorno** da função — se você não o captura, ele se perde.
+- Imutabilidade **elimina bugs de aliasing** e habilita **concorrência sem _locks_**, porque
+  ninguém pode alterar um dado que outro está usando.
+
+## ➡️ Próximos passos
+
+Agora que você sabe que o `=` religa variáveis (e não muta valores), está na hora de descobrir
+que ele nem é, de fato, uma "atribuição": é um operador de **correspondência de padrões**.
+Essa é a ideia mais poderosa da linguagem.
+
+👉 [Pattern Matching](./pattern-matching)

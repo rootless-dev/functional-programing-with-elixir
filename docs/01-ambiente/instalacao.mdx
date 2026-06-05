@@ -1,0 +1,356 @@
+---
+sidebar_position: 2
+title: "Instalando Erlang e Elixir"
+description: "Como instalar Erlang/OTP e Elixir em macOS, Linux e Windows, com asdf e alternativas."
+---
+
+# Instalando Erlang e Elixir
+
+Antes de escrever a primeira linha de código, precisamos deixar o ambiente pronto. A boa
+notícia é que instalar Elixir é simples — só há um detalhe importante de entender antes:
+o Elixir não vive sozinho.
+
+## 🎯 O que você vai aprender
+
+- Por que instalar Elixir significa, na prática, instalar **duas** coisas: **Erlang/OTP** e **Elixir**.
+- Como usar o **asdf** (gerenciador de versões) como caminho principal e recomendado.
+- **Alternativas** por sistema operacional: macOS (Homebrew), Linux (gerenciador de pacotes), Windows (instalador oficial) e o moderno **mise**.
+- Como **verificar** que tudo funcionou com `elixir --version` e o `iex`.
+
+## 📖 Por que o Elixir precisa do Erlang
+
+Elixir é uma linguagem que **roda em cima da BEAM** — a máquina virtual do Erlang. É a BEAM
+que faz a mágica de concorrência, tolerância a falhas e processos leves pela qual o
+ecossistema é famoso. O Elixir, por baixo, compila para o mesmo _bytecode_ que o Erlang.
+
+Por isso, sempre que você instala o Elixir, precisa de uma versão compatível do
+**Erlang/OTP** instalada junto. "OTP" é o nome do conjunto de bibliotecas e ferramentas que
+acompanha o Erlang (você verá esse termo o tempo todo, por exemplo "OTP 27").
+
+Pense assim: o Erlang/OTP é o **motor** e o Elixir é a **carroceria** que você dirige. Não
+dá para sair andando só com a carroceria — o motor precisa estar lá embaixo.
+
+:::tip[Vindo de POO]
+Se você vem do mundo Java ou C#, a ideia é familiar: o Elixir está para a BEAM como o Kotlin
+ou o Scala estão para a **JVM**, e como o C# está para a **CLR**. Você instala a máquina
+virtual (Erlang/OTP) e a linguagem que roda em cima dela (Elixir). A diferença é só o nome
+das peças.
+:::
+
+## 📖 Caminho recomendado: asdf
+
+Existem várias formas de instalar o Elixir, mas a que mais recomendamos é usar um
+**gerenciador de versões**. Um gerenciador permite ter **várias versões** de Erlang e Elixir
+na mesma máquina e trocar entre elas por projeto — algo que você vai agradecer assim que
+trabalhar em mais de um projeto ao mesmo tempo.
+
+O **asdf** é a opção mais tradicional. Ele funciona com _plugins_: você instala o plugin do
+Erlang e o plugin do Elixir separadamente.
+
+### 1. Instale o asdf
+
+No macOS e no Linux, o jeito mais comum é via Homebrew (macOS) ou baixando o binário oficial.
+Um caminho frequente no macOS é:
+
+```bash
+brew install asdf
+```
+
+A partir da versão **0.16**, o asdf passou a ser um **binário único escrito em Go** (antes era
+um conjunto de scripts carregados no shell). Isso muda como você o ativa: em vez de "dar
+source" em um script, você só precisa garantir que a pasta de _shims_ do asdf esteja no seu
+`PATH`. Adicione esta linha ao final do seu `~/.zshrc` (ou `~/.bashrc`, se usa Bash):
+
+```bash
+export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"
+```
+
+Em seguida, feche e reabra o terminal (ou rode `source ~/.zshrc`) e **confirme** que o asdf
+foi encontrado, vendo a versão instalada:
+
+```bash
+asdf --version
+```
+
+:::note[asdf clássico vs. asdf moderno]
+Se você instalou uma versão **anterior à 0.16** (o asdf "clássico", baseado em scripts), a
+ativação era diferente: você dava `source` no arquivo `asdf.sh`. O comando `asdf set -u` que
+usaremos adiante já é do asdf moderno; se o seu asdf não reconhecer `asdf set`, atualize-o ou
+use o equivalente clássico `asdf global`. Na dúvida, a [página oficial de instalação do
+asdf](https://asdf-vm.com/guide/getting-started.html) tem a linha exata para a sua versão e
+o seu shell.
+:::
+
+### 2. Adicione os plugins de Erlang e Elixir
+
+```bash
+asdf plugin add erlang
+asdf plugin add elixir
+```
+
+### 3. Descubra quais versões existem
+
+Antes de instalar, vale listar o que está **disponível** — assim você não fica preso aos
+números deste guia (que podem mudar com o tempo). O asdf lista todas as versões publicadas de
+cada plugin:
+
+```bash
+asdf list all erlang
+asdf list all elixir
+```
+
+A lista do Elixir é a mais importante de olhar com calma, porque cada versão aparece com o
+**sufixo `-otp-NN`** correspondente, por exemplo:
+
+```text
+1.18.4-otp-27
+1.19.0-otp-27
+1.19.0-otp-28
+1.19.5-otp-28
+```
+
+A regra prática é simples:
+
+1. Instale o **Erlang primeiro** e anote a sua _major_ (em `27.3`, a major é **27**).
+2. Escolha o **Elixir cujo sufixo `-otp-NN` casa com essa major** (para OTP 27, um
+   `...-otp-27`; para OTP 28, um `...-otp-28`).
+
+É esse casamento que evita o erro de incompatibilidade que veremos mais adiante.
+
+### 4. Instale as versões
+
+Primeiro o Erlang, depois o Elixir (a ordem importa, porque o Elixir é compilado contra a
+versão de Erlang ativa):
+
+```bash
+asdf install erlang 27.3
+asdf install elixir 1.19.0-otp-27
+```
+
+Repare no sufixo `-otp-27` na versão do Elixir: ele indica **para qual versão de OTP** aquele
+Elixir foi compilado. Combinar o Elixir com a OTP certa é o que evita o erro de
+incompatibilidade que veremos mais adiante.
+
+:::tip[E se o número do exemplo não existir mais?]
+Se `1.19.0-otp-27` não aparecer na saída de `asdf list all elixir`, não tem problema: escolha
+outra versão da lista que **termine no mesmo `-otp-NN`** da sua major de Erlang. Por exemplo,
+para OTP 27 você poderia usar `1.19.5-otp-27`; para OTP 28, `1.19.5-otp-28`. O patch (o
+terceiro número) pode variar livremente.
+:::
+
+### 5. Defina as versões como padrão
+
+```bash
+asdf set -u erlang 27.3
+asdf set -u elixir 1.19.0-otp-27
+```
+
+O comando acima grava as versões globais no seu `~/.tool-versions`. Dentro de um projeto, um
+arquivo `.tool-versions` local pode sobrescrever isso — assim cada projeto fixa exatamente
+as versões que usa.
+
+:::note
+A primeira compilação do Erlang pode demorar alguns minutos, pois ele é construído a partir
+do código-fonte. É normal. As versões exatas (`27.3`, `1.19.0-otp-27`) são apenas exemplos;
+use as mais recentes disponíveis quando estiver instalando.
+:::
+
+## 📖 Alternativas por sistema operacional
+
+Se você não quiser usar um gerenciador de versões agora, dá para instalar direto. Funciona
+bem para começar; só lembre que trocar de versão depois fica menos prático.
+
+### macOS — Homebrew
+
+A fórmula `elixir` do Homebrew já traz o Erlang como dependência:
+
+```bash
+brew install elixir
+```
+
+### Linux — gerenciador de pacotes da distribuição
+
+A maioria das distribuições tem pacotes de Erlang e Elixir. Em Debian/Ubuntu, por exemplo:
+
+```bash
+sudo apt-get update
+sudo apt-get install erlang elixir
+```
+
+Em Fedora, seria `sudo dnf install erlang elixir`; em Arch, `sudo pacman -S elixir`. Um
+detalhe: os pacotes da distribuição às vezes estão **desatualizados**. Se você precisar de
+uma versão específica e recente, prefira o asdf.
+
+### Windows — instalador oficial
+
+No Windows, o caminho mais simples é baixar o **instalador oficial** do site do Elixir
+(`elixir-lang.org`), que já inclui o Erlang. Como alternativa, quem usa o **WSL** (Windows
+Subsystem for Linux) pode seguir exatamente as instruções de Linux acima, o que costuma dar
+uma experiência mais próxima de produção.
+
+### Opção moderna — mise
+
+O **mise** é um gerenciador de versões mais recente, rápido e que dispensa o passo de
+instalar plugins manualmente para as linguagens mais populares. Se você prefere algo
+moderno, ele é uma ótima escolha:
+
+```bash
+mise use -g erlang@27.3
+mise use -g elixir@1.19.0-otp-27
+```
+
+O `mise` lê tanto seu próprio arquivo de configuração quanto arquivos `.tool-versions`, então
+é bastante compatível com o ecossistema do asdf.
+
+## 📖 Verificando a instalação
+
+Independente do caminho escolhido, o teste final é o mesmo. Peça a versão ao Elixir:
+
+```bash
+elixir --version
+```
+
+Você deve ver algo parecido com isto (os números variam conforme as versões que instalou):
+
+```text
+Erlang/OTP 27 [erts-15.2] [source] [64-bit] [smp:8:8] ...
+
+Elixir 1.19.0 (compiled with Erlang/OTP 27)
+```
+
+Note que a saída mostra **as duas peças**: a linha do Erlang/OTP em cima e a do Elixir
+embaixo, confirmando contra qual OTP ele foi compilado. Se ambas aparecem, está tudo no
+lugar.
+
+:::note[Os números de versão são ilustrativos]
+Ao longo deste módulo você verá saídas com versões diferentes (ora `OTP 27` / `Elixir
+1.19.0`, ora `OTP 28` / `Elixir 1.19.5`). Isso é **esperado**: os números são apenas exemplos
+e mudam conforme a versão que você instalou e a data. Não se assuste se a sua tela mostrar
+outros números — o importante é que o Erlang/OTP e o Elixir apareçam juntos e funcionem.
+Recomendamos usar o Elixir **1.19** (ou mais recente) sobre **OTP 27/28** para acompanhar o
+curso.
+:::
+
+## 🧪 Experimente no IEx
+
+O `iex` é o **shell interativo** do Elixir (vamos explorá-lo a fundo na próxima lição). Por
+ora, é a melhor forma de confirmar que a instalação realmente executa código. No terminal,
+digite `iex` e tecle Enter:
+
+```elixir
+# Abra o shell interativo digitando no terminal:  iex
+iex> 1 + 1
+2
+
+iex> "Olá, " <> "Elixir!"
+"Olá, Elixir!"
+
+iex> String.upcase("funciona")
+"FUNCIONA"
+```
+
+Para **sair** do `iex`, tecle `Ctrl+C` duas vezes, ou digite o comando a seguir e tecle
+Enter:
+
+```elixir
+iex> System.halt()
+```
+
+Se o `iex` abriu, avaliou `1 + 1` como `2` e você conseguiu sair, parabéns: seu ambiente
+está pronto.
+
+## ⚠️ Erros comuns
+
+:::warning
+Os dois tropeços mais frequentes na instalação são incompatibilidade de versões e problemas
+de PATH. Veja como reconhecê-los.
+:::
+
+- **`command not found: elixir` (ou `iex`)** — o sistema não encontrou o executável. Quase
+  sempre é questão de **PATH**: o terminal não sabe onde o Elixir foi instalado. Se você usou
+  asdf ou mise, confirme que a linha de inicialização foi adicionada ao seu `~/.zshrc` /
+  `~/.bashrc` e **reabra o terminal**. Um teste rápido é rodar `which elixir` para ver se
+  algum caminho aparece.
+
+- **Versão de OTP incompatível** — ao abrir o `iex` ou compilar, surge um aviso de que o
+  Elixir foi compilado para uma versão de OTP diferente da que está instalada. Isso acontece,
+  por exemplo, quando você atualiza o Erlang mas mantém um Elixir antigo (ou vice-versa). A
+  solução é **alinhar as versões**: reinstale o Elixir escolhendo o sufixo `-otp-NN` que
+  combina com o Erlang ativo (como `1.19.0-otp-27` para OTP 27).
+
+- **Instalou o Elixir, mas esqueceu o Erlang** — se você baixou só o Elixir "solto" sem o
+  Erlang/OTP, nada roda, porque falta o motor (a BEAM). Os caminhos deste guia (asdf, mise,
+  Homebrew, instalador do Windows) já trazem o Erlang junto justamente para evitar isso.
+
+- **Pacote da distribuição muito antigo** — no Linux, um `apt`/`dnf` pode entregar uma versão
+  defasada. Se você precisa de recursos recentes do curso, troque para o asdf ou mise para
+  ter controle sobre a versão.
+
+## ✏️ Exercícios
+
+Tente cada um no seu terminal **antes** de abrir a solução.
+
+**1. 🟢** Descubra qual versão de Elixir **e** de Erlang/OTP você tem instalada. Anote os dois
+números.
+
+**2. 🟢** Abra o `iex`, calcule `40 + 2` e depois saia do shell sem fechar a janela do
+terminal à força.
+
+**3. 🟡** Ainda no `iex`, descubra a versão do Elixir **a partir de dentro do próprio shell**
+(ou seja, sem usar `elixir --version` no terminal). Dica: existe uma função no módulo
+`System`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```bash
+elixir --version
+# A saída traz as duas linhas, por exemplo:
+#   Erlang/OTP 27 [erts-15.2] ...
+#   Elixir 1.19.0 (compiled with Erlang/OTP 27)
+# Logo: Elixir 1.19.0 sobre OTP 27.
+```
+
+**2.**
+
+```elixir
+# No terminal, digite:  iex
+iex> 40 + 2
+42
+# Para sair, use Ctrl+C duas vezes, ou:
+iex> System.halt()
+```
+
+**3.**
+
+```elixir
+iex> System.version()
+"1.19.0"
+# `System.version/0` devolve, como string, a versão do Elixir em execução.
+# (Bônus) Para a versão do Erlang/OTP:
+iex> System.otp_release()
+"27"
+```
+
+</details>
+
+## 📌 Resumo
+
+- Elixir roda na **BEAM**, a máquina virtual do Erlang; por isso instalar Elixir exige ter
+  uma versão compatível de **Erlang/OTP** junto.
+- O **asdf** (com os plugins `erlang` e `elixir`) é o caminho recomendado por permitir
+  **múltiplas versões** e fixá-las por projeto via `.tool-versions`.
+- Alternativas: **Homebrew** no macOS, **gerenciador de pacotes** no Linux, **instalador
+  oficial** no Windows, e o moderno **mise**.
+- Verifique tudo com `elixir --version` (mostra Erlang/OTP **e** Elixir) e abra o `iex` para
+  rodar código de verdade.
+- Os erros mais comuns são **versão de OTP incompatível** e **comando não encontrado** (PATH).
+
+## ➡️ Próximos passos
+
+Com o ambiente pronto, vamos conhecer de perto a ferramenta que você mais vai usar para
+experimentar e aprender: o shell interativo do Elixir.
+
+👉 [O REPL IEx](./iex-repl)

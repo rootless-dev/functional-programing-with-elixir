@@ -1,0 +1,572 @@
+---
+sidebar_position: 3
+title: "Channels"
+description: "Tópicos, join, mensagens de entrada e saída, broadcast e respostas: o coração do tempo real."
+---
+
+# Channels
+
+Na lição anterior vimos o **transporte**: o `Socket` é a porta de entrada que autentica e roteia
+cada conexão. Agora chegamos à peça que faz o trabalho de verdade. Um **Channel** é onde a
+conversa em tempo real acontece — onde o cliente entra em um **tópico**, manda mensagens, recebe
+mensagens e o servidor difunde eventos para todo mundo que estiver ouvindo. É o coração do tempo
+real no Phoenix.
+
+## 🎯 O que você vai aprender
+
+- O que é um **tópico** e como um Channel é, na verdade, **um processo por cliente+tópico**.
+- O callback **`join/3`**: como **autorizar** (ou recusar) a entrada de um cliente em um tópico.
+- O callback **`handle_in/3`**: como tratar mensagens que **chegam** do cliente, com `reply` ou `noreply`.
+- O callback **`handle_out/3`**: como **interceptar** mensagens que estão **saindo** para o cliente.
+- A diferença entre **`broadcast/3`** (para todos no tópico), **`push/3`** (só para um cliente) e **`reply`** (resposta a uma mensagem).
+- O que são os **`assigns`** do socket e como guardar estado por conexão.
+
+## 📖 Tópico: o "endereço" da conversa
+
+Tudo em um Channel gira em torno de um **tópico** — uma string no formato `"assunto:subtopico"`.
+Por exemplo: `"sala:lobby"`, `"sala:123"`, `"notificacoes:user:42"`. O cliente sempre **entra em
+um tópico**, e é por ele que as mensagens são endereçadas.
+
+No `Socket` (a lição anterior), você conecta cada **assunto** a um módulo de Channel com um padrão:
+
+```elixir
+defmodule MeuAppWeb.UserSocket do
+  use Phoenix.Socket
+
+  # Todo tópico que começa com "sala:" é tratado pelo SalaChannel.
+  # O "*" casa com qualquer subtópico: "sala:lobby", "sala:123", etc.
+  channel "sala:*", MeuAppWeb.SalaChannel
+
+  @impl true
+  def connect(_params, socket, _connect_info) do
+    {:ok, socket}
+  end
+
+  @impl true
+  def id(_socket), do: nil
+end
+```
+
+O `"sala:*"` significa: "qualquer tópico cujo assunto seja `sala` vai para o `SalaChannel`". O
+**subtópico** (o que vem depois dos dois-pontos) chega para você no `join/3`, e é com ele que você
+decide se o cliente pode entrar.
+
+## 📖 Um Channel é um processo (por cliente+tópico)
+
+Aqui está a ideia que amarra tudo. Quando um cliente entra no tópico `"sala:123"`, o Phoenix
+**inicia um processo** dedicado — um `GenServer` — só para **aquele cliente naquele tópico**. Se
+outro cliente entrar na mesma sala, ele ganha o **seu próprio** processo. Mil pessoas na sala 123
+são **mil processos** isolados, cada um com seu estado.
+
+```
+Cliente A  ──ws──►  Processo do Channel A  (tópico "sala:123")
+Cliente B  ──ws──►  Processo do Channel B  (tópico "sala:123")
+Cliente C  ──ws──►  Processo do Channel C  (tópico "sala:456")
+```
+
+Por isso um Channel **não** é uma classe com métodos compartilhados: é um módulo cujas funções são
+**callbacks** que o Phoenix chama quando algo acontece naquele processo — exatamente como um
+`GenServer`, que você já conhece.
+
+:::tip[Vindo de POO]
+Em Spring (STOMP) ou Rails (Action Cable), um "controller de WebSocket" costuma ser **um objeto**
+cujos métodos são invocados por **threads** de um pool, e você protege o estado compartilhado com
+locks. No Phoenix é o oposto: cada cliente conectado a um tópico é **um processo isolado** — sem
+estado compartilhado, sem locks. O estado daquele cliente vive nos `assigns` **do processo dele** e
+mais ninguém toca. É o mesmo OTP que você viu em GenServer e Supervisor, agora servindo a web em
+tempo real. Se o processo de um cliente travar, ele cai **sozinho**; os outros nem percebem.
+:::
+
+## 📖 `join/3`: autorizar a entrada no tópico
+
+O primeiro callback é o `join/3`. Ele é chamado quando o cliente pede para **entrar** em um tópico,
+e é o seu **portão de segurança**: aqui você decide quem entra e quem fica de fora.
+
+```elixir
+defmodule MeuAppWeb.SalaChannel do
+  use MeuAppWeb, :channel
+  # (em versões mais antigas: `use Phoenix.Channel`)
+
+  @impl true
+  def join("sala:" <> sala_id, _payload, socket) do
+    # Pattern matching no tópico: extraímos o id da sala direto na cabeça da função.
+    if autorizado?(socket, sala_id) do
+      # Guardamos a sala atual nos assigns deste processo.
+      socket = assign(socket, :sala_id, sala_id)
+      {:ok, socket}
+    else
+      {:error, %{reason: "nao autorizado"}}
+    end
+  end
+
+  defp autorizado?(_socket, _sala_id), do: true
+end
+```
+
+Três coisas a notar:
+
+- **Pattern matching no tópico.** `"sala:" <> sala_id` casa a string e liga `sala_id` ao subtópico.
+  Você já viu esse truque com strings lá no pattern matching — ele brilha aqui.
+- **O retorno decide o destino.** `{:ok, socket}` deixa o cliente **entrar**; `{:error, motivo}`
+  **recusa** e o cliente recebe o motivo. Esse `motivo` é um map que vira JSON no front-end.
+- **`assign/3`** guarda dados nos `assigns` do socket — o estado **deste** processo. Aqui salvamos
+  qual sala o cliente entrou, para usar depois nos outros callbacks.
+
+Você também pode mandar dados **de volta** ao cliente no momento da entrada, devolvendo
+`{:ok, resposta, socket}`:
+
+```elixir
+@impl true
+def join("sala:" <> sala_id, _payload, socket) do
+  socket = assign(socket, :sala_id, sala_id)
+  # O cliente recebe esse map como resposta do join.
+  {:ok, %{mensagens_recentes: ultimas_mensagens(sala_id)}, socket}
+end
+```
+
+## 📖 `assigns`: estado por conexão
+
+Os **`assigns`** são um map dentro do socket onde você guarda o estado **daquele** processo de
+Channel. Eles persistem entre as mensagens (porque o processo continua vivo), mas são **isolados**:
+o que você guarda no socket do cliente A não existe no do cliente B.
+
+```elixir
+# Guardar valores
+socket = assign(socket, :sala_id, "123")
+socket = assign(socket, :papel, :moderador)
+
+# Ler (é um map comum)
+socket.assigns.sala_id   # => "123"
+socket.assigns.papel     # => :moderador
+```
+
+Alguns assigns já vêm prontos do `Socket`: como na lição anterior o `connect/3` guardou o
+usuário com `assign(socket, :current_user, user)`, ele está em `socket.assigns.current_user`
+aqui dentro — com `socket.assigns.current_user.id`, `socket.assigns.current_user.name` e o que
+mais o seu schema tiver. É assim que o Channel sabe **quem** está falando sem precisar confiar
+no que o cliente diz. (Se o seu schema chama o campo de `nome` em vez de `name`, leia
+`socket.assigns.current_user.nome` — o importante é ler **o mesmo** que o `connect/3` guardou.)
+
+## 📖 `handle_in/3`: mensagens que chegam do cliente
+
+Quando o cliente envia um evento, o Phoenix chama `handle_in/3` com **o nome do evento**, o
+**payload** (um map) e o socket. É aqui que mora a lógica da sua conversa.
+
+Há três formas comuns de responder. Vamos ver as três.
+
+### 1. `reply`: responder **àquela** mensagem específica
+
+Quando o cliente precisa de uma confirmação direta ("salvou?", "deu certo?"), responda à própria
+mensagem com `{:reply, ...}`. O cliente recebe isso como o **retorno** daquele envio.
+
+```elixir
+@impl true
+def handle_in("ping", _payload, socket) do
+  {:reply, {:ok, %{resposta: "pong"}}, socket}
+end
+
+@impl true
+def handle_in("salvar", %{"texto" => texto}, socket) do
+  case salvar_mensagem(socket.assigns.sala_id, texto) do
+    {:ok, _msg} -> {:reply, :ok, socket}
+    {:error, _} -> {:reply, {:error, %{motivo: "falhou"}}, socket}
+  end
+end
+```
+
+### 2. `broadcast`: enviar para **todos** no tópico
+
+Em um chat, quando alguém manda uma mensagem, **todos** na sala precisam vê-la. Para isso existe o
+`broadcast/3`: ele difunde um evento para **todos os processos** inscritos naquele tópico — em
+qualquer nó do cluster, graças ao PubSub (próxima lição).
+
+```elixir
+@impl true
+def handle_in("nova_mensagem", %{"texto" => texto}, socket) do
+  # Difunde para todo mundo na sala, inclusive quem enviou.
+  broadcast(socket, "nova_mensagem", %{
+    texto: texto,
+    de: socket.assigns.current_user.name
+  })
+
+  # Já respondemos via broadcast; não há resposta direta a dar.
+  {:noreply, socket}
+end
+```
+
+Note o `{:noreply, socket}`: como já difundimos o evento, não precisamos responder àquela mensagem
+em específico. Use `broadcast/3` quando o evento interessa a **todos**, e `reply` quando interessa
+só a **quem perguntou**.
+
+:::note
+Existe também o `broadcast_from/3`, que difunde para todos no tópico **menos** o processo atual.
+Útil quando quem enviou já atualizou a própria tela e não quer receber o eco da própria mensagem.
+:::
+
+:::note[`broadcast` ou `broadcast!`? (a variante com bang)]
+Seguindo a convenção do `!` que você já viu em Elixir (ex.: `Repo.insert` vs `Repo.insert!`),
+cada uma dessas funções tem uma versão **com bang**:
+
+- `broadcast/3` (e `broadcast_from/3`) retorna `:ok` ou `{:error, motivo}` — você pode tratar a
+  falha.
+- `broadcast!/3` (e `broadcast_from!/3`) **levanta uma exceção** se a difusão falhar, em vez de
+  devolver `{:error, _}`.
+
+O mesmo vale para `push/3` vs `push!/3`. Na prática, falhas de difusão são raríssimas, então a
+forma com `!` é muito comum em chat/tempo real — você verá `broadcast!/3` no cliente JS e no
+mini-projeto deste módulo. Use a sem bang quando quiser **decidir** o que fazer no `{:error, _}`;
+use a com bang quando "se falhou, é bug, deixa estourar" for aceitável. Aqui nas explicações
+usamos `broadcast/3` para deixar o fluxo de retorno visível; escolha **uma** convenção e seja
+consistente no seu código.
+:::
+
+### 3. `push`: enviar só para **este** cliente (sem ser resposta)
+
+Às vezes você quer empurrar um evento **só** para o cliente atual, mas **não** como resposta a uma
+mensagem dele — por exemplo, depois de um `broadcast`, mandar um aviso particular. É o `push/3`:
+
+```elixir
+@impl true
+def handle_in("nova_mensagem", %{"texto" => texto}, socket) do
+  broadcast(socket, "nova_mensagem", %{texto: texto})
+
+  # Aviso particular só para quem enviou.
+  push(socket, "confirmacao", %{status: "entregue"})
+
+  {:noreply, socket}
+end
+```
+
+Resumindo os três caminhos de saída:
+
+| Função | Vai para... | Quando usar |
+| --- | --- | --- |
+| `reply` | quem mandou a mensagem (como retorno dela) | confirmar/responder um pedido |
+| `push/3` | só este cliente (evento avulso) | aviso particular fora de uma resposta |
+| `broadcast/3` | todos no tópico | eventos que interessam a todos (ex.: chat) |
+
+## 📖 Mensagens internas: `handle_info/2`
+
+Como o Channel é um processo, ele também pode receber mensagens **de outros processos** do seu
+sistema (um worker, um `Process.send_after`, etc.). Essas chegam no `handle_info/2`, igualzinho a um
+`GenServer`. Um uso clássico é mandar algo logo depois do `join`, sem travar a entrada:
+
+```elixir
+@impl true
+def join("sala:" <> sala_id, _payload, socket) do
+  # Agenda um trabalho para depois que o join terminar.
+  send(self(), :after_join)
+  {:ok, assign(socket, :sala_id, sala_id)}
+end
+
+@impl true
+def handle_info(:after_join, socket) do
+  push(socket, "historico", %{mensagens: ultimas_mensagens(socket.assigns.sala_id)})
+  {:noreply, socket}
+end
+```
+
+Mandar `:after_join` para `self()` e tratar no `handle_info/2` é o jeito idiomático de fazer
+trabalho **logo após a entrada** sem segurar o `join` (que deve ser rápido — já já falamos disso nos
+erros comuns).
+
+## 📖 `handle_out/3`: interceptar a saída (avançado)
+
+Por padrão, toda mensagem difundida para o tópico é **repassada tal e qual** para cada cliente. Mas,
+às vezes, você quer que **cada** cliente veja a mensagem de um jeito diferente — ou **não** a veja.
+O `handle_out/3` intercepta a mensagem **no caminho de saída**, no processo de cada cliente, antes de
+ela chegar nele.
+
+Para isso, você marca o evento como **interceptável** com `intercept/1`:
+
+```elixir
+defmodule MeuAppWeb.SalaChannel do
+  use MeuAppWeb, :channel
+
+  # Declara quais eventos passarão pelo handle_out/3 antes de sair.
+  intercept ["nova_mensagem"]
+
+  @impl true
+  def handle_out("nova_mensagem", payload, socket) do
+    # Este código roda no processo de CADA cliente.
+    # Exemplo: não reenviar ao autor a própria mensagem.
+    if payload.autor_id == socket.assigns.current_user.id do
+      {:noreply, socket}
+    else
+      push(socket, "nova_mensagem", payload)
+      {:noreply, socket}
+    end
+  end
+end
+```
+
+A diferença é sutil mas importante: o `broadcast` dispara **um** evento para o tópico; o
+`handle_out/3` é executado **uma vez em cada processo de cliente**, dando a cada um a chance de
+ajustar (ou descartar) a mensagem com base no **seu** estado (`socket.assigns`). Sem `intercept`, a
+mensagem vai direto, sem passar por aqui — e é assim que você vai querer 90% das vezes, porque
+interceptar tem custo (roda por cliente).
+
+## 📖 `terminate/2`: o fim do ciclo de vida (opcional)
+
+Todo processo de Channel um dia termina: o cliente fecha a aba, perde a conexão ou **sai do
+tópico** de propósito (veremos `channel.leave()` no cliente JS). Quando isso acontece, o
+Phoenix chama, **se você definir**, o callback `terminate/2` — o último sopro do processo,
+ótimo para limpeza explícita:
+
+```elixir
+@impl true
+def terminate(motivo, socket) do
+  # motivo pode ser :normal, {:shutdown, :left}, {:shutdown, :closed}, etc.
+  require Logger
+  Logger.info("Saiu de #{socket.topic}: #{inspect(motivo)}")
+  :ok
+end
+```
+
+Aqui vai a parte tranquilizadora: na **maioria** dos casos você **não precisa** de
+`terminate/2`. Como tudo está amarrado ao **processo**, quando ele morre:
+
+- a **presença** (Presence) some sozinha — sem você escrever nada;
+- os `assigns` e qualquer estado em memória são descartados naturalmente;
+- inscrições de PubSub feitas por aquele processo são limpas com ele.
+
+Ou seja, o "destruidor" automático já cuida do comum. O `terminate/2` existe para o que é
+**explícito e determinístico**: registrar um "usuário saiu" num log/banco, devolver um recurso
+externo (um lock, uma conexão alugada), avisar outro sistema. Pense nele como um
+`@PreDestroy`/`finally`/`Disposable.dispose()` opcional — você só o escreve quando tem
+limpeza que o supervisor **não** faria por você.
+
+:::warning
+Não confie no `terminate/2` para algo **crítico**: se o nó cair abruptamente (kill -9, falta de
+energia), ele pode **não** rodar. Para garantias fortes, prefira amarrar a limpeza ao
+monitoramento de processos (o que o Presence já faz) ou a transações no banco — não ao
+`terminate/2`.
+:::
+
+## 📖 Juntando tudo: um Channel de chat
+
+Veja um Channel completo, costurando os callbacks que vimos:
+
+```elixir
+defmodule MeuAppWeb.SalaChannel do
+  use MeuAppWeb, :channel
+
+  @impl true
+  def join("sala:" <> sala_id, _payload, socket) do
+    if pode_entrar?(socket, sala_id) do
+      send(self(), :after_join)
+      {:ok, assign(socket, :sala_id, sala_id)}
+    else
+      {:error, %{reason: "acesso negado"}}
+    end
+  end
+
+  @impl true
+  def handle_info(:after_join, socket) do
+    push(socket, "historico", %{mensagens: ultimas_mensagens(socket.assigns.sala_id)})
+    {:noreply, socket}
+  end
+
+  @impl true
+  def handle_in("nova_mensagem", %{"texto" => texto}, socket) do
+    autor = socket.assigns.current_user.name
+    broadcast(socket, "nova_mensagem", %{texto: texto, autor: autor})
+    {:noreply, socket}
+  end
+
+  @impl true
+  def handle_in("digitando", _payload, socket) do
+    broadcast_from(socket, "digitando", %{quem: socket.assigns.current_user.name})
+    {:noreply, socket}
+  end
+
+  defp pode_entrar?(_socket, _sala_id), do: true
+  defp ultimas_mensagens(_sala_id), do: []
+end
+```
+
+Repare como cada callback faz **uma** coisa: `join` autoriza, `handle_info` carrega o histórico
+depois da entrada, e cada `handle_in` trata um evento. O `"nova_mensagem"` difunde para todos; o
+`"digitando"` usa `broadcast_from` para avisar **os outros** (não a si mesmo) que alguém está
+escrevendo.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Lógica pesada bloqueando o Channel.** O processo do Channel é **um por cliente**, mas ele é
+**sequencial**: enquanto um `handle_in/3` não retornar, esse cliente **não** processa a próxima
+mensagem. Se você faz uma consulta lenta, chama uma API externa ou roda um cálculo demorado dentro do
+callback, **aquele** cliente fica travado esperando.
+
+```elixir
+# RUIM: segura o processo do cliente por segundos.
+def handle_in("relatorio", _payload, socket) do
+  dados = gerar_relatorio_pesado()   # bloqueia tudo deste cliente
+  {:reply, {:ok, dados}, socket}
+end
+```
+
+A saída é **delegar** o trabalho pesado a outro processo (um `Task`, um worker, uma fila) e mandar o
+resultado de volta quando ficar pronto — por exemplo, via `handle_info/2` e `push/3`. Mantenha os
+callbacks **curtos**: receba, dispare o trabalho, responda depois.
+:::
+
+Outros tropeços frequentes:
+
+- **Não autorizar no `join/3`.** É tentador escrever `def join(_topico, _payload, socket), do: {:ok, socket}` e seguir em frente. Mas o `join` é o **único** portão antes do cliente passar a
+  receber e enviar eventos do tópico. Se você não checar permissão aqui, **qualquer** cliente
+  conectado entra em **qualquer** sala. Trate o `join` como você trataria um `plug` de autorização:
+  é onde o "pode ou não pode" é decidido.
+- **Confiar no que o cliente diz sobre quem ele é.** Não leia o autor da mensagem do `payload` (o
+  cliente pode mentir). Use o que você guardou no `connect`/`join` — `socket.assigns.current_user`.
+- **Esquecer o `intercept` antes de usar `handle_out/3`.** Sem `intercept ["evento"]`, o callback
+  `handle_out/3` daquele evento **nunca** é chamado — a mensagem sai direto pelo broadcast.
+- **Casar o payload com chaves de átomo.** O payload vem do cliente como JSON, então as chaves são
+  **strings**: combine com `%{"texto" => texto}`, não `%{texto: texto}`.
+- **Esperar que `reply` chegue a todos.** `reply` responde **só** a quem enviou aquela mensagem. Para
+  todos, use `broadcast/3`.
+
+## ✏️ Exercícios
+
+Estes exercícios são ilustrativos: o ideal é ter um projeto Phoenix com um `UserSocket` e um cliente
+JS (próximas lições) para testar de verdade. Aqui o foco é raciocinar sobre os callbacks. Tente cada
+um **antes** de abrir a solução.
+
+**1. 🟢** Escreva o callback `join/3` de um `SalaChannel` que aceite o tópico `"sala:lobby"`
+(devolvendo `{:ok, socket}`) e **recuse** qualquer outra sala com `{:error, %{reason: "sala fechada"}}`.
+Use pattern matching no tópico.
+
+**2. 🟢** Escreva um `handle_in/3` para o evento `"ping"` que responda **só** ao cliente que enviou,
+com o map `%{resposta: "pong"}`. (Dica: `reply`.)
+
+**3. 🟡** Escreva um `handle_in/3` para o evento `"nova_mensagem"` (payload `%{"texto" => texto}`)
+que difunda a mensagem para **todos** na sala, incluindo o nome do autor a partir de
+`socket.assigns.current_user.name`. Explique por que você usa `{:noreply, socket}` no fim.
+
+**4. 🟡** Você quer guardar, nos `assigns`, quantas mensagens **este** cliente já enviou na sessão.
+Escreva um `handle_in/3` para `"nova_mensagem"` que incremente um contador `:enviadas` (começando em
+0) a cada mensagem, difunda a mensagem para o tópico e responda ao autor com o total atual via
+`reply`.
+
+**5. 🔴** Use `intercept` e `handle_out/3` para que o evento `"nova_mensagem"`, ao **sair**, **não**
+seja reenviado ao próprio autor (compare `payload.autor_id` com `socket.assigns.current_user.id`) e
+seja entregue normalmente aos demais. Mostre o `intercept` e o `handle_out/3`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+@impl true
+def join("sala:lobby", _payload, socket) do
+  {:ok, socket}
+end
+
+def join("sala:" <> _outra, _payload, _socket) do
+  {:error, %{reason: "sala fechada"}}
+end
+```
+
+A primeira cláusula casa **exatamente** `"sala:lobby"`; a segunda casa qualquer outro subtópico de
+`sala`. A ordem importa: a cláusula específica vem antes da genérica.
+
+**2.**
+
+```elixir
+@impl true
+def handle_in("ping", _payload, socket) do
+  {:reply, {:ok, %{resposta: "pong"}}, socket}
+end
+```
+
+O `{:reply, {:ok, ...}, socket}` responde diretamente a quem enviou o `"ping"` — mais ninguém recebe.
+
+**3.**
+
+```elixir
+@impl true
+def handle_in("nova_mensagem", %{"texto" => texto}, socket) do
+  broadcast(socket, "nova_mensagem", %{
+    texto: texto,
+    autor: socket.assigns.current_user.name
+  })
+
+  {:noreply, socket}
+end
+```
+
+Usamos `{:noreply, socket}` porque a mensagem já foi entregue a **todos** via `broadcast/3`
+(inclusive ao autor); não há uma resposta direta àquela mensagem específica a dar.
+
+**4.**
+
+```elixir
+@impl true
+def handle_in("nova_mensagem", %{"texto" => texto}, socket) do
+  total = Map.get(socket.assigns, :enviadas, 0) + 1
+  socket = assign(socket, :enviadas, total)
+
+  broadcast(socket, "nova_mensagem", %{
+    texto: texto,
+    autor: socket.assigns.current_user.name
+  })
+
+  {:reply, {:ok, %{enviadas: total}}, socket}
+end
+```
+
+O contador vive nos `assigns` **deste** processo, então é por cliente. Difundimos a mensagem para
+todos e, ao mesmo tempo, respondemos a quem enviou com o total atualizado via `reply`.
+
+**5.**
+
+```elixir
+intercept ["nova_mensagem"]
+
+@impl true
+def handle_out("nova_mensagem", payload, socket) do
+  if payload.autor_id == socket.assigns.current_user.id do
+    # É o próprio autor: não reenvia.
+    {:noreply, socket}
+  else
+    push(socket, "nova_mensagem", payload)
+    {:noreply, socket}
+  end
+end
+```
+
+O `intercept ["nova_mensagem"]` faz cada cópia de saída passar pelo `handle_out/3`, que roda no
+processo de **cada** cliente. Lá, comparamos o autor com o usuário daquele socket: se for o mesmo, não
+empurramos a mensagem; senão, repassamos com `push/3`.
+
+</details>
+
+## 📎 Resumo
+
+- Um **Channel** gerencia um **tópico** (string `"assunto:subtopico"`, ex.: `"sala:123"`) e é, na
+  prática, **um processo (GenServer) por cliente+tópico** — isolado, com estado próprio.
+- **`join/3`** é o portão: devolva `{:ok, socket}` para **autorizar**, `{:error, motivo}` para
+  **recusar**. É aqui que a permissão é checada — nunca deixe o `join` passar todo mundo sem conferir.
+- Os **`assigns`** guardam o estado **daquele** processo (`assign/3` para gravar,
+  `socket.assigns.chave` para ler) — isolado por conexão.
+- **`handle_in/3`** trata mensagens do cliente (chaves do payload são **strings**) e termina em
+  `{:reply, ...}` (responde a quem mandou) ou `{:noreply, socket}`.
+- **`broadcast/3`** envia a **todos** no tópico; **`push/3`** envia só a **este** cliente;
+  **`reply`** responde àquela mensagem específica.
+- As variantes com **bang** (`broadcast!/3`, `push!/3`) **estouram** em vez de devolver
+  `{:error, _}`: use o bang quando "se falhar, é bug"; use sem bang para tratar o erro.
+- **`handle_out/3`** (com `intercept`) intercepta mensagens **de saída** no processo de cada cliente —
+  poderoso, mas custa, então use só quando precisar mesmo.
+- **`terminate/2`** roda no fim do processo (opcional): a limpeza comum (presença, estado,
+  inscrições) já é automática; reserve-o para limpeza **explícita** e não-crítica.
+- Mantenha os callbacks **curtos**: lógica pesada bloqueia o processo daquele cliente. Delegue a um
+  `Task`/worker e responda depois via `handle_info/2` + `push/3`.
+
+## ➡️ Próximos passos
+
+Falamos em "difundir para todos no tópico, em qualquer nó do cluster" — mas **quem** faz essa mágica
+acontecer por baixo do `broadcast`? É o `Phoenix.PubSub`, o sistema de publicação/assinatura que
+conecta processos (e nós inteiros) sem você precisar de um broker externo. É ele que veremos a seguir.
+
+👉 [PubSub](./pubsub)

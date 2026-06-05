@@ -1,0 +1,170 @@
+---
+sidebar_position: 1
+title: "GraphQL com Absinthe"
+description: "Visão geral: construir APIs GraphQL em Elixir com Absinthe - schema, resolvers, mutations e subscriptions."
+---
+
+# GraphQL com Absinthe
+
+Até aqui montamos APIs no estilo **REST**: cada recurso tem suas rotas, e cada rota devolve
+um pacote fixo de dados. Neste módulo conhecemos uma alternativa que muda o jogo do lado do
+**cliente**: o **GraphQL**. Em vez de o servidor decidir o formato da resposta, é o **cliente**
+quem pede, em uma única requisição, **exatamente** os campos que precisa. E para falar GraphQL
+em Elixir, a ferramenta de referência é o **Absinthe**.
+
+## 🎯 O que você vai aprender
+
+- O que é **GraphQL** e como ele se diferencia do **REST**.
+- O que é o **Absinthe** e qual é o papel dele no ecossistema Phoenix.
+- **O que ganhamos** com GraphQL — e, importante, **quando** ele faz sentido (e quando não).
+- O **roteiro** do módulo: do primeiro _schema_ até um mini-projeto com mutations e subscriptions.
+
+## 📖 O que é GraphQL
+
+**GraphQL** é uma **linguagem de consulta para APIs**. A ideia central é simples: o cliente
+manda uma **consulta** descrevendo a forma exata dos dados que quer, e o servidor responde
+com **aquela** forma — nem mais, nem menos.
+
+Num REST tradicional, para montar a tela de um perfil você talvez chame `GET /usuarios/1`,
+depois `GET /usuarios/1/posts` e ainda `GET /posts/42/comentarios`. São três viagens à rede,
+e cada uma costuma devolver **mais** campos do que a tela usa. Com GraphQL, o cliente envia
+**uma** consulta dizendo "quero o nome do usuário, os títulos dos seus posts e o total de
+comentários de cada um" — e recebe **só isso**, de uma vez.
+
+Dois problemas clássicos do REST que o GraphQL ataca de frente:
+
+- **_Over-fetching_** (dados a mais): o endpoint devolve 20 campos quando a tela usa 3. No
+  GraphQL, o cliente lista os campos e recebe apenas eles.
+- **_Under-fetching_** (dados a menos): para montar uma tela você precisa de vários endpoints
+  e várias idas à rede. No GraphQL, uma consulta pode atravessar vários "recursos" de uma vez.
+
+Toda API GraphQL se apoia em três tipos de operação, que vamos estudar uma a uma:
+
+- **Query** — para **ler** dados (o equivalente a um `GET`).
+- **Mutation** — para **alterar** dados: criar, atualizar, remover (o equivalente a `POST`,
+  `PUT`, `DELETE`).
+- **Subscription** — para **receber atualizações em tempo real** quando algo muda no servidor.
+
+:::tip[Vindo de POO]
+Se você já montou APIs com **Spring** ou **Rails**, o modelo REST é familiar: um _controller_
+por recurso, várias rotas, cada uma com um formato de resposta fixo. O GraphQL inverte parte
+dessa responsabilidade. Em vez de o backend definir "pacotes" de resposta, ele expõe um
+**grafo de tipos** e deixa o **cliente** escolher os campos.
+
+No mundo do frontend, isso é o que faz bibliotecas como **Apollo Client** ou **Relay**
+brilharem em **SPAs** (React, Vue): a tela declara os dados de que precisa, e nada é buscado
+"a mais". É uma mudança de mentalidade parecida com a que você sentiu ao trocar comandos
+imperativos por descrições declarativas — aqui você **descreve o dado desejado** em vez de
+**orquestrar várias chamadas**.
+:::
+
+## 📖 O que é o Absinthe
+
+O **Absinthe** é a implementação de **GraphQL para Elixir**. Ele é quem entende as consultas
+GraphQL, valida-as contra o seu **schema** e despacha cada campo para a função certa que sabe
+buscar aquele dado. Pense nele como a peça que ocupa, no mundo GraphQL, o papel que o
+**roteador + controllers** ocupam no mundo REST do Phoenix.
+
+O Absinthe se integra muito bem ao **Phoenix**: na prática, ele costuma viver atrás de **uma
+única rota** (por convenção, `/api`), por onde **todas** as consultas entram. Você não cria
+uma rota por recurso; você descreve o **schema** — o grafo de tipos e operações — e o Absinthe
+cuida do resto.
+
+As três peças centrais que vamos construir ao longo do módulo:
+
+- **Schema e tipos** — a descrição do "mundo" da sua API: quais tipos existem (um `User`, um
+  `Post`), quais campos cada tipo tem e quais operações são possíveis. É o **contrato** da API.
+- **Resolvers** — as funções que, para cada campo, sabem **de onde** buscar o dado (geralmente
+  do banco, via Ecto). O schema diz **o que** existe; o resolver diz **como** obter.
+- **Context** — um espaço compartilhado por requisição, onde tipicamente colocamos o **usuário
+  autenticado**. É a ponte entre a autenticação (um _plug_ do Phoenix) e os resolvers.
+
+:::note
+Um ponto que combina com tudo o que você já viu de Elixir: o schema do Absinthe é descrito de
+forma **declarativa**, com uma DSL (em `defmodule ... use Absinthe.Schema`), e os resolvers são
+**funções comuns** que recebem argumentos e devolvem `{:ok, valor}` ou `{:error, motivo}` — o
+mesmo par de retorno idiomático que você já usa o curso inteiro.
+:::
+
+## 📖 Quando GraphQL faz sentido
+
+GraphQL é poderoso, mas não é "melhor que REST" em todo caso — é uma **troca**. Vale a pena
+saber quando ele rende:
+
+- **Clientes variados e telas ricas** — quando vários frontends (web, mobile) consomem a mesma
+  API e cada tela precisa de um recorte diferente dos dados, deixar o **cliente** escolher os
+  campos evita criar dezenas de endpoints específicos.
+- **Dados conectados** — quando seus dados formam um **grafo** (usuários → posts → comentários
+  → autores) e as telas frequentemente atravessam essas relações, uma consulta única é mais
+  natural do que várias chamadas REST encadeadas.
+- **Times de frontend autônomos** — o cliente evolui o que pede sem exigir, a cada tela nova,
+  um endpoint novo no backend.
+
+E quando **talvez** não compense:
+
+- **APIs simples**, com poucos recursos e respostas previsíveis: o REST resolve com menos
+  cerimônia.
+- Casos onde **cache HTTP** clássico, _uploads_ pesados ou _downloads_ de arquivos dominam — o
+  REST tem um caminho mais batido para isso.
+- Quando o desafio principal é evitar consultas em excesso ao banco: GraphQL **resolve** o
+  problema de rede, mas pode criar o famoso problema **N+1** no servidor. A boa notícia é que
+  há solução — o **Dataloader**, que tem uma lição inteira só para ele.
+
+A regra prática: GraphQL brilha quando a **flexibilidade do cliente** e os **dados conectados**
+são o ponto central. Para o resto, REST continua ótimo — e nada impede ter os dois no mesmo
+projeto Phoenix.
+
+## 📖 O que os exemplos assumem
+
+Para acompanhar as lições com a mão na massa, os exemplos deste módulo assumem:
+
+- Uma aplicação **Phoenix** já criada (vimos isso no módulo de _Phoenix: fundamentos_).
+- O **Ecto** configurado com **PostgreSQL**, já que os resolvers vão buscar dados no banco
+  (vimos isso no módulo de _Ecto_).
+- A dependência **`absinthe`** (e a **`absinthe_plug`**, para integrar com o Phoenix) adicionada
+  ao projeto.
+
+Não se preocupe em configurar nada agora: a **primeira lição** explica o _setup_ passo a passo,
+do `mix.exs` até a primeira consulta funcionando. A partir daí, cada lição se apoia nessa base.
+
+## 📖 Roteiro do módulo
+
+Vamos construir o conhecimento na ordem em que as peças aparecem na vida real — primeiro o
+schema e as leituras, depois as escritas, a autenticação, o desempenho e, por fim, o tempo
+real e um projeto que junta tudo:
+
+- **[Introdução ao GraphQL e Absinthe](./introducao-graphql-absinthe)** — o que é GraphQL, por
+  que o Absinthe, e o _setup_ com Phoenix.
+- **[Schema e tipos](./schema-e-tipos)** — descrevendo o grafo de tipos: objetos, campos e o
+  contrato da API.
+- **[Queries e resolvers](./queries-e-resolvers)** — lendo dados e ligando cada campo à função
+  que o busca no banco.
+- **[Mutations](./mutations)** — alterando dados: criar, atualizar e remover com validação.
+- **[Context e autenticação](./context-e-autenticacao)** — identificando o usuário da requisição
+  e protegendo operações.
+- **[Dataloader e o problema N+1](./dataloader-n-mais-1)** — carregando dados relacionados de
+  forma eficiente, sem disparar consultas demais.
+- **[Subscriptions](./subscriptions)** — recebendo atualizações em tempo real quando os dados
+  mudam.
+- **[Mini-projeto](./mini-projeto)** — juntando tudo numa pequena API GraphQL completa.
+
+## 📎 Resumo
+
+- **GraphQL** é uma **linguagem de consulta para APIs** onde o **cliente** pede exatamente os
+  campos que quer, evitando _over-fetching_ e _under-fetching_ do REST.
+- Toda API GraphQL gira em torno de três operações: **query** (ler), **mutation** (alterar) e
+  **subscription** (tempo real).
+- O **Absinthe** é a implementação de GraphQL para **Elixir**, integrada ao Phoenix, geralmente
+  por trás de **uma única rota**.
+- Suas peças centrais são o **schema** (o contrato de tipos), os **resolvers** (funções que
+  buscam os dados) e o **context** (espaço por requisição, onde vive o usuário autenticado).
+- GraphQL compensa com **clientes variados** e **dados conectados**; para APIs simples, o REST
+  pode ser mais direto — e os dois podem conviver no mesmo projeto.
+
+## ➡️ Próximos passos
+
+Hora de colocar a mão na massa: na próxima lição vamos entender em detalhe **por que** o
+GraphQL muda a relação entre cliente e servidor, instalar o Absinthe no Phoenix e rodar a
+primeira consulta.
+
+👉 [Introdução ao GraphQL e Absinthe](./introducao-graphql-absinthe)

@@ -1,0 +1,714 @@
+---
+sidebar_position: 5
+title: "Controllers e REST"
+description: "Construir uma API REST JSON: actions, params, render, status HTTP e tratamento de erros."
+---
+
+# Controllers e REST
+
+Depois que uma requisição passa pelo router e pelos plugs do pipeline, ela chega ao seu
+destino final: o **controller**. É ali que você decide o que responder. Nesta lição vamos
+construir uma **API REST JSON** — o tipo de back-end que alimenta um app React, um cliente
+mobile ou outro serviço. Você vai ver que um controller é, no fundo, só um módulo com
+funções comuns que recebem dados e devolvem uma resposta.
+
+## 🎯 O que você vai aprender
+
+- O que é um **controller** no Phoenix e por que cada **action** é só uma função
+  `(conn, params)`.
+- Como **ler params** da requisição com pattern matching.
+- Como **renderizar JSON** — tanto com `json/2` quanto com um **módulo JSON** dedicado
+  (`render(conn, :index, ...)`).
+- Como definir o **status HTTP** com `put_status/2` e por que isso importa.
+- As **sete actions REST** (`index`, `show`, `new`, `create`, `edit`, `update`, `delete`) e
+  como elas mapeiam para os verbos HTTP.
+- Como centralizar o **tratamento de erros** com um **fallback controller** (`action_fallback`).
+
+:::note
+Os exemplos desta lição são **ilustrativos**: eles mostram a forma de um controller e como
+ele responde. A lógica de negócio de verdade (buscar e salvar no banco) vive nos
+**contextos**, que são o tema da próxima lição. Aqui o foco é a camada web.
+:::
+
+## 📖 O que é um controller
+
+Um controller é um módulo Elixir comum que começa com `use MyAppWeb, :controller`. Esse
+`use` injeta tudo o que um controller precisa: funções como `render/3`, `json/2`,
+`put_status/2` e o acesso à `conn`.
+
+```elixir
+defmodule MyAppWeb.PostController do
+  use MyAppWeb, :controller
+
+  # cada função pública aqui é uma "action"
+  def index(conn, _params) do
+    json(conn, %{mensagem: "olá da API"})
+  end
+end
+```
+
+Cada função pública do controller é uma **action**. Toda action recebe **exatamente dois
+argumentos**:
+
+1. `conn` — a `%Plug.Conn{}`, a struct que carrega **tudo** sobre a requisição e a resposta
+   (cabeçalhos, params, status, corpo). Você a recebe, transforma e devolve.
+2. `params` — um mapa com os parâmetros da requisição (query string, corpo, segmentos da URL),
+   já combinados em um único mapa de chaves **string**.
+
+A action sempre **devolve a `conn`** depois de escrever a resposta nela. Esse é o coração do
+Phoenix: uma requisição é uma `conn` que vai passando por funções, cada uma transformando-a
+um pouco, até virar uma resposta.
+
+:::tip[Vindo de POO]
+Se você vem de Spring, isso lembra um `@RestController` com métodos anotados com
+`@GetMapping`/`@PostMapping`; no ASP.NET, uma classe que herda de `ControllerBase` (a
+`ApiController`); no Rails, um `ActionController`. A grande diferença: lá um controller é um
+**objeto com estado** (campos, injeção de dependência no construtor). Aqui não há objeto nem
+estado: a action é uma **função pura de transformação** que recebe a `conn`, devolve a `conn`
+e nada fica "guardado" entre requisições. Sem instância, sem `this`, sem ciclo de vida de
+objeto — só dados entrando e saindo.
+:::
+
+## 📖 Lendo os params com pattern matching
+
+Como `params` é só um mapa, você poderia escrever `params["id"]` dentro do corpo da função.
+Mas o jeito idiomático é **desestruturar direto na cabeça da action**, usando o pattern
+matching que você já conhece:
+
+```elixir
+def show(conn, %{"id" => id}) do
+  # `id` já vem ligado ao valor do segmento :id da URL
+  json(conn, %{id: id})
+end
+```
+
+Repare que as chaves de `params` são **strings** (`"id"`, não `:id`). Isso é proposital e
+**importante de segurança**: parâmetros vêm de fora (do cliente), e o Elixir nunca cria
+átomos automaticamente a partir de entrada externa, porque átomos não são coletados pelo
+garbage collector — criar átomos sem limite a partir da rede seria um vetor de ataque.
+
+Você combina **só as chaves que precisa**; o resto do mapa é ignorado:
+
+```elixir
+def create(conn, %{"post" => post_params}) do
+  # `post_params` é o submapa com os dados do post enviados no corpo
+  json(conn, %{recebido: post_params})
+end
+```
+
+### Query string: filtros e paginação
+
+Nem todo parâmetro vem do corpo ou do caminho. A **query string** — aquilo depois do `?` na
+URL — também vira chave em `params`. Ela é o lugar natural de **filtros**, **busca** e
+**paginação**. Numa busca `GET /busca?q=cafe`, o termo chega como `params["q"]`:
+
+```elixir
+def busca(conn, %{"q" => termo}) do
+  resultados = Catalogo.buscar(termo)
+  json(conn, %{data: resultados})
+end
+```
+
+Para paginar, você normalmente combina query string com **valores padrão** (a URL pode não
+trazer `page`/`per_page`). Como tudo vem como **string**, converta o que for número:
+
+```elixir
+# GET /api/posts?page=2&per_page=5
+def index(conn, params) do
+  page = params |> Map.get("page", "1") |> String.to_integer()
+  per_page = params |> Map.get("per_page", "20") |> String.to_integer()
+
+  posts = listar_posts(page, per_page)
+  render(conn, :index, posts: posts)
+end
+```
+
+:::note[`conn.params`, `conn.query_params` e `conn.path_params`]
+O `params` que a action recebe é o `conn.params`: ele **funde** três origens num único mapa —
+os **segmentos da URL** (`:id`), a **query string** (`?page=2`) e o **corpo** da requisição
+(o JSON ou o formulário). Quase sempre é só disso que você precisa.
+
+Quando quiser distinguir **de onde** veio cada valor, a `conn` guarda os mapas separados:
+
+- `conn.path_params` — só os segmentos da rota (ex.: `%{"id" => "7"}`).
+- `conn.query_params` — só a query string (ex.: `%{"page" => "2"}`).
+- `conn.body_params` — só o corpo já parseado.
+
+Se a mesma chave aparecer em mais de uma origem, o `conn.params` resolve o conflito com uma
+precedência fixa (corpo e caminho ganham da query). Por isso, evite reusar o mesmo nome em
+lugares diferentes — fica ambíguo.
+:::
+
+:::warning[Mass-assignment: nunca confie nos params crus]
+Os `params` vêm **do cliente** — qualquer um pode mandar campos a mais. Se você repassar o mapa
+inteiro direto para o banco, um atacante pode **forjar** campos que você não pretendia expor
+(um `role: "admin"`, um `user_id` de outra pessoa, um `price: 0`). É o clássico problema de
+**mass-assignment**.
+
+A defesa no Elixir é o **`cast/2` do changeset** (que você viu no módulo de Ecto): ele faz uma
+**whitelist** — só os campos que você lista entram, o resto é descartado em silêncio.
+
+```elixir
+# No schema/changeset: SÓ estes campos podem vir do cliente
+def changeset(post, attrs) do
+  post
+  |> cast(attrs, [:titulo, :corpo])   # `autor_id`, `publicado` etc. ficam de fora
+  |> validate_required([:titulo])
+end
+```
+
+É o equivalente direto aos **strong parameters** do Rails (`params.require(:post).permit(:titulo, :corpo)`)
+ou ao uso de um **DTO** restrito no Spring/ASP.NET em vez de bindar a entidade inteira. Regra
+prática: campos sensíveis como `user_id` **não** deveriam vir da requisição — eles vêm da
+**sessão / do usuário autenticado** (tema do módulo de autenticação). No mini-projeto deste
+módulo passamos `user_id` pelo cliente só para simplificar; num app real, ele sai do `current_user`.
+:::
+
+## 📖 Renderizando JSON
+
+Existem duas formas de devolver JSON. Comece pela mais direta.
+
+### `json/2`: resposta rápida
+
+A função `json/2` codifica um mapa (ou lista) em JSON, define o cabeçalho
+`content-type: application/json` e escreve o corpo da resposta:
+
+```elixir
+def index(conn, _params) do
+  posts = [
+    %{id: 1, titulo: "Primeiro post"},
+    %{id: 2, titulo: "Segundo post"}
+  ]
+
+  json(conn, %{data: posts})
+end
+```
+
+Isso é ótimo para respostas simples ou endpoints pequenos. Mas, conforme a API cresce,
+misturar a **montagem do JSON** com a **lógica da action** começa a poluir o controller.
+
+### Módulo JSON: separando a formatação
+
+No Phoenix 1.7+, a forma recomendada é separar a **formatação da resposta** em um **módulo
+JSON** dedicado. O controller decide _o que_ responder; o módulo JSON decide _como_ aquilo
+vira JSON.
+
+Primeiro, o módulo JSON. Por convenção, para o `PostController` ele se chama `PostJSON` e
+fica em `lib/my_app_web/controllers/post_json.ex`:
+
+```elixir
+defmodule MyAppWeb.PostJSON do
+  alias MyApp.Blog.Post
+
+  # Renderiza uma lista de posts (a action :index usa este)
+  def index(%{posts: posts}) do
+    %{data: for(post <- posts, do: data(post))}
+  end
+
+  # Renderiza um único post (a action :show usa este)
+  def show(%{post: post}) do
+    %{data: data(post)}
+  end
+
+  # Função privada que transforma UM post no mapa que vira JSON
+  defp data(%Post{} = post) do
+    %{
+      id: post.id,
+      titulo: post.titulo,
+      corpo: post.corpo
+    }
+  end
+end
+```
+
+Cada função do módulo JSON recebe um mapa de _assigns_ e devolve um mapa "puro" — o Phoenix
+cuida de serializar esse mapa para JSON. Definir `data/1` em um só lugar evita repetir a
+forma do post em `index` e `show`.
+
+Agora o controller fica enxuto. Ele chama `render/3` passando a `conn`, o **nome do template**
+(um átomo, como `:index`) e os _assigns_:
+
+```elixir
+defmodule MyAppWeb.PostController do
+  use MyAppWeb, :controller
+
+  def index(conn, _params) do
+    posts = listar_posts_de_algum_lugar()
+    render(conn, :index, posts: posts)
+  end
+
+  def show(conn, %{"id" => id}) do
+    post = buscar_post(id)
+    render(conn, :show, post: post)
+  end
+end
+```
+
+Como o Phoenix sabe que `:index` vem do `PostJSON`? Pelo `use MyAppWeb, :controller`, que
+configura o controller para procurar a "view" correspondente — `MyAppWeb.PostJSON` —
+automaticamente, e dentro dela chamar a função `index/1`. É convenção sobre configuração.
+
+:::tip[Vindo de POO]
+Em Spring você costuma anotar a classe com `@RestController` e devolver um POJO/DTO, deixando
+o Jackson serializar para JSON; no Rails, o `respond_to` + uma view `.json.jbuilder` ou um
+serializer. O **módulo JSON** do Phoenix cumpre esse papel de "serializer/view": ele é a
+camada de apresentação, separada da action. A diferença é que aqui ele é só um **módulo com
+funções puras** — sem reflexão, sem anotações mágicas; você enxerga exatamente qual mapa vira
+qual JSON.
+:::
+
+## 📖 Status HTTP com `put_status/2`
+
+Por padrão, uma resposta bem-sucedida sai com status **200 OK**. Mas REST se apoia nos
+**códigos de status** para comunicar o resultado, e nem todo sucesso é um 200. Os mais comuns:
+
+| Situação                         | Status               |
+| -------------------------------- | -------------------- |
+| Leitura OK (`index`, `show`)     | `200 OK`             |
+| Recurso **criado** (`create`)    | `201 Created`        |
+| Sucesso **sem corpo** (`delete`) | `204 No Content`     |
+| Dados inválidos                  | `422 Unprocessable`  |
+| Recurso não encontrado           | `404 Not Found`      |
+
+Você define o status **antes** de renderizar, com `put_status/2`. Ele só ajusta o status na
+`conn` — quem efetivamente escreve a resposta é o `render`/`json` na sequência:
+
+```elixir
+def create(conn, %{"post" => post_params}) do
+  post = criar_post(post_params)
+
+  conn
+  |> put_status(:created)
+  |> render(:show, post: post)
+end
+```
+
+Você pode passar o número (`201`) ou um **átomo** legível (`:created`). Prefira o átomo:
+`:created` diz mais do que `201`. Para o `delete`, em que não há corpo, o idiomático é
+**204** e `send_resp/3`:
+
+```elixir
+def delete(conn, %{"id" => id}) do
+  apagar_post(id)
+
+  send_resp(conn, :no_content, "")
+end
+```
+
+## 📖 As sete actions REST
+
+REST organiza o acesso a um **recurso** (aqui, "posts") em torno de sete actions
+convencionais. No router, uma única linha gera as rotas para todas elas:
+
+```elixir
+# lib/my_app_web/router.ex
+scope "/api", MyAppWeb do
+  pipe_through :api
+
+  resources "/posts", PostController, except: [:new, :edit]
+end
+```
+
+O `resources/2` mapeia cada verbo+caminho para uma action. Em uma **API JSON**, as actions
+`new` e `edit` (que existem só para entregar formulários HTML) normalmente são descartadas com
+`except: [:new, :edit]` — sobram cinco:
+
+| Verbo HTTP | Caminho          | Action   | O que faz                         |
+| ---------- | ---------------- | -------- | --------------------------------- |
+| `GET`      | `/api/posts`     | `index`  | Lista todos os posts              |
+| `GET`      | `/api/posts/:id` | `show`   | Mostra um post                    |
+| `POST`     | `/api/posts`     | `create` | Cria um post                      |
+| `PATCH`/`PUT` | `/api/posts/:id` | `update` | Atualiza um post                  |
+| `DELETE`   | `/api/posts/:id` | `delete` | Apaga um post                     |
+
+As outras duas — `new` (formulário de criação) e `edit` (formulário de edição) — só fazem
+sentido em apps que renderizam **HTML**, porque devolvem a tela com o formulário em branco
+ou preenchido. Numa API JSON, o cliente (React, mobile) é quem monta o formulário, então elas
+ficam de fora.
+
+Você pode confirmar todas as rotas geradas com:
+
+```bash
+mix phx.routes
+```
+
+Um controller REST completo, ainda **ilustrativo**, fica assim:
+
+```elixir
+defmodule MyAppWeb.PostController do
+  use MyAppWeb, :controller
+
+  def index(conn, _params) do
+    posts = listar_posts()
+    render(conn, :index, posts: posts)
+  end
+
+  def show(conn, %{"id" => id}) do
+    post = buscar_post!(id)
+    render(conn, :show, post: post)
+  end
+
+  def create(conn, %{"post" => post_params}) do
+    post = criar_post!(post_params)
+
+    conn
+    |> put_status(:created)
+    |> render(:show, post: post)
+  end
+
+  def update(conn, %{"id" => id, "post" => post_params}) do
+    post =
+      id
+      |> buscar_post!()
+      |> atualizar_post!(post_params)
+
+    render(conn, :show, post: post)
+  end
+
+  def delete(conn, %{"id" => id}) do
+    apagar_post!(id)
+    send_resp(conn, :no_content, "")
+  end
+end
+```
+
+## 📖 Tratando erros com `action_fallback`
+
+Repare que, no controller acima, cada action assume que tudo deu certo: o post existe, os
+dados são válidos. Na vida real, as funções de negócio devolvem `{:ok, post}` ou
+`{:error, motivo}`. Se você tratar cada falha **dentro** de cada action, vira repetição:
+
+```elixir
+# Funciona, mas repete o tratamento de erro em TODA action
+def create(conn, %{"post" => post_params}) do
+  case criar_post(post_params) do
+    {:ok, post} ->
+      conn
+      |> put_status(:created)
+      |> render(:show, post: post)
+
+    {:error, changeset} ->
+      conn
+      |> put_status(:unprocessable_entity)
+      |> put_view(json: MyAppWeb.ChangesetJSON)
+      |> render(:error, changeset: changeset)
+  end
+end
+```
+
+A solução do Phoenix é o **fallback controller**. A ideia: a action só cuida do **caminho
+feliz** e devolve `{:ok, post}` ou `{:error, ...}` "cru". Quando uma action devolve algo que
+**não** é uma `conn`, o Phoenix repassa esse valor para um controller de fallback, que
+centraliza a tradução de cada erro em uma resposta HTTP.
+
+Primeiro, você registra o fallback no controller com `action_fallback`:
+
+```elixir
+defmodule MyAppWeb.PostController do
+  use MyAppWeb, :controller
+
+  # toda action que devolver algo != conn cai aqui
+  action_fallback MyAppWeb.FallbackController
+
+  def create(conn, %{"post" => post_params}) do
+    # devolve {:ok, post} ou {:error, changeset}
+    with {:ok, post} <- criar_post(post_params) do
+      conn
+      |> put_status(:created)
+      |> render(:show, post: post)
+    end
+  end
+
+  def show(conn, %{"id" => id}) do
+    # devolve {:ok, post} ou {:error, :not_found}
+    with {:ok, post} <- buscar_post(id) do
+      render(conn, :show, post: post)
+    end
+  end
+end
+```
+
+O `with` é a peça-chave: se o padrão `{:ok, post}` casar, ele segue e renderiza; se vier
+`{:error, qualquer_coisa}`, o `with` **interrompe** e devolve esse `{:error, ...}` como
+resultado da action. Como isso **não** é uma `conn`, o Phoenix entrega ao fallback.
+
+Agora o fallback controller — um controller normal cujas actions casam por padrão no valor
+de erro e produzem a resposta certa:
+
+```elixir
+defmodule MyAppWeb.FallbackController do
+  use MyAppWeb, :controller
+
+  # erro de validação (changeset inválido) -> 422
+  def call(conn, {:error, %Ecto.Changeset{} = changeset}) do
+    conn
+    |> put_status(:unprocessable_entity)
+    |> put_view(json: MyAppWeb.ChangesetJSON)
+    |> render(:error, changeset: changeset)
+  end
+
+  # recurso não encontrado -> 404
+  def call(conn, {:error, :not_found}) do
+    conn
+    |> put_status(:not_found)
+    |> put_view(json: MyAppWeb.ErrorJSON)
+    |> render(:"404")
+  end
+end
+```
+
+Cada `call/2` é uma cláusula que combina um formato de erro e devolve o status e o corpo
+apropriados. O ganho é enorme: o tratamento de **cada tipo de erro** existe **uma vez só**,
+e todas as actions de todos os controllers o reaproveitam. Quando o Phoenix gera um recurso
+com `mix phx.gen.json`, ele já cria esse `FallbackController` para você.
+
+### De onde vêm o `ChangesetJSON` e o `ErrorJSON`
+
+Esses dois módulos não são mágica — são **arquivos no seu projeto**, gerados por
+`mix phx.gen.json` (ou já presentes no projeto novo, no caso do `ErrorJSON`). Vale abri-los:
+
+- `lib/my_app_web/controllers/changeset_json.ex` — transforma os erros de um changeset no JSON
+  `{"errors": {...}}`.
+- `lib/my_app_web/controllers/error_json.ex` — produz os corpos das páginas de erro genéricas
+  (404, 500).
+
+O `ChangesetJSON` é só uma função que percorre os erros do changeset com `traverse_errors/2`:
+
+```elixir
+defmodule MyAppWeb.ChangesetJSON do
+  def error(%{changeset: changeset}) do
+    %{errors: Ecto.Changeset.traverse_errors(changeset, &translate_error/1)}
+  end
+
+  defp translate_error({msg, opts}) do
+    # interpola contadores como %{count} na mensagem (ex.: "deve ter ao menos 2 caracteres")
+    Enum.reduce(opts, msg, fn {key, value}, acc ->
+      String.replace(acc, "%{#{key}}", fn _ -> to_string(value) end)
+    end)
+  end
+end
+```
+
+É daí que sai o `{"errors":{"title":["can't be blank"]}}` que você vê no `curl`: o
+`traverse_errors/2` monta um mapa campo → lista de mensagens, e cada mensagem passa por
+`translate_error/1` (que, num projeto com [Gettext](./gettext-i18n), também a **traduz** para o
+idioma do usuário). O `ErrorJSON` é ainda mais simples — para `render(:"404")` ele devolve algo
+como `%{errors: %{detail: "Not Found"}}`.
+
+:::tip[Vindo de POO]
+O fallback controller é o equivalente funcional do `@ControllerAdvice` + `@ExceptionHandler`
+do Spring, ou do `rescue_from` do Rails: um lugar central que transforma erros em respostas
+HTTP. A diferença é que aqui **não** usamos exceções para fluxo de controle — passamos
+valores `{:error, motivo}` explícitos, e o fallback casa neles por **pattern matching**. O
+erro é um dado comum que viaja pelo `with`, não um desvio invisível na pilha de chamadas.
+:::
+
+## 🛠️ Na prática
+
+Os comandos abaixo montam um projeto e geram um recurso REST JSON completo — controller,
+módulo JSON e fallback — para você inspecionar tudo o que vimos.
+
+```bash
+# 1. Crie um novo projeto Phoenix (precisa de Elixir, Erlang e Postgres instalados)
+mix phx.new my_app
+cd my_app
+
+# 2. Baixe as dependências e crie o banco
+mix deps.get
+mix ecto.create
+
+# 3. Gere um recurso REST JSON: contexto Blog + recurso Post
+mix phx.gen.json Blog Post posts titulo:string corpo:text
+
+# 4. Adicione a rota sugerida pelo gerador em lib/my_app_web/router.ex
+#    dentro do scope "/api":  resources "/posts", PostController, except: [:new, :edit]
+
+# 5. Rode a migração e suba o servidor
+mix ecto.migrate
+mix phx.server
+
+# 6. Em outro terminal, veja as rotas e teste a API
+mix phx.routes
+
+# Listar (200 OK, lista vazia no começo)
+curl http://localhost:4000/api/posts
+
+# Criar (201 Created)
+curl -X POST http://localhost:4000/api/posts \
+  -H "Content-Type: application/json" \
+  -d '{"post": {"titulo": "Olá", "corpo": "Primeiro post"}}'
+
+# Buscar inexistente (404 Not Found, via fallback)
+curl -i http://localhost:4000/api/posts/999999
+```
+
+Abra os arquivos que o gerador criou e relacione com a lição:
+
+- `lib/my_app_web/controllers/post_controller.ex` — as actions com `with` e `action_fallback`.
+- `lib/my_app_web/controllers/post_json.ex` — o módulo JSON (`index/1`, `show/1`, `data/1`).
+- `lib/my_app_web/controllers/fallback_controller.ex` — a tradução de erros em status HTTP.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de definir o status.** Se você cria um recurso e devolve sem `put_status(:created)`,
+o cliente recebe `200 OK` em vez de `201 Created`. Funciona, mas viola REST: o cliente não
+consegue distinguir "criei algo novo" de "li algo existente". Sempre marque o status que
+corresponde à ação.
+:::
+
+Outros tropeços frequentes:
+
+- **Não tratar o "não encontrado".** Se a busca pode falhar e você não trata o caso, ou a
+  página explode com erro 500 (estado interno vazando para o cliente), ou o JSON sai com um
+  `null` silencioso. Devolva `{:error, :not_found}` e deixe o fallback responder **404**.
+- **Esquecer o `pipe_through :api`.** Se as rotas da API caírem no pipeline `:browser` (com
+  proteção CSRF, sessão, layout HTML), um cliente JSON vai receber respostas estranhas.
+  Rotas de API ficam em um `scope` com `pipe_through :api`.
+- **Devolver a `conn` no `with` e mesmo assim cair no fallback.** O fallback só age quando a
+  action devolve algo que **não** é uma `conn`. Se o caminho feliz do `with` já renderiza
+  (devolve uma `conn`), está certo — só os ramos de erro escapam para o fallback.
+- **Acessar params com chave átomo.** `params[:id]` devolve `nil`, porque as chaves de
+  `params` são **strings**. Use `params["id"]` ou, melhor, desestruture com `%{"id" => id}`
+  na cabeça da action.
+
+## ✏️ Exercícios
+
+Pense na resposta **antes** de abrir a solução. Os exercícios assumem o controller REST
+ilustrativo desta lição.
+
+**1. 🟢** Escreva a action `index/2` de um `MyAppWeb.ProductController` que devolve, com
+`json/2`, o mapa `%{data: produtos}`, onde `produtos` é a lista
+`[%{id: 1, nome: "Café"}, %{id: 2, nome: "Chá"}]`.
+
+**2. 🟢** Em uma tabela, associe cada verbo+caminho à action REST correspondente:
+`GET /api/posts`, `POST /api/posts`, `GET /api/posts/:id`, `DELETE /api/posts/:id`,
+`PATCH /api/posts/:id`.
+
+**3. 🟡** Reescreva a action `create/2` abaixo para que ela responda **201 Created** ao criar
+e use `render(:show, ...)` em vez de `json/2`. Suponha que `criar_produto/1` devolve direto o
+produto criado (caminho feliz, sem `{:ok, _}`).
+
+```elixir
+def create(conn, %{"product" => params}) do
+  produto = criar_produto(params)
+  json(conn, %{data: produto})
+end
+```
+
+**4. 🟡** Escreva uma cláusula `call/2` de um `FallbackController` que responda **404** quando
+a action devolver `{:error, :not_found}`. Renderize a view `MyAppWeb.ErrorJSON` com o
+template `:"404"`.
+
+**5. 🔴** Reescreva a action `show/2` abaixo para usar `action_fallback` + `with`: a função
+`buscar_produto/1` devolve `{:ok, produto}` ou `{:error, :not_found}`. A action deve
+renderizar `:show` no sucesso e **delegar o 404 ao fallback** no erro — sem `case` dentro
+dela.
+
+```elixir
+def show(conn, %{"id" => id}) do
+  case buscar_produto(id) do
+    {:ok, produto} -> render(conn, :show, produto: produto)
+    {:error, :not_found} -> send_resp(conn, 404, "")
+  end
+end
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+def index(conn, _params) do
+  produtos = [
+    %{id: 1, nome: "Café"},
+    %{id: 2, nome: "Chá"}
+  ]
+
+  json(conn, %{data: produtos})
+end
+```
+
+**2.**
+
+| Verbo + caminho      | Action   |
+| -------------------- | -------- |
+| `GET /api/posts`     | `index`  |
+| `POST /api/posts`    | `create` |
+| `GET /api/posts/:id` | `show`   |
+| `PATCH /api/posts/:id` | `update` |
+| `DELETE /api/posts/:id` | `delete` |
+
+**3.**
+
+```elixir
+def create(conn, %{"product" => params}) do
+  produto = criar_produto(params)
+
+  conn
+  |> put_status(:created)
+  |> render(:show, produto: produto)
+end
+```
+
+O `put_status(:created)` marca o **201** na `conn` antes do `render`, que escreve o corpo
+usando o template `:show` do módulo JSON correspondente.
+
+**4.**
+
+```elixir
+def call(conn, {:error, :not_found}) do
+  conn
+  |> put_status(:not_found)
+  |> put_view(json: MyAppWeb.ErrorJSON)
+  |> render(:"404")
+end
+```
+
+O `put_status(:not_found)` define o **404**; o `put_view` aponta para a `ErrorJSON`; o
+`render(:"404")` chama o template `404`. (Usamos `:"404"` entre aspas porque `404` não é um
+átomo válido sem elas.)
+
+**5.**
+
+```elixir
+# no topo do controller:
+action_fallback MyAppWeb.FallbackController
+
+def show(conn, %{"id" => id}) do
+  with {:ok, produto} <- buscar_produto(id) do
+    render(conn, :show, produto: produto)
+  end
+end
+```
+
+Quando `buscar_produto/1` devolve `{:ok, produto}`, o `with` segue e renderiza (devolvendo
+uma `conn`). Quando devolve `{:error, :not_found}`, o `with` interrompe e a action retorna
+esse `{:error, :not_found}`; como não é uma `conn`, o Phoenix entrega ao `FallbackController`,
+que responde 404. A action ficou com **uma linha** de caminho feliz, sem tratar erro.
+
+</details>
+
+## 📎 Resumo
+
+- Um **controller** é um módulo com `use MyAppWeb, :controller`; cada função pública é uma
+  **action** que recebe `(conn, params)` e **devolve a `conn`**.
+- `params` é um mapa de chaves **string** — desestruture com pattern matching na cabeça da
+  action (`%{"id" => id}`).
+- Renderize JSON com `json/2` (rápido) ou, melhor, com um **módulo JSON** dedicado
+  (`PostJSON`) chamado via `render(conn, :index, posts: posts)`, separando _o que_ de _como_.
+- Defina o **status HTTP** com `put_status/2` antes de renderizar; prefira átomos
+  (`:created`, `:not_found`) aos números.
+- As **sete actions REST** mapeiam verbos para operações; numa API JSON, `new` e `edit`
+  costumam ser descartadas, sobrando `index`, `show`, `create`, `update`, `delete`.
+- Centralize o **tratamento de erros** com `action_fallback`: a action cuida do caminho feliz
+  com `with`, e o **fallback controller** traduz cada `{:error, ...}` em uma resposta HTTP.
+
+## ➡️ Próximos passos
+
+As actions desta lição chamaram funções fictícias como `listar_posts/0` e `criar_post/1`. É
+hora de dar corpo a elas: a lógica de negócio e o acesso ao banco vivem nos **contextos**, a
+fronteira que separa a camada web do domínio da sua aplicação.
+
+👉 [Contextos](./contextos)

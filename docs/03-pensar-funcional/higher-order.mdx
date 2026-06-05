@@ -1,0 +1,397 @@
+---
+sidebar_position: 5
+title: "Funções de ordem superior"
+description: "Funções como valores: passar, retornar e combinar funções; implementando map, filter e reduce."
+---
+
+# Funções de ordem superior
+
+Se as funções são cidadãs de primeira classe em Elixir, então elas podem viajar como
+qualquer outro valor: ser guardadas em variáveis, passadas como argumento e devolvidas como
+resultado. Quando uma função faz isso — recebe **ou** devolve outra função — dizemos que ela
+é uma **função de ordem superior** (_higher-order function_). Esta é a ideia que destrava o
+estilo declarativo que você viu nos pipes com `Enum`.
+
+## 🎯 O que você vai aprender
+
+- O que significa uma função ser um **valor** que você pode passar e retornar.
+- Como **passar funções como argumento** para tornar o comportamento configurável.
+- Como **retornar funções** e o que é uma **closure** (função que "lembra" variáveis).
+- Como **implementar do zero**, com recursão, versões simples de `map`, `filter` e `reduce`.
+- Que o módulo `Enum` já oferece tudo isso pronto — e por que ainda vale entender a mecânica.
+
+## 📖 Funções são valores
+
+Você já criou funções anônimas com `fn`. O ponto que muda tudo é perceber que o resultado de
+um `fn` é um **valor** como qualquer outro — um número, uma string ou uma lista. Ele pode
+morar numa variável:
+
+```elixir
+dobro = fn x -> x * 2 end
+dobro.(10) # => 20
+```
+
+A variável `dobro` **não é** o resultado de chamar a função. Ela **é** a função. Para
+executá-la, usamos `.()` (o ponto antes dos parênteses lembra que estamos chamando uma
+função guardada numa variável).
+
+Como funções são valores, podemos passar uma para outra função:
+
+```elixir
+aplicar = fn f, valor -> f.(valor) end
+
+aplicar.(dobro, 21)               # => 42
+aplicar.(fn x -> x + 1 end, 41)   # => 42
+```
+
+`aplicar` é uma **função de ordem superior**: ela recebe outra função (`f`) e a usa. Repare
+que `aplicar` não sabe nem se importa **o que** `f` faz — ela só sabe **chamar** `f`. Quem
+decide o comportamento é quem chama. Isso é poderoso: o mesmo `aplicar` serve para dobrar,
+incrementar ou qualquer outra coisa.
+
+Funções **nomeadas** de módulos também viram valores, usando o operador de captura `&`:
+
+```elixir
+maiuscula = &String.upcase/1
+maiuscula.("elixir") # => "ELIXIR"
+
+aplicar.(&(&1 * &1), 5) # => 25  (&(&1 * &1) é um atalho para fn x -> x * x end)
+```
+
+O `&String.upcase/1` se lê como "capture a função `upcase` do módulo `String` que recebe 1
+argumento". O `&(&1 * &1)` é a forma curta de função anônima, onde `&1` é o primeiro
+argumento.
+
+:::note[As duas formas do operador de captura `&`]
+Você vai reencontrar o `&` várias vezes nas próximas lições. Há **duas** formas:
+
+- `&Modulo.funcao/aridade` — captura uma função **já existente** (ex.: `&String.upcase/1`).
+- `&(&1 ...)` — cria uma função anônima curta, onde `&1`, `&2`... são os argumentos
+  (ex.: `&(&1 * 2)` é o mesmo que `fn x -> x * 2 end`).
+
+Há ainda um atalho prático para acessar um campo: `& &1.categoria` equivale a
+`fn v -> v.categoria end`. Veremos a captura **em detalhe** na lição de
+[Composição de funções](./composicao); por ora, basta reconhecer essas formas quando elas
+aparecerem.
+:::
+
+:::tip[Vindo de POO]
+Você já fez isso em POO, só que com mais cerimônia. Passar comportamento por parâmetro é o
+**Strategy pattern**; uma função guardada para ser chamada depois é um **callback** ou uma
+**Function/Consumer** do Java. As _lambdas_ (`x -> x * 2` em Java, `=> ` em C#) são funções
+anônimas exatamente como o `fn` daqui. A diferença é que, em Elixir, isso não é um padrão de
+projeto que você "monta" com interfaces e classes anônimas — é o jeito **natural** e direto
+de escrever código. Uma função já é, por si só, a estratégia.
+:::
+
+## 📖 Retornar funções: closures
+
+Uma função de ordem superior também pode **devolver** uma função. E aqui acontece algo
+especial: a função devolvida **lembra** das variáveis que existiam quando ela foi criada.
+Essa "memória" é o que chamamos de **closure** (fechamento).
+
+```elixir
+multiplicador = fn fator -> fn x -> x * fator end end
+
+triplo = multiplicador.(3)  # fixa fator = 3 e devolve uma função
+dobro  = multiplicador.(2)  # fixa fator = 2 e devolve outra função
+
+triplo.(10) # => 30
+dobro.(10)  # => 20
+```
+
+Quando chamamos `multiplicador.(3)`, a função interna `fn x -> x * fator end` é criada **com
+`fator` valendo 3**. Mesmo depois que `multiplicador` terminou de executar, a função `triplo`
+continua sabendo que `fator` é 3. Ela **fechou em volta** dessa variável — daí o nome
+_closure_.
+
+Isso permite **fabricar** funções configuradas sob medida:
+
+```elixir
+saudador = fn saudacao -> fn nome -> "#{saudacao}, #{nome}!" end end
+
+ola = saudador.("Olá")
+ola.("Ana") # => "Olá, Ana!"
+ola.("Bia") # => "Olá, Bia!"
+```
+
+`ola` é uma função pronta que já carrega o `"Olá"` dentro de si. Você criou um "molde" de
+saudação uma vez e reusa quantas vezes quiser.
+
+:::tip[Vindo de POO]
+Uma closure é, na prática, o que você obteria com um objeto que guarda um campo no construtor
+e expõe um único método. `multiplicador.(3)` equivale a `new Multiplicador(3)`, e `triplo.(10)`
+equivale a `multiplicador.aplicar(10)`. A closure entrega a mesma ideia — comportamento +
+estado capturado — sem precisar declarar uma classe inteira para isso.
+:::
+
+## 📖 Implementando map, filter e reduce do zero
+
+Para sentir a mecânica de verdade, vamos **escrever nós mesmos** três funções clássicas que
+recebem funções como argumento. Todas operam sobre listas usando recursão e o padrão
+`[head | tail]` que você viu em pattern matching.
+
+### map: transformar cada elemento
+
+`map` aplica uma função a **cada** elemento e devolve uma lista nova com os resultados.
+
+```elixir
+defmodule Meu do
+  # Caso base: mapear uma lista vazia dá uma lista vazia.
+  def map([], _f), do: []
+
+  # Caso recursivo: aplica `f` na cabeça e mapeia o resto.
+  def map([head | tail], f), do: [f.(head) | map(tail, f)]
+end
+
+Meu.map([1, 2, 3], fn x -> x * 2 end) # => [2, 4, 6]
+```
+
+A lógica é: transforme a cabeça com `f.(head)`, mande o resto (`tail`) para o próprio `map`, e
+junte os dois com `[... | ...]`. A recursão vai "descascando" a lista até sobrar `[]`, que é o
+ponto de parada.
+
+### filter: manter apenas alguns
+
+`filter` recebe um **predicado** (uma função que devolve `true` ou `false`) e mantém só os
+elementos que passam no teste.
+
+```elixir
+defmodule Meu do
+  def filter([], _pred), do: []
+
+  def filter([head | tail], pred) do
+    if pred.(head) do
+      [head | filter(tail, pred)] # passou: mantém a cabeça
+    else
+      filter(tail, pred)          # não passou: descarta a cabeça
+    end
+  end
+end
+
+Meu.filter([1, 2, 3, 4, 5, 6], fn x -> rem(x, 2) == 0 end) # => [2, 4, 6]
+```
+
+A diferença para o `map` é que aqui decidimos, elemento por elemento, se ele entra ou não no
+resultado.
+
+### reduce: condensar tudo em um valor
+
+`reduce` (também chamado de _fold_) é o mais geral dos três. Ele percorre a lista carregando
+um **acumulador** e o combina com cada elemento, devolvendo um único valor no fim.
+
+```elixir
+defmodule Meu do
+  def reduce([], acc, _f), do: acc
+
+  def reduce([head | tail], acc, f) do
+    # Combina a cabeça com o acumulador atual e segue com o novo acumulador.
+    reduce(tail, f.(head, acc), f)
+  end
+end
+
+Meu.reduce([1, 2, 3, 4], 0, fn x, acc -> x + acc end) # => 10  (soma)
+Meu.reduce([1, 2, 3, 4], 1, fn x, acc -> x * acc end) # => 24  (produto)
+```
+
+Note como `reduce` é versátil: trocando só a função e o valor inicial, ele soma, multiplica,
+conta, encontra o maior... Na verdade, dá para implementar `map` e `filter` em termos de
+`reduce` — ele é a "operação mãe" das transformações de lista.
+
+:::note[Por que `(elemento, acumulador)` e não o contrário?]
+Escolhemos de propósito a ordem `f.(head, acc)` — **elemento primeiro, acumulador depois** —
+porque é **exatamente** a ordem que o `Enum.reduce` usa (você verá daqui a pouco). Treinar a
+única convenção que vai usar de verdade evita confusão. Em somas e produtos a ordem "não
+aparece" (são comutativos: `2 + 3 == 3 + 2`), mas em operações **não comutativas** ela muda
+o resultado. Compare montando uma lista ao contrário:
+
+```elixir
+# elemento primeiro (a ordem do Enum): cada item entra na FRENTE do acumulador
+Meu.reduce([1, 2, 3], [], fn x, acc -> [x | acc] end) # => [3, 2, 1]
+```
+
+Se você tivesse escrito `fn acc, x -> [x | acc] end` (acumulador primeiro), os papéis se
+inverteriam **silenciosamente** e o resultado sairia errado, sem nenhum erro para te avisar.
+:::
+
+## 📖 Tudo isso já existe: o módulo Enum
+
+Você acabou de reconstruir, com as próprias mãos, três funções fundamentais. A boa notícia é
+que **não precisa** carregá-las pelo curso inteiro: o módulo `Enum` da biblioteca padrão já
+traz versões prontas, otimizadas e que funcionam com qualquer coleção (listas, ranges, maps).
+
+```elixir
+Enum.map([1, 2, 3], fn x -> x * 2 end)                  # => [2, 4, 6]
+Enum.filter([1, 2, 3, 4, 5, 6], fn x -> rem(x, 2) == 0 end) # => [2, 4, 6]
+Enum.reduce([1, 2, 3, 4], 0, fn x, acc -> acc + x end)  # => 10
+```
+
+:::note
+A função do `Enum.reduce` recebe `(elemento, acumulador)`, ou seja, o elemento **primeiro** —
+a **mesma** ordem que adotamos na nossa implementação caseira. Mantemos a convenção idêntica
+de propósito: assim você treina só uma ordem, a que vai usar de verdade no dia a dia.
+:::
+
+O motivo de termos implementado tudo à mão não foi reinventar a roda — foi **desmistificar**.
+Quando você vir `Enum.map` num pipe, agora sabe que, por baixo, há apenas uma função sendo
+aplicada a cada elemento, exatamente como você escreveu. Não é mágica.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite linha por linha, observando cada resultado:
+
+```elixir
+# 1. Uma função guardada em variável é só um valor
+iex> dobro = fn x -> x * 2 end
+#Function<...>
+iex> dobro.(21)
+42
+
+# 2. Passar uma função como argumento
+iex> aplicar = fn f, v -> f.(v) end
+#Function<...>
+iex> aplicar.(dobro, 50)
+100
+iex> aplicar.(&String.upcase/1, "ola")
+"OLA"
+
+# 3. Retornar uma função (closure)
+iex> somador = fn n -> fn x -> x + n end end
+#Function<...>
+iex> soma10 = somador.(10)
+#Function<...>
+iex> soma10.(5)
+15
+iex> soma10.(100)
+110
+
+# 4. As ferramentas prontas do Enum
+iex> Enum.map([1, 2, 3], fn x -> x * x end)
+[1, 4, 9]
+iex> Enum.filter([1, 2, 3, 4], fn x -> x > 2 end)
+[3, 4]
+iex> Enum.reduce([1, 2, 3, 4], 0, fn x, acc -> x + acc end)
+10
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer o ponto na chamada.** Função em variável se chama com `.()`: `dobro.(10)`, não
+  `dobro(10)`. Sem o ponto, o Elixir acha que você está chamando uma função nomeada que não
+  existe e reclama de `undefined function dobro/1`.
+- **Confundir a função com o resultado dela.** `f = fn x -> x + 1 end` guarda **a função**.
+  Quem soma é `f.(3)`. Passar `f.(3)` onde se espera uma função (por exemplo, em `Enum.map`)
+  passa o **número 4**, não uma função — e isso quebra.
+- **Trocar a ordem dos argumentos no `Enum.reduce`.** A função recebe `(elemento, acumulador)`.
+  Escrever `fn acc, x -> ... end` esperando que `acc` seja o acumulador vai inverter os papéis
+  silenciosamente em operações não comutativas (como subtração ou montagem de lista).
+- **Aridade errada na captura.** `&String.upcase/1` precisa do número certo de argumentos
+  depois da barra. `&String.upcase/2` não existe e dá erro de função indefinida.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Crie uma função `aplicar_duas_vezes` que receba uma função `f` e um valor `x`, e
+devolva `f` aplicada **duas vezes** sobre `x` (ou seja, `f.(f.(x))`). Teste com
+`fn n -> n + 3 end` e `x = 10` (deve dar `16`).
+
+**2. 🟢** Crie uma função `somador` que receba um número `n` e **devolva uma função** que soma
+`n` ao seu argumento (uma closure). Use-a para criar `soma5 = somador.(5)` e confirme que
+`soma5.(100)` vale `105`.
+
+**3. 🟡** Implemente, do zero e com recursão, sua própria `meu_map/2` dentro de um módulo. Use-a
+para transformar `[1, 2, 3, 4]` na lista de seus quadrados (`[1, 4, 9, 16]`).
+
+**4. 🟡** Usando **apenas** `reduce` (a sua versão caseira ou `Enum.reduce`), escreva uma
+expressão que encontre o **maior** número da lista `[3, 9, 2, 7, 5]`. Dica: a função de
+combinação pode usar `max/2`.
+
+**5. 🔴** Crie uma função `compor` que receba duas funções `f` e `g` e devolva uma **nova
+função** que aplica primeiro `g` e depois `f` (matematicamente, `f(g(x))`). Teste compondo
+`dobro = fn x -> x * 2 end` com `inc = fn x -> x + 1 end` de modo que o resultado, para a
+entrada `10`, seja `22` — isto é, primeiro incrementa (`11`), depois dobra (`22`).
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+aplicar_duas_vezes = fn f, x -> f.(f.(x)) end
+
+aplicar_duas_vezes.(fn n -> n + 3 end, 10) # => 16
+```
+
+`f.(f.(x))` aplica `f` ao valor, e aplica `f` de novo ao resultado.
+
+**2.**
+
+```elixir
+somador = fn n -> fn x -> x + n end end
+
+soma5 = somador.(5)
+soma5.(100) # => 105
+
+# A função interna "lembra" de n = 5 graças à closure.
+```
+
+**3.**
+
+```elixir
+defmodule Listas do
+  def meu_map([], _f), do: []
+  def meu_map([head | tail], f), do: [f.(head) | meu_map(tail, f)]
+end
+
+Listas.meu_map([1, 2, 3, 4], fn x -> x * x end) # => [1, 4, 9, 16]
+```
+
+**4.**
+
+```elixir
+Enum.reduce([3, 9, 2, 7, 5], 0, fn x, acc -> max(x, acc) end) # => 9
+
+# O acumulador começa em 0 e vai guardando sempre o maior visto até aqui.
+```
+
+**5.**
+
+```elixir
+compor = fn f, g -> fn x -> f.(g.(x)) end end
+
+dobro = fn x -> x * 2 end
+inc = fn x -> x + 1 end
+
+inc_dobro = compor.(dobro, inc) # aplica inc, depois dobro
+inc_dobro.(10) # => 22  (10 + 1 = 11, depois 11 * 2 = 22)
+```
+
+`compor` recebe duas funções e devolve uma terceira (closure) que as encadeia. Essa é a base
+da **composição de funções** — combinar peças pequenas para formar comportamentos maiores.
+
+</details>
+
+## 📌 Resumo
+
+- Funções são **valores**: podem ser guardadas em variáveis, passadas como argumento e
+  devolvidas como resultado.
+- Uma **função de ordem superior** recebe ou retorna outra função — é o que torna o
+  comportamento **configurável** por quem chama.
+- Uma **closure** é uma função devolvida que **lembra** das variáveis presentes quando foi
+  criada, permitindo "fabricar" funções sob medida.
+- `map` (transforma cada elemento), `filter` (mantém alguns) e `reduce` (condensa em um valor)
+  são funções de ordem superior que dá para implementar com **recursão** e o padrão
+  `[head | tail]`.
+- O módulo **`Enum`** já entrega essas três e muitas outras, prontas e otimizadas — entender a
+  mecânica deixa claro que não há mágica nelas.
+
+## ➡️ Próximos passos
+
+Agora que a mecânica das funções de ordem superior está clara, vamos conhecer o **`Enum`** de
+verdade: o canivete suíço para trabalhar com coleções em Elixir, com dezenas de funções que
+você usará todos os dias.
+
+👉 [O módulo Enum](./enum)

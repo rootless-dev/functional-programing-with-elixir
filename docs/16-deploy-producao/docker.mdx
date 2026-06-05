@@ -1,0 +1,414 @@
+---
+sidebar_position: 4
+title: "Docker"
+description: "Conteinerizar um release Elixir com um Dockerfile multi-stage enxuto."
+---
+
+# Docker
+
+Você já tem um **release**: um artefato auto-contido que carrega a própria BEAM. O passo
+seguinte é embrulhar esse artefato numa **imagem de contêiner**, para que ele rode igual em
+qualquer lugar — na sua máquina, no servidor do colega, num orquestrador na nuvem. A boa
+notícia é que o Phoenix já gera um `Dockerfile` pronto para você. A melhor notícia é que,
+ao final desta lição, você vai entender **cada linha** dele.
+
+## 🎯 O que você vai aprender
+
+- O que é um build **multi-stage** e por que ele é a chave para uma imagem **pequena**.
+- Como separar um **estágio de build** (compila deps, assets e gera o release) de um
+  **estágio final** mínimo (só o release sobre uma imagem _slim_).
+- Como `mix phx.gen.release --docker` gera um `Dockerfile` enxuto automaticamente.
+- Como **construir** a imagem e **rodá-la**, passando as variáveis de ambiente.
+- O papel do `.dockerignore` para builds rápidos e imagens limpas.
+
+## 📖 O problema: a imagem gigante
+
+A forma ingênua de conteinerizar é pôr **tudo** numa imagem só: instalar o Elixir, copiar o
+código, compilar e rodar. O resultado funciona — e é **enorme**. Você acaba carregando, em
+produção, o compilador do Elixir, o Erlang completo com ferramentas de build, o Node.js que
+compilou o CSS, as dependências de desenvolvimento, os arquivos `.beam` intermediários... nada
+disso é necessário para **executar** a aplicação. Uma imagem assim passa fácil de 1 GB,
+demora para subir e expõe uma superfície de ataque muito maior do que o necessário.
+
+A solução é o **multi-stage build**: você usa uma imagem "gorda" só para **construir** o
+release e, depois, copia **apenas o release pronto** para uma imagem "magra" e final. Tudo o
+que era necessário para compilar fica para trás. O artefato que vai para produção contém o
+mínimo: o sistema operacional base, algumas bibliotecas de runtime e o seu release.
+
+:::tip[Vindo de POO]
+Pense em como você conteineriza uma aplicação Java. Você não copia o Maven, o JDK completo e
+o código-fonte para a imagem de produção — você usa um estágio com o JDK para rodar
+`mvn package`, gera o `.jar` e copia **só o `.jar`** para uma imagem com apenas o JRE (ou só o
+sistema base). O multi-stage do Elixir é exatamente esse padrão: o "estágio de build" faz o
+papel do JDK + Maven, e o "estágio final" recebe só o release — o equivalente ao seu `.jar`
+auto-contido. A diferença é que o release **embute a própria máquina virtual**, então o
+estágio final pode ser ainda mais magro: nem JRE você precisa instalar.
+:::
+
+## 📖 O atalho: `mix phx.gen.release --docker`
+
+Antes de escrever um `Dockerfile` à mão, saiba que o Phoenix faz isso por você. O gerador de
+releases tem uma flag `--docker` que, além dos arquivos de release, cria um `Dockerfile`
+multi-stage e um `.dockerignore` ajustados ao seu projeto:
+
+```bash
+mix phx.gen.release --docker
+```
+
+Isso gera, entre outras coisas:
+
+- `Dockerfile` — o build multi-stage que veremos a seguir.
+- `.dockerignore` — a lista do que **não** entra no contexto de build.
+- `rel/overlays/bin/server` e `rel/overlays/bin/migrate` — scripts auxiliares do release.
+
+Na prática, é daqui que você parte num projeto real. Mesmo assim, vale **ler e entender** o
+`Dockerfile` gerado, porque mais cedo ou mais tarde você vai precisar ajustá-lo — trocar a
+imagem base, adicionar uma dependência de sistema, mudar a versão do Elixir. É o que faremos
+agora, linha por linha.
+
+## 📖 O Dockerfile multi-stage, por inteiro
+
+Abaixo está um `Dockerfile` no estilo do que o gerador produz, anotado. Ele tem **dois
+estágios**: `builder` (compila tudo) e a imagem final (só o release). Vamos ao arquivo
+completo primeiro e depois destrinchamos cada bloco.
+
+```docker
+# ─── Argumentos de versão (mantidos no topo para fácil atualização) ───
+ARG ELIXIR_VERSION=1.19.0
+ARG OTP_VERSION=27.2
+ARG DEBIAN_VERSION=bookworm-20241223-slim
+
+ARG BUILDER_IMAGE="hexpm/elixir:${ELIXIR_VERSION}-erlang-${OTP_VERSION}-debian-${DEBIAN_VERSION}"
+ARG RUNNER_IMAGE="debian:${DEBIAN_VERSION}"
+
+# ─── Estágio 1: build ───
+FROM ${BUILDER_IMAGE} AS builder
+
+# Instala dependências de SISTEMA necessárias para COMPILAR
+RUN apt-get update -y && apt-get install -y build-essential git \
+    && apt-get clean && rm -f /var/lib/apt/lists/*_*
+
+# Diretório de trabalho dentro do contêiner
+WORKDIR /app
+
+# Instala os gerenciadores de pacotes do Elixir
+RUN mix local.hex --force && \
+    mix local.rebar --force
+
+# Compila em modo de produção
+ENV MIX_ENV="prod"
+
+# Copia SÓ os arquivos de dependências primeiro (cache de camadas)
+COPY mix.exs mix.lock ./
+RUN mix deps.get --only $MIX_ENV
+RUN mkdir config
+
+# Copia a config de compilação e instala as deps (que dependem dela)
+COPY config/config.exs config/${MIX_ENV}.exs config/
+RUN mix deps.compile
+
+# Copia o código da aplicação
+COPY priv priv
+COPY lib lib
+COPY assets assets
+
+# Compila os assets (CSS/JS) e a aplicação
+RUN mix assets.deploy
+RUN mix compile
+
+# Copia a config de RUNTIME e os overlays do release
+COPY config/runtime.exs config/
+COPY rel rel
+
+# Gera o release
+RUN mix release
+
+# ─── Estágio 2: imagem final (enxuta) ───
+FROM ${RUNNER_IMAGE}
+
+# Só as bibliotecas necessárias para EXECUTAR (não para compilar)
+RUN apt-get update -y && \
+    apt-get install -y libstdc++6 openssl libncursesw6 locales ca-certificates \
+    && apt-get clean && rm -f /var/lib/apt/lists/*_*
+
+# Configura o locale para UTF-8 (importante para acentuação)
+RUN sed -i '/en_US.UTF-8/s/^# //g' /etc/locale.gen && locale-gen
+ENV LANG=en_US.UTF-8
+ENV LANGUAGE=en_US:en
+ENV LC_ALL=en_US.UTF-8
+
+WORKDIR /app
+
+# Roda como usuário SEM privilégios de root (boa prática de segurança)
+RUN chown nobody /app
+
+ENV MIX_ENV="prod"
+
+# Copia APENAS o release pronto do estágio de build
+COPY --from=builder --chown=nobody:root /app/_build/${MIX_ENV}/rel/minha_app ./
+
+USER nobody
+
+# O Phoenix escuta nesta porta; documenta a intenção
+EXPOSE 4000
+
+# Comando padrão: inicia o servidor pelo script do release
+CMD ["/app/bin/server"]
+```
+
+Repare em alguns detalhes que fazem toda a diferença:
+
+- **A ordem das cópias é proposital.** Copiamos `mix.exs`/`mix.lock` **antes** do código.
+  Assim, enquanto você só mexe em `lib/`, o Docker reaproveita a camada de dependências do
+  cache e o build fica muito mais rápido.
+- **`mix assets.deploy`** compila e minifica o CSS/JS (Tailwind, esbuild) e gera o
+  _digest_ dos arquivos estáticos. Isso roda **dentro do estágio de build**, então o Node/
+  esbuild não precisa existir na imagem final.
+- **`COPY --from=builder`** é o coração do multi-stage: a imagem final só recebe o release
+  já montado em `_build/prod/rel/minha_app`. Troque `minha_app` pelo nome real do seu app
+  (o valor de `:app` no `mix.exs`).
+- **`USER nobody`** faz a aplicação rodar sem ser root — se algo for comprometido, o
+  estrago é menor.
+- **`CMD ["/app/bin/server"]`** chama o script `server` que o `mix phx.gen.release` colocou
+  em `rel/overlays/bin/`. Ele apenas seta `PHX_SERVER=true` e inicia o release, garantindo
+  que o endpoint web suba.
+
+### Por que a imagem final é tão menor
+
+No estágio `builder` viviam o compilador do Elixir, o Erlang com ferramentas de build, o
+`git`, o `build-essential` e o Node/esbuild. **Nada disso** é copiado para a imagem final —
+ela parte de um `debian:slim` cru e recebe só duas coisas: um punhado de bibliotecas de
+runtime (`libstdc++6`, `openssl`...) e o release. O resultado costuma ficar na casa das
+**dezenas de megabytes**, contra o gigabyte da abordagem ingênua.
+
+## 📖 O `.dockerignore`: o que não entra no build
+
+Quando você roda `docker build`, o Docker envia todo o diretório atual (o "contexto de
+build") para o _daemon_. Se você não filtrar, ele manda `_build`, `deps`, `node_modules`, a
+sua pasta `.git` inteira e o banco SQLite de testes — tudo inútil dentro do contêiner e que
+só deixa o build mais lento (e, pior, pode **vazar segredos** que estejam em arquivos locais).
+
+O `.dockerignore` funciona como um `.gitignore`, mas para o contexto de build:
+
+```bash
+# Artefatos de build (serão recompilados dentro da imagem)
+_build/
+deps/
+*.ez
+
+# Dependências de assets já compiladas localmente
+assets/node_modules/
+
+# Coisas do Git e do editor
+.git/
+.gitignore
+.elixir_ls/
+
+# Segredos e ambiente local — NUNCA dentro da imagem
+.env
+*.secret
+config/*.local.exs
+
+# Logs, banco local de dev/teste
+*.log
+priv/static/assets/
+```
+
+Por que isto importa: ao **não** copiar `_build` e `deps` da sua máquina, você garante que a
+imagem é construída do zero, com as versões exatas do `mix.lock`, sem arrastar lixo de um
+build anterior. E ao ignorar `.env` e afins, você fecha a porta para uma senha de dev acabar
+embarcada numa imagem que você vai publicar num registry.
+
+:::note
+Lembra da lição de [Configuração em runtime e segredos](./config-runtime-segredos)? Aqui ela
+se conecta diretamente: a imagem **não** carrega segredos. Eles entram em **tempo de
+execução**, via variáveis de ambiente passadas ao `docker run`. A imagem é a mesma para
+qualquer ambiente; o que muda é o `SECRET_KEY_BASE` e o `DATABASE_URL` que você injeta na
+hora de subir o contêiner.
+:::
+
+## 🧰 Na prática: construir e rodar a imagem
+
+Com o `Dockerfile` e o `.dockerignore` no lugar, o ciclo é direto. Primeiro, **construa** a
+imagem, dando a ela um nome (uma _tag_):
+
+```bash
+docker build -t minha_app:latest .
+```
+
+O `.` no final é o contexto de build (o diretório atual). O Docker vai executar os dois
+estágios e, ao terminar, você tem a imagem `minha_app:latest`. Confira o tamanho dela:
+
+```bash
+docker images minha_app
+```
+
+Agora **rode** o contêiner. Como os segredos vêm do ambiente, você precisa passá-los com
+`-e` (ou um arquivo `--env-file`). Mapeie também a porta `4000` do contêiner para a sua
+máquina com `-p`:
+
+```bash
+docker run --rm -p 4000:4000 \
+  -e SECRET_KEY_BASE="$(mix phx.gen.secret)" \
+  -e DATABASE_URL="ecto://postgres:postgres@host.docker.internal/minha_app_prod" \
+  -e PHX_HOST="localhost" \
+  minha_app:latest
+```
+
+Algumas notas sobre esse comando:
+
+- **`--rm`** remove o contêiner ao sair — bom para testes locais.
+- **`SECRET_KEY_BASE`** é obrigatório em produção; aqui geramos um na hora só para o teste.
+- **`host.docker.internal`** é o apelido que o Docker dá ao **host** (a sua máquina), útil
+  para alcançar um Postgres que roda fora do contêiner. Em produção, esse host será o
+  endereço real do seu banco.
+- **Atenção no Linux:** esse apelido só resolve por padrão no **Docker Desktop** (macOS/Windows).
+  No **Docker Engine** em Linux ele **não** existe a menos que você o crie no `docker run` com
+  `--add-host=host.docker.internal:host-gateway`. Sem essa flag, o contêiner não acha o host e a
+  conexão com o banco falha.
+- **`PHX_HOST`** informa ao Phoenix o domínio público, usado para gerar URLs e checar a
+  origem de requisições.
+
+Para passar muitas variáveis de uma vez, prefira um arquivo de ambiente (que **não** vai para
+o Git):
+
+```bash
+docker run --rm -p 4000:4000 --env-file .env.prod minha_app:latest
+```
+
+E para abrir um shell de inspeção dentro do release em vez de subir o servidor, você usa os
+comandos do release diretamente:
+
+```bash
+docker run --rm -it minha_app:latest /app/bin/minha_app remote
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Imagem gigante por não usar multi-stage.** Se você compilar e rodar tudo numa imagem só, vai
+empacotar o compilador, o Node, as ferramentas de build e os intermediários junto com a app.
+O sintoma é uma imagem de 1 GB ou mais. A cura é o `FROM ... AS builder` seguido de um `FROM`
+final magro que recebe **só** o release via `COPY --from=builder`. Se a sua imagem está
+enorme, quase sempre é porque o estágio final herdou coisas que deveriam ter ficado no build.
+:::
+
+Outros tropeços frequentes:
+
+- **Copiar dependências de dev/local para a imagem.** Rodar `mix deps.get` sem `--only prod`
+  (ou esquecer de ignorar `_build`/`deps` no `.dockerignore`) arrasta dependências e artefatos
+  de desenvolvimento. Use `mix deps.get --only $MIX_ENV` no Dockerfile e mantenha `_build` e
+  `deps` no `.dockerignore`.
+- **Embarcar segredos na imagem.** Colocar `SECRET_KEY_BASE` ou senha de banco num `ENV` do
+  `Dockerfile`, ou copiar um `.env` para dentro da imagem. A imagem é pública dentro do seu
+  registry — segredos entram só em **runtime**, via `docker run -e`/`--env-file`.
+- **Esquecer de quebrar o cache na ordem certa.** Copiar `lib/` **antes** de `mix.lock`
+  invalida o cache de dependências a cada mudança de código, deixando todo build lento.
+  Copie os arquivos de dependência primeiro.
+- **Nome do release errado no `COPY --from`.** O caminho `_build/prod/rel/minha_app` precisa
+  bater com o nome real do seu app. Se você ver `COPY failed: ... no such file or directory`,
+  é quase sempre isso.
+- **Rodar como root.** Funciona, mas é uma má prática de segurança. Crie/use um usuário sem
+  privilégios (`USER nobody`) na imagem final.
+
+## ✏️ Exercícios
+
+Faça cada um em um projeto Phoenix de teste (gerado com `mix phx.new`) **antes** de abrir a
+solução.
+
+**1. 🟢** Gere o `Dockerfile` e o `.dockerignore` do seu projeto usando o gerador do Phoenix.
+Qual comando você usa? Liste **três** arquivos que ele cria.
+
+**2. 🟢** Você construiu uma imagem com `docker build -t loja .`. Escreva o comando para
+**rodar** essa imagem mapeando a porta `4000` e passando a variável `SECRET_KEY_BASE`.
+
+**3. 🟡** No `Dockerfile`, explique por que a linha `COPY mix.exs mix.lock ./` aparece
+**antes** de `COPY lib lib`. O que aconteceria com o tempo de build se invertêssemos a ordem?
+
+**4. 🟡** Escreva um `.dockerignore` mínimo que evite copiar para a imagem: os artefatos de
+build do Elixir, as dependências baixadas, a pasta do Git e um arquivo de segredos `.env`.
+
+**5. 🔴** Um colega reclama que a imagem final dele tem 1,2 GB. Olhando o `Dockerfile` dele,
+você vê um **único** `FROM hexpm/elixir:...`, sem nenhum `AS builder` e sem um segundo `FROM`.
+Explique, em duas ou três frases, **por que** a imagem ficou tão grande e **como** o
+multi-stage resolveria o problema.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```bash
+mix phx.gen.release --docker
+```
+
+Ele cria, entre outros: `Dockerfile`, `.dockerignore` e os scripts de overlay do release
+(`rel/overlays/bin/server` e `rel/overlays/bin/migrate`).
+
+**2.**
+
+```bash
+docker run --rm -p 4000:4000 \
+  -e SECRET_KEY_BASE="$(mix phx.gen.secret)" \
+  loja
+```
+
+O `-p 4000:4000` mapeia a porta do contêiner para a máquina e o `-e` injeta o segredo em
+tempo de execução (a imagem nunca o carrega).
+
+**3.** Copiar `mix.exs`/`mix.lock` antes do código aproveita o **cache de camadas** do
+Docker: enquanto esses dois arquivos não mudam, a camada que roda `mix deps.get`/`mix
+deps.compile` é reaproveitada do cache. Se invertêssemos a ordem (copiando `lib/` antes),
+**qualquer** alteração no código invalidaria o cache das dependências, forçando o Docker a
+baixar e recompilar todas as deps a cada build — deixando-o muito mais lento.
+
+**4.**
+
+```bash
+# Artefatos de build do Elixir
+_build/
+*.ez
+
+# Dependências baixadas
+deps/
+
+# Git
+.git/
+
+# Segredos locais — nunca na imagem
+.env
+```
+
+**5.** A imagem ficou enorme porque, com um único `FROM`, **tudo** o que foi necessário para
+compilar — o compilador do Elixir, o Erlang com ferramentas de build, o Node/esbuild, as
+dependências e os artefatos intermediários — permaneceu na imagem final, junto com a aplicação.
+Nada disso é preciso para **executar** o release. O multi-stage resolve isso usando um estágio
+`AS builder` para compilar e gerar o release e, depois, um segundo `FROM` com uma imagem
+_slim_ que recebe **apenas o release** via `COPY --from=builder`. Tudo o que era de build fica
+para trás e a imagem final cai para dezenas de megabytes.
+
+</details>
+
+## 📎 Resumo
+
+- Conteinerizar um release significa embrulhá-lo numa imagem que roda igual em qualquer
+  ambiente, sem depender da sua máquina.
+- Um build **multi-stage** separa um **estágio de build** (compila deps, assets e gera o
+  release com `MIX_ENV=prod`) de um **estágio final** mínimo (uma imagem _slim_ que recebe só
+  o release via `COPY --from=builder`).
+- O resultado é uma imagem **pequena** — dezenas de MB em vez de mais de 1 GB —, porque o
+  compilador, o Node e as ferramentas de build **ficam para trás**.
+- `mix phx.gen.release --docker` gera um `Dockerfile` e um `.dockerignore` prontos; ainda
+  assim, vale entender cada linha para poder ajustá-los.
+- O `.dockerignore` mantém `_build`, `deps`, `.git` e **segredos** fora do contexto de build —
+  builds mais rápidos e nenhuma senha embarcada.
+- A imagem **não** carrega segredos: eles entram em **runtime**, com `docker run -e` ou
+  `--env-file`.
+
+## ➡️ Próximos passos
+
+A imagem está pronta e o contêiner sobe — mas, antes de servir o primeiro _request_, ainda
+falta uma peça crítica: aplicar as mudanças de esquema no banco de dados de forma segura, sem
+rodar `mix ecto.migrate` num ambiente que nem sequer tem o `mix` instalado.
+
+👉 [Migrations em produção](./migrations-em-producao)

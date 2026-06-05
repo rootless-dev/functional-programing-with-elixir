@@ -1,0 +1,500 @@
+---
+sidebar_position: 13
+title: "Deploy"
+description: "Levar o TaskFlow para produção: release, Docker, configuração em runtime e migrations."
+---
+
+# Deploy
+
+O TaskFlow está completo: autenticação, contextos, LiveView, API REST, GraphQL,
+jobs com Oban e observabilidade. Falta o último passo — e o mais real de todos:
+**colocar no ar**. Neste capítulo empacotamos o app como um **release OTP**, geramos
+um **Dockerfile** multi-stage, lemos a configuração do ambiente em **runtime** e rodamos
+as **migrations** no deploy. Nada de "roda na minha máquina": uma imagem que sobe em
+qualquer lugar.
+
+## 🎯 O que vamos construir
+
+- Um **release** do TaskFlow gerado com `mix phx.gen.release --docker`.
+- O `config/runtime.exs` lendo `SECRET_KEY_BASE`, `DATABASE_URL`, `PHX_HOST` e `PORT`
+  do ambiente — configuração que só é resolvida **quando o container sobe**.
+- O **Dockerfile** multi-stage que compila e empacota o release numa imagem enxuta.
+- O módulo `TaskFlow.Release` com `migrate/0`, para aplicar as migrations **sem o Mix**
+  dentro do container.
+- O **build** da imagem e o **start** do container passando as variáveis de ambiente.
+
+Aqui só montamos a **fatia de deploy** do TaskFlow. Os conceitos de release, configuração
+em runtime e operação em produção foram explicados no módulo de [Deploy e produção](/docs/deploy-producao);
+neste capítulo nós os aplicamos ao projeto real.
+
+## 📖 Por que um release (e não `mix phx.server`)?
+
+Em desenvolvimento você sobe o app com `mix phx.server`. Em produção isso é uma má ideia:
+o Mix é uma **ferramenta de build**, carrega dependências de desenvolvimento e recompila
+na hora. Um **release** é o pacote oficial do OTP para produção: ele junta o seu código já
+compilado, as dependências e **a própria máquina virtual do Erlang** em um diretório
+auto-contido, com scripts de start/stop e suporte a console remoto. Você não precisa de
+Elixir nem de Mix instalados no servidor — o release **carrega tudo dentro**.
+
+:::tip[Vindo de POO]
+Pense no release como o **JAR/WAR "fat"** do mundo Java — um artefato único que carrega o
+runtime junto — só que mais completo: ele empacota até a **BEAM** (a VM do Erlang) e vem
+com ferramentas de operação ao vivo (`remote`, `rpc`) que você usa para inspecionar um nó
+**em produção, em execução**, sem derrubá-lo. É o `java -jar app.jar` levado a sério.
+:::
+
+## 📖 Gerando o release com Docker
+
+O Phoenix tem um gerador que cria **tudo** o que falta para o deploy: o módulo de release,
+ajustes no `config/runtime.exs`, um `Dockerfile` e um `.dockerignore`. Na raiz do projeto
+`task_flow`, rode:
+
+```bash
+mix phx.gen.release --docker
+```
+
+A saída lista os arquivos criados:
+
+```bash
+* creating lib/task_flow/release.ex
+* creating rel/overlays/bin/migrate
+* creating rel/overlays/bin/migrate.bat
+* creating rel/overlays/bin/server
+* creating rel/overlays/bin/server.bat
+* creating Dockerfile
+* creating .dockerignore
+```
+
+Vamos percorrer cada peça que importa.
+
+## 📖 O módulo `TaskFlow.Release`: migrations sem Mix
+
+Dentro do container **não existe Mix** — então `mix ecto.migrate` não roda lá. O gerador
+cria o módulo `TaskFlow.Release`, que aplica as migrations chamando direto a API do
+`Ecto.Migrator`, a partir do release já compilado. Abra `lib/task_flow/release.ex`:
+
+```elixir
+# lib/task_flow/release.ex
+defmodule TaskFlow.Release do
+  @moduledoc """
+  Tarefas executadas dentro do release em produção (sem o Mix disponível).
+  """
+  @app :task_flow
+
+  @doc "Roda todas as migrations pendentes de cada repositório."
+  def migrate do
+    load_app()
+
+    for repo <- repos() do
+      {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :up, all: true))
+    end
+  end
+
+  @doc "Reverte migrations até a versão informada."
+  def rollback(repo, version) do
+    load_app()
+    {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :down, to: version))
+  end
+
+  defp repos do
+    Application.fetch_env!(@app, :ecto_repos)
+  end
+
+  defp load_app do
+    Application.load(@app)
+  end
+end
+```
+
+A peça central é `Ecto.Migrator.with_repo/2`: ela sobe o `TaskFlow.Repo` (o repositório
+que você usou o curso inteiro), aplica as migrations pendentes e desliga o repo de novo —
+tudo sem precisar do app web no ar. Você verá `repos/0` lendo `:ecto_repos` da config: é
+a mesma lista que aponta para `TaskFlow.Repo`.
+
+No deploy, você chama isso pelo **script** que o gerador colocou em `rel/overlays/bin/migrate`,
+que por baixo invoca:
+
+```bash
+bin/task_flow eval "TaskFlow.Release.migrate()"
+```
+
+O `eval` roda uma expressão Elixir **dentro do release**, sem subir o servidor web — perfeito
+para uma tarefa de migração antes de o app começar a aceitar requisições.
+
+## 📖 A árvore de supervisão final (todos os children, na ordem certa)
+
+Ao longo do projeto, cada capítulo **acrescentou** um processo à árvore de supervisão: o
+[setup](./setup-do-projeto) plugou o `Oban`, o [tempo real](./tempo-real-comentarios) somou o
+`TaskFlowWeb.Presence`, o [GraphQL](./api-graphql) ligou o `{Absinthe.Subscription, ...}`, e a
+[observabilidade](./observabilidade) adicionou os setups do OpenTelemetry no início do `start/2`.
+Como esses trechos apareceram em pedaços, vale fixar aqui a versão **final e completa** do
+`lib/task_flow/application.ex` — é esta a árvore que sobe em produção:
+
+```elixir
+# lib/task_flow/application.ex (versão final consolidada)
+defmodule TaskFlow.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    # Setups de observabilidade (OpenTelemetry) antes de subir os processos.
+    OpentelemetryPhoenix.setup(adapter: :phoenix_endpoint)
+    OpentelemetryEcto.setup([:task_flow, :repo])
+
+    children = [
+      # 1. Métricas e telemetria do app.
+      TaskFlowWeb.Telemetry,
+      # 2. Pool de conexões com o Postgres — quase tudo depende dele.
+      TaskFlow.Repo,
+      # 3. Migrations automáticas em ambientes que precisam (ex.: prod).
+      {Ecto.Migrator,
+       repos: Application.fetch_env!(:task_flow, :ecto_repos), skip: skip_migrations?()},
+      # 4. Descoberta de nós (clustering); :ignore quando não configurado.
+      {DNSCluster, query: Application.get_env(:task_flow, :dns_cluster_query) || :ignore},
+      # 5. Barramento de pub/sub do tempo real.
+      {Phoenix.PubSub, name: TaskFlow.PubSub},
+      # 6. Presence — depende do PubSub (vem DEPOIS dele).
+      TaskFlowWeb.Presence,
+      # 7. Jobs em background — depende do Repo.
+      {Oban, Application.fetch_env!(:task_flow, Oban)},
+      # 8. Endpoint web — sobe por ÚLTIMO, com tudo já no ar.
+      TaskFlowWeb.Endpoint,
+      # 9. Subscriptions do GraphQL — dependem do Endpoint (vêm DEPOIS dele).
+      {Absinthe.Subscription, TaskFlowWeb.Endpoint}
+    ]
+
+    opts = [strategy: :one_for_one, name: TaskFlow.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+
+  # ... config_change/3 gerado pelo Phoenix; skip_migrations?/0 do gerador de release ...
+end
+```
+
+A **ordem** é a parte que mais derruba boot em produção, e ela não é arbitrária:
+
+- `TaskFlow.Repo` antes de **`Oban`** e do `Ecto.Migrator` — os dois precisam do banco conectado.
+- `{Phoenix.PubSub, ...}` antes de **`TaskFlowWeb.Presence`** — a Presence é construída sobre o PubSub.
+- `TaskFlowWeb.Endpoint` antes de **`{Absinthe.Subscription, TaskFlowWeb.Endpoint}`** — as subscriptions
+  do GraphQL se apoiam no endpoint já no ar.
+- O **`Endpoint` por último** entre os "principais": só faz sentido aceitar requisições quando Repo,
+  PubSub, Presence e Oban já estão de pé.
+
+:::tip[Vindo de POO]
+Diferente de um framework OO onde "o que inicializa junto" fica espalhado por anotações
+(`@PostConstruct`, beans, schedulers registrados em cantos diferentes), aqui **toda** a
+inicialização está nesta lista, na ordem em que acontece. Quer saber o que o app sobe e em que
+sequência? Leia `children`. E o supervisor garante que, se um desses processos cair, ele volta —
+sem derrubar os irmãos (estratégia `:one_for_one`).
+:::
+
+## 📖 Configuração em runtime: `config/runtime.exs`
+
+Esta é a parte mais importante do deploy — e a que mais gera confusão para quem vem de POO.
+Há **dois momentos** de configuração em Elixir:
+
+- `config/config.exs`, `dev.exs`, `prod.exs` são lidos em **tempo de compilação**. O valor
+  fica "queimado" dentro do release.
+- `config/runtime.exs` é lido **toda vez que o release inicia** — ou seja, **dentro do
+  container, quando ele sobe**. É aqui que lemos segredos e endereços do ambiente.
+
+O gerador já preparou o bloco de produção do `config/runtime.exs`. O essencial dele lê quatro
+variáveis de ambiente — `DATABASE_URL`, `SECRET_KEY_BASE`, `PHX_HOST` e `PORT`:
+
+```elixir
+# config/runtime.exs (trecho de produção, gerado/ajustado)
+import Config
+
+if System.get_env("PHX_SERVER") do
+  config :task_flow, TaskFlowWeb.Endpoint, server: true
+end
+
+if config_env() == :prod do
+  database_url =
+    System.get_env("DATABASE_URL") ||
+      raise """
+      A variável de ambiente DATABASE_URL não está definida.
+      Exemplo: ecto://USER:PASS@HOST/DATABASE
+      """
+
+  config :task_flow, TaskFlow.Repo,
+    url: database_url,
+    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10")
+
+  secret_key_base =
+    System.get_env("SECRET_KEY_BASE") ||
+      raise """
+      A variável de ambiente SECRET_KEY_BASE não está definida.
+      Gere uma com: mix phx.gen.secret
+      """
+
+  host = System.get_env("PHX_HOST") || "example.com"
+  port = String.to_integer(System.get_env("PORT") || "4000")
+
+  config :task_flow, TaskFlowWeb.Endpoint,
+    url: [host: host, port: 443, scheme: "https"],
+    http: [
+      ip: {0, 0, 0, 0, 0, 0, 0, 0},
+      port: port
+    ],
+    secret_key_base: secret_key_base
+end
+```
+
+Quatro variáveis, quatro responsabilidades:
+
+- **`DATABASE_URL`** — a string de conexão completa do Postgres (`ecto://user:senha@host/banco`).
+  O `TaskFlow.Repo` se conecta a partir dela; sem ela, o boot **falha alto** com a mensagem do
+  `raise`. Falhar cedo é melhor que subir com um banco errado.
+- **`SECRET_KEY_BASE`** — a chave que assina sessões e cookies do `TaskFlowWeb.Endpoint`. Gere uma
+  com `mix phx.gen.secret` e **nunca** a versione no Git.
+- **`PHX_HOST`** — o domínio público (ex.: `taskflow.com.br`), usado para montar URLs absolutas
+  (links de e-mail de confirmação do `phx.gen.auth`, por exemplo).
+- **`PORT`** — a porta em que o servidor HTTP escuta dentro do container.
+
+Note o `PHX_SERVER` lá no topo: sem ele, o release sobe mas **não** liga o servidor web (útil para
+rodar só uma tarefa como `migrate`). O script `rel/overlays/bin/server` define `PHX_SERVER=true`
+para iniciar o app de fato.
+
+:::tip[Vindo de POO]
+Isso é o **doze-fatores** na prática: configuração mora no **ambiente**, não no artefato. A mesma
+imagem Docker sobe em staging e em produção — só mudam as variáveis. É o equivalente ao
+`application.properties` lido por `${ENV_VAR}` no Spring, ou às variáveis de ambiente do
+`Rails.application.credentials`. A diferença é o `config/runtime.exs` ser **código Elixir comum**:
+você pode `raise` se faltar um segredo, fazer `String.to_integer`, montar tuplas de IP — sem uma
+DSL de configuração à parte.
+:::
+
+## 📖 O Dockerfile multi-stage
+
+O `Dockerfile` gerado usa **multi-stage build**: um primeiro estágio (`builder`) com todo o
+ferramental para compilar o release, e um segundo estágio (`runner`) **enxuto**, que recebe só
+o release pronto. A imagem final não carrega Elixir, Mix nem código-fonte — só o artefato e a
+runtime. Menor superfície, menos peso, deploy mais rápido.
+
+```docker
+# Dockerfile (gerado por mix phx.gen.release --docker, resumido)
+
+# ----- Estágio 1: build -----
+ARG ELIXIR_VERSION=1.19.0
+ARG OTP_VERSION=27.0
+ARG DEBIAN_VERSION=bookworm-20240701-slim
+ARG BUILDER_IMAGE="hexpm/elixir:${ELIXIR_VERSION}-erlang-${OTP_VERSION}-debian-${DEBIAN_VERSION}"
+ARG RUNNER_IMAGE="debian:${DEBIAN_VERSION}"
+
+FROM ${BUILDER_IMAGE} as builder
+
+# Dependências de sistema necessárias para compilar
+RUN apt-get update -y && apt-get install -y build-essential git \
+    && apt-get clean && rm -f /var/lib/apt/lists/*_*
+
+WORKDIR /app
+
+# Instala os gerenciadores Hex e Rebar
+RUN mix local.hex --force && mix local.rebar --force
+
+# Compila em modo de produção
+ENV MIX_ENV="prod"
+
+# Baixa só as dependências de produção (cacheável)
+COPY mix.exs mix.lock ./
+RUN mix deps.get --only $MIX_ENV
+RUN mkdir config
+
+# Copia as configs de compilação antes do código (melhor cache de camadas)
+COPY config/config.exs config/${MIX_ENV}.exs config/
+RUN mix deps.compile
+
+COPY priv priv
+COPY lib lib
+COPY assets assets
+
+# Compila os assets do TaskFlow (Tailwind/esbuild) e o digest
+RUN mix assets.deploy
+RUN mix compile
+
+# Copia a config de runtime (lida quando o container sobe)
+COPY config/runtime.exs config/
+
+COPY rel rel
+RUN mix release
+
+# ----- Estágio 2: runtime -----
+FROM ${RUNNER_IMAGE}
+
+RUN apt-get update -y \
+    && apt-get install -y libstdc++6 openssl libncurses5 locales ca-certificates \
+    && apt-get clean && rm -f /var/lib/apt/lists/*_*
+
+# Define o locale (importante para datas/strings)
+RUN sed -i '/en_US.UTF-8/s/^# //g' /etc/locale.gen && locale-gen
+ENV LANG=en_US.UTF-8 LANGUAGE=en_US:en LC_ALL=en_US.UTF-8
+
+WORKDIR "/app"
+RUN chown nobody /app
+
+ENV MIX_ENV="prod"
+
+# Copia SÓ o release pronto do estágio de build
+COPY --from=builder --chown=nobody:root /app/_build/${MIX_ENV}/rel/task_flow ./
+
+USER nobody
+
+# Comando padrão: sobe o servidor (PHX_SERVER=true)
+CMD ["/app/bin/server"]
+```
+
+Os pontos que valem fixar:
+
+- **Dois `FROM`.** O estágio `builder` tem `build-essential`, Git, Hex e Rebar; o `runner` só tem
+  as bibliotecas de sistema mínimas. O `COPY --from=builder` traz **apenas** o diretório do release.
+- **Ordem das camadas é cache.** `mix.exs`/`mix.lock` e as configs entram **antes** do código-fonte,
+  então uma mudança em `lib/` não invalida o download de dependências. Builds repetidos ficam rápidos.
+- **`mix assets.deploy`** compila o CSS (Tailwind) e o JS (esbuild) do `TaskFlowWeb` e gera o
+  _digest_ dos arquivos estáticos — tudo embutido no release.
+- **`CMD ["/app/bin/server"]`** chama o script que define `PHX_SERVER=true` e inicia o
+  `TaskFlowWeb.Endpoint`. É o ponto de entrada do container.
+
+## 📖 Build e execução do container
+
+Com o `Dockerfile` no lugar, gere a imagem do TaskFlow:
+
+```bash
+docker build -t task_flow:latest .
+```
+
+O multi-stage faz o trabalho pesado: baixa deps, compila o código e os assets, monta o release e
+descarta tudo o que não vai para a imagem final. Ao terminar, você tem uma imagem `task_flow:latest`
+pronta para subir.
+
+Antes de rodar, gere um segredo para a `SECRET_KEY_BASE` (precisa do projeto, mas só uma vez):
+
+```bash
+mix phx.gen.secret
+# => kZP9...uma string longa de 64+ caracteres...
+```
+
+Agora rode o container passando as **variáveis de ambiente** que o `config/runtime.exs` espera.
+Supondo um Postgres acessível em `db.interno:5432` com banco `task_flow_prod`:
+
+```bash
+docker run -d --name task_flow \
+  -p 4000:4000 \
+  -e DATABASE_URL="ecto://postgres:postgres@db.interno/task_flow_prod" \
+  -e SECRET_KEY_BASE="kZP9...cole-aqui-o-segredo-gerado..." \
+  -e PHX_HOST="taskflow.com.br" \
+  -e PORT="4000" \
+  -e PHX_SERVER="true" \
+  task_flow:latest
+```
+
+Antes (ou logo após) o start, aplique as **migrations** chamando o script `migrate` **dentro** do
+container — é ele que invoca `TaskFlow.Release.migrate()`:
+
+```bash
+docker exec task_flow /app/bin/migrate
+```
+
+Se preferir um console Elixir conectado ao app **em execução** (para inspecionar estado, rodar uma
+query do `Projects`, etc.), o release expõe um remote shell:
+
+```bash
+docker exec -it task_flow /app/bin/task_flow remote
+```
+
+Pronto: o TaskFlow está no ar, lendo segredos do ambiente e com o banco migrado — a mesma imagem
+que você acabou de construir pode subir em qualquer servidor com Docker.
+
+## ⚠️ Armadilhas
+
+:::warning
+**Colocar configuração de produção em `config/prod.exs` em vez de `config/runtime.exs`.** O
+`prod.exs` é lido em **tempo de compilação** — o valor fica "queimado" na imagem. Se você puser a
+`SECRET_KEY_BASE` ali, ela vaza na imagem **e** não muda entre ambientes. Segredos e endereços
+(banco, host, porta) vão **sempre** no `runtime.exs`, lidos de variáveis de ambiente.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer de rodar as migrations.** O container sobe, mas a primeira requisição que toca o banco
+  estoura porque as tabelas não existem. Rode `bin/migrate` no deploy, **antes** de liberar tráfego.
+- **App sobe mas não atende.** Sem `PHX_SERVER=true` (ou sem chamar `bin/server`), o release inicia
+  mas **não** liga o servidor HTTP. Confira que o `CMD` é `bin/server` ou que `PHX_SERVER` está setado.
+- **`DATABASE_URL` com host errado dentro do container.** `localhost` dentro de um container aponta
+  para o **próprio** container, não para o seu Postgres. Use o nome do serviço/host real (ex.:
+  `db` no docker-compose) — não `localhost`.
+- **Versionar segredos no Git.** Nunca comite `SECRET_KEY_BASE` ou `DATABASE_URL`. Eles são
+  **runtime**, injetados pelo ambiente do deploy (variáveis, secrets do orquestrador), nunca no código.
+- **Imagem gigante por copiar `_build`/`deps` para dentro.** O `.dockerignore` gerado já exclui
+  `_build`, `deps`, `node_modules` e afins. Não o apague — ele é o que mantém o contexto de build leve.
+
+## 🧩 Desafios
+
+Estenda a infraestrutura de deploy do TaskFlow:
+
+1. **docker-compose com Postgres.** Escreva um `docker-compose.yml` com dois serviços: `db`
+   (imagem `postgres:16`, com volume para persistir os dados) e `app` (a imagem do TaskFlow).
+   Aponte o `DATABASE_URL` do `app` para o serviço `db` e use `depends_on` para o app só subir
+   depois do banco. Esqueleto para começar:
+
+   ```yaml
+   services:
+     db:
+       image: postgres:16
+       environment:
+         POSTGRES_PASSWORD: postgres
+         POSTGRES_DB: task_flow_prod
+       volumes:
+         - pgdata:/var/lib/postgresql/data
+     app:
+       build: .
+       depends_on:
+         - db
+       environment:
+         DATABASE_URL: "ecto://postgres:postgres@db/task_flow_prod"
+         SECRET_KEY_BASE: "cole-um-segredo-aqui"
+         PHX_HOST: "localhost"
+         PORT: "4000"
+         PHX_SERVER: "true"
+       ports:
+         - "4000:4000"
+
+   volumes:
+     pgdata:
+   ```
+
+   Depois pense: como rodar `bin/migrate` automaticamente antes do app aceitar tráfego? (Dica:
+   um serviço `migrate` separado, ou um `entrypoint` que migra e depois chama `bin/server`.)
+
+2. **Health check.** Adicione uma rota simples `GET /health` no `TaskFlowWeb.Router` (pipeline
+   `:api`) que devolve `200` com `%{status: "ok"}`, e configure um `HEALTHCHECK` no Dockerfile (ou
+   no compose) que faça `curl` nela. Como bônus, faça o health check **também** checar o banco com
+   um `Ecto.Adapters.SQL.query(TaskFlow.Repo, "SELECT 1")`.
+
+3. **Pool e logs em produção.** Exponha `POOL_SIZE` como variável de ambiente (já há um gancho no
+   `runtime.exs`) e ajuste o nível de log de produção para `:info`. Experimente subir o pool e
+   observar o reflexo no [LiveDashboard](/docs/observabilidade) que você montou no capítulo
+   de observabilidade.
+
+## 📎 Resumo
+
+- Em produção, empacotamos o TaskFlow como um **release OTP** — auto-contido, com a BEAM embutida —
+  gerado por `mix phx.gen.release --docker`. Nada de `mix phx.server` no servidor.
+- O módulo **`TaskFlow.Release`** roda as migrations **sem o Mix**, via `Ecto.Migrator.with_repo/2`,
+  chamado pelo script `bin/migrate` (`bin/task_flow eval "TaskFlow.Release.migrate()"`).
+- O **`config/runtime.exs`** lê `DATABASE_URL`, `SECRET_KEY_BASE`, `PHX_HOST` e `PORT` do ambiente
+  **quando o container sobe** — segredos fora do código, falhando alto se faltarem.
+- O **Dockerfile multi-stage** compila no estágio `builder` (com Hex, Rebar, assets) e copia **só**
+  o release para um estágio `runner` enxuto; o `CMD` é `bin/server`.
+- Subimos com `docker build` + `docker run` passando as variáveis de ambiente, e aplicamos as
+  migrations com `docker exec ... /app/bin/migrate`.
+
+## ➡️ Próximos passos
+
+O TaskFlow saiu do `localhost` e foi para o ar: empacotado, configurado por ambiente e com o banco
+migrado. Esse era o último elo do projeto final — da modelagem do domínio até a imagem rodando em
+produção. No próximo capítulo, fechamos a jornada: revisitamos o que construímos, conectamos cada
+peça aos módulos que a ensinaram e apontamos os caminhos para você levar o TaskFlow (e o que aprendeu)
+adiante.
+
+👉 [Conclusão](./conclusao)

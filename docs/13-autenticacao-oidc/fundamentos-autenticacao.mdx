@@ -1,0 +1,442 @@
+---
+sidebar_position: 2
+title: "Fundamentos de autenticação"
+description: "Autenticação vs autorização, sessões vs tokens e por que (e como) fazer hashing de senhas."
+---
+
+# Fundamentos de autenticação
+
+Antes de gerar telas de login com geradores ou plugar um provedor OIDC, vale parar e
+entender **o que** estamos realmente resolvendo. Autenticação é uma daquelas áreas em que
+um detalhe mal compreendido vira uma falha de segurança séria. A boa notícia: os conceitos
+centrais são poucos e, quando ficam claros, todo o resto (geradores, tokens, OAuth) passa a
+fazer sentido. Vamos com calma.
+
+## 🎯 O que você vai aprender
+
+- A diferença entre **autenticação** (quem você é) e **autorização** (o que você pode fazer).
+- Como o servidor "lembra" que você fez login: **sessões** (cookie + estado no servidor) vs
+  **tokens** (_stateless_, enviados a cada requisição).
+- Por que **nunca** se armazena senha em texto puro, e o que é fazer **hashing** com salt.
+- Por que algoritmos como **bcrypt** e **argon2** são **lentos de propósito** — e como usar
+  `bcrypt_elixir` (e o `argon2_elixir`, de interface idêntica) na prática.
+- Onde **CSRF** e **HTTPS** entram nessa história.
+
+## 📖 Autenticação ≠ autorização
+
+São duas perguntas diferentes, e confundi-las é a origem de muitos bugs de segurança.
+
+- **Autenticação** (_authentication_, ou **authn**) responde: **"quem é você?"**. É o login.
+  O usuário prova sua identidade — geralmente com email e senha, ou via um provedor externo.
+- **Autorização** (_authorization_, ou **authz**) responde: **"o que você tem permissão de
+  fazer?"**. Já sabemos quem é o usuário; agora decidimos se ele pode acessar **aquele**
+  recurso ou executar **aquela** ação.
+
+Uma analogia: a autenticação é o porteiro do prédio conferindo seu documento na entrada. A
+autorização é o cartão que libera só os andares aos quais você tem acesso. Você pode estar
+**autenticado** (entrou no prédio) e ainda assim **não autorizado** a abrir a sala do
+servidor.
+
+```elixir
+# Pseudo-fluxo conceitual de uma requisição protegida.
+
+# 1. AUTENTICAÇÃO: quem é você?
+#    O servidor identifica o usuário a partir do cookie/token da requisição.
+usuario = identificar_usuario(conn)
+
+# 2. AUTORIZAÇÃO: você pode fazer isto?
+#    Já temos o usuário; agora checamos a permissão para a ação específica.
+case pode?(usuario, :deletar, post) do
+  true -> deletar(post)
+  false -> {:error, :forbidden}   # autenticado, mas sem permissão
+end
+```
+
+Repare na ordem: **primeiro** autentica, **depois** autoriza. Não dá para decidir o que
+alguém pode fazer sem antes saber **quem** é esse alguém.
+
+:::tip[Vindo de POO]
+Se você vem de **Spring Security** (Java) ou **ASP.NET Identity** (C#), já viu essa divisão.
+No Spring, a autenticação produz um `Authentication`/`Principal` (quem é você) e a
+autorização aparece como `@PreAuthorize("hasRole('ADMIN')")` ou regras de `HttpSecurity` (o
+que você pode). No ASP.NET, `[Authorize]` exige login e `[Authorize(Roles = "Admin")]` ou
+_policies_ tratam a permissão.
+
+Em Phoenix não há um framework "tudo-em-um" equivalente embutido: você compõe a coisa com
+**plugs** (para autenticação, normalmente gerados pelo `phx.gen.auth`) e funções/políticas
+de autorização que você escreve ou traz de uma lib (como o `Bodyguard`). É mais explícito e
+menos "mágico" — bem ao estilo Elixir.
+:::
+
+## 📖 Como o servidor lembra que você logou: sessões vs tokens
+
+HTTP é **sem estado** (_stateless_): cada requisição chega "limpa", sem memória da anterior.
+Então, depois que o usuário faz login, como a **próxima** requisição sabe que é ele? Existem
+duas grandes estratégias.
+
+### Sessões: estado no servidor + cookie
+
+Na abordagem de **sessão**, depois do login o servidor cria um registro de sessão e devolve
+ao navegador um **cookie** com um identificador opaco. A cada requisição, o navegador reenvia
+esse cookie automaticamente, e o servidor usa o identificador para encontrar **quem** é o
+usuário.
+
+```elixir
+# No login, guardamos algo que identifica o usuário na sessão.
+# Em Phoenix, a sessão é assinada (e opcionalmente criptografada) num cookie.
+conn = put_session(conn, :user_id, usuario.id)
+
+# Em requisições seguintes, lemos de volta para reidentificar o usuário.
+user_id = get_session(conn, :user_id)
+```
+
+O ponto-chave: o **estado do login vive do lado do servidor** (ou em um cookie assinado, que
+o servidor valida). O cookie em si é só uma "chave" que aponta para esse estado.
+
+- ✅ **Revogação imediata**: para deslogar alguém, o servidor descarta a sessão. Pronto.
+- ✅ Cookie é manipulado **automaticamente** pelo navegador.
+- ⚠️ Exige que o servidor (ou um store compartilhado, como o banco) guarde/valide o estado.
+
+### Tokens: estado no cliente, enviado a cada request
+
+Na abordagem de **token**, o servidor entrega ao cliente um **token** (uma string assinada,
+muitas vezes um **JWT**) que **carrega** as informações de identidade. O cliente guarda esse
+token e o envia em **cada** requisição, geralmente no cabeçalho `Authorization`.
+
+```bash
+# O cliente envia o token a cada requisição, no cabeçalho Authorization.
+curl https://api.exemplo.com/me \
+  -H "Authorization: Bearer eyJhbGciOi... (token assinado aqui)"
+```
+
+Como o token é **assinado**, o servidor confia nele só validando a assinatura — sem
+necessariamente guardar estado por usuário. Por isso dizemos que é **stateless**.
+
+- ✅ Ótimo para **APIs** e clientes que não são navegadores (apps mobile, outro serviço).
+- ✅ Escala bem: qualquer instância valida o token sem consultar um store central.
+- ⚠️ **Revogação é difícil**: um token assinado e válido vale até expirar. Para revogar antes
+  da hora, você precisa de uma _denylist_ (e aí... volta a ter estado no servidor).
+- ⚠️ Onde guardar o token no navegador é delicado (`localStorage` fica exposto a XSS).
+
+### Qual usar?
+
+Para um app web tradicional renderizado no servidor (o caso do Phoenix com LiveView e
+controllers), **sessões com cookies assinados são o padrão** — é o que o `phx.gen.auth`
+gera, e funciona muito bem. **Tokens** brilham quando você expõe uma **API** consumida por
+clientes que não compartilham cookie com o servidor. Muitos sistemas usam os **dois**: sessão
+para o site, token para a API.
+
+:::note
+Não é "sessão é antiga, token é moderno". São **trade-offs** diferentes. Sessão troca
+escalabilidade por revogação simples; token troca revogação simples por escalabilidade e
+independência de store. Escolha pela necessidade, não pela moda.
+:::
+
+## 📖 Senhas: por que nunca guardar texto puro
+
+Aqui está a regra mais importante desta lição: **você nunca armazena a senha do usuário em
+texto puro**. Se o seu banco vazar — e bancos vazam — todas as senhas estariam expostas de
+imediato. Pior: como muita gente reusa senha, você teria comprometido as contas dessas
+pessoas em **outros** serviços também.
+
+A solução é **hashing**. Em vez da senha, você guarda o **hash** dela: o resultado de uma
+função de mão única que transforma a senha em uma string da qual **não dá para voltar** à
+original.
+
+```text
+senha do usuário ──hash──► "$2b$12$Q9...kZ"   (isto é o que vai pro banco)
+                  ▲
+                  └── função de mão única: fácil de calcular,
+                      inviável de reverter
+```
+
+No **login**, você não compara senhas: você aplica o hash na senha digitada e compara o
+**hash** resultante com o hash guardado. Se baterem, a senha está correta. O servidor nunca
+precisa conhecer a senha em texto puro depois do cadastro.
+
+### Salt: por que dois hashes da mesma senha devem ser diferentes
+
+Se você simplesmente passar a senha por uma função de hash, duas pessoas com a **mesma** senha
+teriam o **mesmo** hash — e atacantes poderiam usar tabelas pré-calculadas (_rainbow tables_)
+para reverter hashes comuns rapidinho.
+
+A defesa é o **salt**: um valor **aleatório** gerado para cada senha e misturado a ela antes
+do hash. Assim, a mesma senha vira hashes diferentes para usuários diferentes, e tabelas
+pré-calculadas deixam de funcionar. O salt **não é segredo** — ele fica guardado junto do
+hash (nos formatos do bcrypt/argon2, o salt já vem **embutido** na própria string do hash).
+
+### Lento de propósito: bcrypt e argon2
+
+Funções de hash "comuns" e rápidas (como SHA-256) são ótimas para integridade de arquivos,
+mas **péssimas** para senhas — justamente por serem rápidas. Se um atacante consegue testar
+bilhões de hashes por segundo, senhas fracas caem em segundos.
+
+Por isso usamos algoritmos **propositalmente lentos** e ajustáveis, como **bcrypt** e
+**argon2**. Eles têm um parâmetro de **custo** (o _cost factor_): você o calibra para que
+**um** hash leve uma fração de segundo no seu servidor. Para o login legítimo, esse atraso é
+imperceptível; para um atacante tentando bilhões de combinações, ele vira uma muralha. E,
+conforme o hardware fica mais rápido com os anos, você **aumenta o custo** para acompanhar.
+
+:::tip[Vindo de POO]
+Esse é exatamente o trabalho do `PasswordEncoder` do **Spring Security** (com
+`BCryptPasswordEncoder`) ou do `PasswordHasher` do **ASP.NET Identity**. O conceito é idêntico:
+salt por senha, algoritmo lento e ajustável, comparação por hash. A diferença é que, em
+Elixir/Phoenix, você pluga uma lib pequena e explícita (`bcrypt_elixir` ou `argon2_elixir`) e
+o `phx.gen.auth` já cuida da integração — não há um "Identity" gigante por trás.
+:::
+
+### Na prática: `bcrypt_elixir`
+
+No mundo Elixir, a biblioteca mais usada para isso é a **`Bcrypt`** (pacote `bcrypt_elixir`).
+Há também `argon2_elixir` (Argon2) e `pbkdf2_elixir`, com a mesma interface — são
+intercambiáveis. O `phx.gen.auth` adiciona o `bcrypt_elixir` por padrão.
+
+Adicione a dependência no `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    # ... outras deps
+    {:bcrypt_elixir, "~> 3.0"}
+  ]
+end
+```
+
+Instale com `mix deps.get` no terminal:
+
+```bash
+mix deps.get
+```
+
+O uso é direto. Para **gerar** o hash no cadastro e **verificar** no login:
+
+```elixir
+# 1. No CADASTRO: gere o hash da senha digitada.
+#    O salt aleatório é gerado e embutido automaticamente no resultado.
+hash = Bcrypt.hash_pwd_salt("senha-super-secreta")
+# hash => "$2b$12$Q9...kZ"  (é ISTO que vai para o banco, nunca a senha)
+
+# 2. No LOGIN: verifique a senha digitada contra o hash guardado.
+Bcrypt.verify_pass("senha-super-secreta", hash)  # => true
+Bcrypt.verify_pass("chute-errado", hash)          # => false
+```
+
+Há um detalhe sutil de segurança que a lib resolve para você. Se o usuário **não existe**,
+um código ingênuo retornaria mais rápido (pois nem chegaria a verificar a senha), e isso
+revelaria a um atacante **quais emails têm conta** — um ataque de _timing_. Por isso, quando
+o usuário não é encontrado, chamamos uma verificação "no vazio" para gastar o **mesmo** tempo:
+
+```elixir
+def autenticar(email, senha) do
+  case Repo.get_by(Usuario, email: email) do
+    nil ->
+      # Usuário não existe: gaste o mesmo tempo de um hash real
+      # para não vazar, pelo tempo de resposta, se o email tem conta.
+      Bcrypt.no_user_verify()
+      {:error, :credenciais_invalidas}
+
+    usuario ->
+      if Bcrypt.verify_pass(senha, usuario.senha_hash) do
+        {:ok, usuario}
+      else
+        {:error, :credenciais_invalidas}
+      end
+  end
+end
+```
+
+Repare também que devolvemos **a mesma** mensagem de erro (`:credenciais_invalidas`) tanto
+para email inexistente quanto para senha errada. Nunca diga "esse email não existe" ou "senha
+incorreta" separadamente — isso entrega informação ao atacante.
+
+:::note
+Você raramente vai escrever esse fluxo na mão. O `phx.gen.auth` (próxima lição) gera tudo
+isso — `hash_pwd_salt`, `no_user_verify`, comparação em tempo constante e mensagens genéricas
+— já corretamente. O objetivo aqui é você **entender** o que aquele código gerado está
+fazendo, e por quê.
+:::
+
+### E o argon2? A mesma interface, outra escolha
+
+Dissemos que `bcrypt_elixir` e `argon2_elixir` são **intercambiáveis** — e isso é literal: a
+interface é **idêntica**, só muda o módulo. Para usar o **Argon2**, troque a dependência por
+`{:argon2_elixir, "~> 4.0"}` e use as mesmas três funções, agora no módulo `Argon2`:
+
+```elixir
+# Gerar o hash no cadastro (salt aleatório embutido, igual ao bcrypt)
+hash = Argon2.hash_pwd_salt("senha-super-secreta")
+
+# Verificar no login
+Argon2.verify_pass("senha-super-secreta", hash)  # => true
+
+# Gastar o mesmo tempo quando o usuário não existe (anti-timing)
+Argon2.no_user_verify()
+```
+
+Como o nome das funções é o mesmo (`hash_pwd_salt/1`, `verify_pass/2`, `no_user_verify/0`),
+trocar de algoritmo é praticamente substituir `Bcrypt` por `Argon2` no código.
+
+:::note[Bcrypt ou Argon2?]
+Os dois são ótimos e lentos de propósito. O **Argon2** (vencedor da _Password Hashing
+Competition_ de 2015) é o mais recomendado hoje para projetos novos: além do custo de **tempo**,
+ele tem um custo de **memória** ajustável, o que o torna mais resistente a ataques com **GPU/ASIC**
+(hardware que paraleliza muito o cálculo mas tem memória limitada). O **bcrypt** continua seguro,
+é mais antigo, mais testado em batalha e é o **padrão do `phx.gen.auth`** — por isso usamos ele no
+curso. Se você está começando do zero e quer o estado da arte, prefira o **Argon2**.
+:::
+
+## 📖 Dois cuidados que andam junto: CSRF e HTTPS
+
+Hashing protege as senhas **guardadas**. Mas há dois cuidados que protegem a sessão **em
+trânsito** e em uso — e o Phoenix já te ajuda com ambos.
+
+- **HTTPS** (TLS): criptografa a conexão entre navegador e servidor. Sem ele, um cookie de
+  sessão ou um token trafegam em texto puro e podem ser **interceptados** em uma rede pública.
+  Em produção, **HTTPS não é opcional**. Marque os cookies como `secure` (só trafegam por
+  HTTPS) e `http_only` (inacessíveis ao JavaScript, mitigando XSS).
+- **CSRF** (_Cross-Site Request Forgery_): um site malicioso induz o **seu** navegador a
+  enviar uma requisição autenticada ao seu app, aproveitando o cookie de sessão que vai junto
+  automaticamente. A defesa clássica é o **token CSRF**: um valor que o servidor injeta no
+  formulário e revalida no envio. O Phoenix já traz o plug `protect_from_forgery` no pipeline
+  `:browser`, e os formulários gerados incluem o token automaticamente.
+
+```elixir
+# router.ex — o pipeline :browser do Phoenix já inclui a proteção CSRF.
+pipeline :browser do
+  plug :accepts, ["html"]
+  plug :fetch_session
+  plug :fetch_live_flash
+  plug :put_root_layout, html: {MeuAppWeb.Layouts, :root}
+  plug :protect_from_forgery   # <- defesa CSRF, já vem aqui
+  plug :put_secure_browser_headers
+end
+```
+
+Note que a proteção CSRF é uma preocupação de **sessões com cookie** (porque o cookie viaja
+sozinho). APIs baseadas em **token** no cabeçalho `Authorization` normalmente não sofrem CSRF
+do mesmo jeito, já que o token **não** é enviado automaticamente pelo navegador — quem o
+manda é o seu código cliente.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Guardar senha em texto puro (ou "criptografada" reversível).** É o erro mais grave. Senha
+**não** se criptografa (algo reversível); senha se faz **hash** (mão única) com salt e um
+algoritmo lento. Se em algum lugar do seu sistema é possível **recuperar** a senha original,
+está errado.
+:::
+
+Outros tropeços frequentes:
+
+- **Inventar o próprio esquema de hash.** "Vou dar dois SHA-256 e adicionar um tempero meu."
+  Não. Use uma lib testada e revisada (`bcrypt_elixir`, `argon2_elixir`). Criptografia caseira
+  é onde os bugs se escondem.
+- **Usar hash rápido (MD5/SHA) para senha.** Ser rápido é exatamente o problema: facilita o
+  ataque de força bruta. Senha pede algoritmo **lento e ajustável** de propósito.
+- **Confundir authn com authz.** "O usuário está logado, então pode editar este post." Não
+  necessariamente! Estar **autenticado** não implica estar **autorizado** para **aquela**
+  ação. São verificações separadas.
+- **Mensagens de erro reveladoras.** "Email não cadastrado" vs "senha incorreta" entrega ao
+  atacante quais emails existem. Use uma mensagem **genérica** e gaste tempo constante (com
+  `no_user_verify`) para o caso de usuário inexistente.
+- **Esquecer HTTPS em produção.** Sem TLS, o cookie de sessão ou o token podem ser
+  interceptados, e todo o cuidado com hashing não adianta.
+
+## ✏️ Exercícios
+
+Estes exercícios são **conceituais** — pense na resposta (ou rascunhe em papel) **antes** de
+abrir a solução.
+
+**1. 🟢** Classifique cada situação como **autenticação** ou **autorização**:
+(a) o usuário digita email e senha para entrar; (b) o sistema verifica se o usuário pode
+acessar o painel de administração; (c) um app mobile envia um token no cabeçalho
+`Authorization`; (d) o sistema decide que um usuário comum **não** pode deletar a conta de
+outro.
+
+**2. 🟢** Um colega sugere: "para ir mais rápido no login, vamos guardar a senha com SHA-256,
+que é super veloz". Aponte **dois** problemas dessa ideia e diga o que usar no lugar.
+
+**3. 🟡** Explique, com suas palavras, **por que** dois usuários com a senha `"123456"`
+devem ter hashes **diferentes** no banco, e **qual** mecanismo garante isso. O salt precisa
+ser secreto?
+
+**4. 🟡** Você está construindo (a) um site web renderizado no servidor com Phoenix e (b) uma
+API pública consumida por um app mobile. Para cada um, escolha entre **sessão com cookie** e
+**token** e justifique em uma frase. Em qual dos dois o **CSRF** é uma preocupação direta?
+
+**5. 🔴** No fluxo de `autenticar/2`, por que chamamos `Bcrypt.no_user_verify()` quando o
+email **não** existe, em vez de simplesmente retornar o erro na hora? Que tipo de ataque isso
+mitiga? E por que a mensagem de erro deve ser a **mesma** para "email inexistente" e "senha
+errada"?
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+- (a) **Autenticação** — provar quem você é (login).
+- (b) **Autorização** — decidir se você pode acessar aquele recurso.
+- (c) **Autenticação** — o token identifica **quem** está fazendo a requisição.
+- (d) **Autorização** — é uma decisão de **permissão** sobre uma ação.
+
+**2.**
+
+Problemas: (1) SHA-256 é **rápido**, o que facilita ataques de força bruta — para senhas,
+queremos algo **lento de propósito**; (2) sem salt por senha, hashes iguais para senhas
+iguais ficam vulneráveis a _rainbow tables_. No lugar, use **bcrypt** ou **argon2** (via
+`bcrypt_elixir`/`argon2_elixir`), que já trazem salt automático e custo ajustável.
+
+**3.**
+
+Devem ser diferentes para que vazar o banco **não** revele de imediato que duas pessoas têm
+a mesma senha, e para inutilizar tabelas pré-calculadas (_rainbow tables_). O mecanismo é o
+**salt**: um valor aleatório, gerado **por senha**, misturado à senha antes do hash. O salt
+**não** precisa ser secreto — ele é guardado junto do hash (nos formatos bcrypt/argon2, vem
+embutido na própria string do hash).
+
+**4.**
+
+- (a) **Site web com Phoenix** → **sessão com cookie assinado**: o navegador compartilha
+  cookie com o servidor, e é o padrão do `phx.gen.auth`.
+- (b) **API para app mobile** → **token** (ex.: no cabeçalho `Authorization`): o cliente não é
+  um navegador compartilhando cookie, e o token é _stateless_ e escala bem.
+
+O **CSRF** é preocupação direta no caso (a), porque o cookie de sessão é enviado
+**automaticamente** pelo navegador. No caso (b), o token não viaja sozinho — quem o envia é o
+código do app —, então o vetor clássico de CSRF não se aplica do mesmo modo.
+
+**5.**
+
+Se o usuário **não** existe e retornássemos o erro imediatamente, a resposta para um email
+sem conta seria **mais rápida** do que para um email com conta (que ainda passa pelo hash).
+Medindo esse tempo, um atacante descobriria **quais emails têm conta** — um ataque de
+**timing**. Chamar `no_user_verify()` gasta aproximadamente o **mesmo** tempo de um hash real,
+escondendo a diferença. Pela mesma razão, a mensagem de erro deve ser **idêntica** nos dois
+casos: dizer "email não cadastrado" entregaria, pelo conteúdo, a informação que o tempo
+constante tentou esconder.
+
+</details>
+
+## 📎 Resumo
+
+- **Autenticação** (quem você é) e **autorização** (o que você pode fazer) são perguntas
+  **diferentes**; autentica-se primeiro, autoriza-se depois.
+- **Sessões** guardam o estado do login no servidor e usam um **cookie** assinado; **tokens**
+  são _stateless_ e enviados a cada requisição. Sessão facilita **revogação**; token facilita
+  **escala**.
+- Senha **nunca** vai em texto puro: guarda-se o **hash** (mão única) com **salt** por senha.
+- **bcrypt**/**argon2** são **lentos de propósito** e têm **custo ajustável** — isso é o que
+  protege contra força bruta. Em Elixir, `bcrypt_elixir` e `argon2_elixir` têm a **mesma
+  interface** (`hash_pwd_salt/1`, `verify_pass/2`, `no_user_verify/0`): trocar é só mudar o
+  módulo (`Bcrypt` ↔ `Argon2`). O Argon2 resiste melhor a GPU/ASIC; o bcrypt é o padrão do
+  `phx.gen.auth`.
+- **HTTPS** protege os dados em trânsito e **CSRF** protege sessões com cookie — o Phoenix já
+  traz `protect_from_forgery` e cookies seguros por padrão.
+
+## ➡️ Próximos passos
+
+Agora que os conceitos estão firmes, você vai ver que **não precisa** escrever esse fluxo na
+mão: o Phoenix gera autenticação completa — cadastro, login por sessão, hashing com bcrypt,
+confirmação por email e mais — com um único gerador. É hora de colocar tudo em prática.
+
+👉 [Autenticação pronta com phx.gen.auth](./phx-gen-auth)

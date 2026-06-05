@@ -1,0 +1,532 @@
+---
+sidebar_position: 12
+title: "Observabilidade"
+description: "Dar visibilidade ao TaskFlow: métricas customizadas, LiveDashboard, logs estruturados e tracing."
+---
+
+# Observabilidade
+
+O TaskFlow já faz muita coisa: tem domínio, três portas de API, tempo real e jobs em
+background. Mas, em produção, **funcionar não basta — você precisa enxergar**. Quantas
+tarefas estão sendo criadas por minuto? A mutation `:update_task_status` está lenta? Aquele
+erro às 3 da manhã veio de qual usuário, em qual projeto?
+
+Neste capítulo a gente para de adicionar features e dá **olhos** ao TaskFlow. Nada de teoria
+nova solta: toda a base — Telemetry, eventos, métricas, logs e tracing — você já viu no
+módulo de [observabilidade](/docs/observabilidade). Aqui a gente **liga** essas peças ao app
+que estamos construindo.
+
+## 🎯 O que vamos construir
+
+- Uma **métrica customizada** no `TaskFlowWeb.Telemetry`: um contador de **tarefas criadas**,
+  alimentado por um evento `:telemetry` emitido de dentro de `Projects.create_task/2`.
+- O **LiveDashboard** habilitado e **protegido** por autenticação, para visualizar métricas,
+  processos, ETS, requisições e o próprio Ecto em tempo real.
+- **Logs estruturados** com metadados (`request_id`, `user_id`, `project_id`) nos pontos-chave
+  do TaskFlow, para que cada linha de log conte de **quem** e de **onde** ela veio.
+- Um **span de tracing** OpenTelemetry (conceitual) numa operação importante — a criação de
+  tarefa — para acompanhar a requisição de ponta a ponta.
+
+A peça central continua sendo o **contexto** `TaskFlow.Projects`. Assim como o LiveView, a API
+REST e o GraphQL chamam as mesmas funções dele, agora **a instrumentação também vive ali**:
+emitimos o evento de telemetria no domínio, e quem consome (o dashboard, um exportador, um
+log) não precisa saber por qual porta a tarefa entrou.
+
+```
+create_task/2 (contexto)
+      │
+      ├──> :telemetry.execute([:task_flow, :task, :created], ...)
+      │              │
+      │              ├──> TaskFlowWeb.Telemetry  (contador → LiveDashboard)
+      │              └──> handler de log estruturado / exportador OTel
+      │
+      └──> {:ok, %Task{}}
+```
+
+## 📖 Emitindo um evento de telemetria no domínio
+
+Telemetry é só uma convenção: você **executa** um evento (um nome, medições e metadados) e
+quem se inscreveu reage. O domínio não conhece o LiveDashboard nem o exportador — ele apenas
+anuncia "uma tarefa foi criada". Vamos instrumentar `create_task/2` no contexto
+`TaskFlow.Projects`.
+
+No módulo de [observabilidade](/docs/observabilidade) você viu a anatomia de um evento:
+`[:app, :contexto, :acao]`, um mapa de **medições** (números) e um mapa de **metadados**
+(dados de contexto). Aqui o evento é `[:task_flow, :task, :created]`:
+
+```elixir
+# lib/task_flow/projects.ex (trecho)
+
+@doc "Cria uma tarefa dentro de um projeto, emitindo telemetria em caso de sucesso."
+def create_task(%Project{} = project, attrs) do
+  result =
+    %Task{}
+    |> Task.changeset(attrs)
+    |> Ecto.Changeset.put_assoc(:project, project)
+    |> Repo.insert()
+
+  with {:ok, task} <- result do
+    :telemetry.execute(
+      [:task_flow, :task, :created],
+      %{count: 1},
+      %{task_id: task.id, project_id: project.id, status: task.status}
+    )
+  end
+
+  result
+end
+```
+
+Repare em três decisões:
+
+- **Só emitimos no sucesso.** O `with {:ok, task} <- result` garante que o evento sai apenas
+  quando o `Repo.insert/1` deu certo. Em caso de erro de changeset, nada é contado.
+- **O `result` original é devolvido intacto.** O `with` aqui é só um efeito colateral (a
+  telemetria); a função continua retornando a mesma tupla `{:ok, task}` ou `{:error, changeset}`
+  que o resto do TaskFlow já espera. Nenhuma porta web quebra.
+- **Medições x metadados.** `%{count: 1}` é a **medição** (o número que viramos métrica);
+  `%{task_id: ..., project_id: ..., status: ...}` é **contexto** — útil para logs e tracing, mas
+  que não vira um número agregado por si só.
+
+:::tip[Vindo de POO]
+Em Java, instrumentar costuma significar **injetar** um `MeterRegistry` (Micrometer) ou um
+contador do Prometheus na sua classe de serviço e chamar `counter.increment()`. O serviço passa
+a **depender** da biblioteca de métricas. Em Elixir, `:telemetry.execute/3` é uma chamada
+**desacoplada**: o domínio só dispara um evento nomeado e segue a vida. Quem decide o que fazer
+com ele (contar, logar, exportar para o OpenTelemetry) é configurado **em outro lugar**, sem o
+contexto saber. É a mesma ideia do PubSub que você usou no board: **publique o fato, deixe os
+interessados reagirem**.
+:::
+
+## 📖 A métrica customizada no `TaskFlowWeb.Telemetry`
+
+O Phoenix já gera um módulo `TaskFlowWeb.Telemetry`. Ele tem duas funções importantes: a
+`metrics/0`, que **declara** quais métricas o app expõe (consumidas pelo LiveDashboard e por
+qualquer exportador), e a `periodic_measurements/0`, para medições agendadas. Vamos adicionar
+**nossa** métrica à lista existente.
+
+```elixir
+# lib/task_flow_web/telemetry.ex (trecho)
+defmodule TaskFlowWeb.Telemetry do
+  use Supervisor
+  import Telemetry.Metrics
+
+  # ... start_link/1 e init/1 gerados pelo Phoenix ...
+
+  def metrics do
+    [
+      # === Métrica customizada do TaskFlow ===
+      counter("task_flow.task.created.count",
+        description: "Total de tarefas criadas no TaskFlow",
+        tags: [:status]
+      ),
+
+      # === Métricas geradas pelo Phoenix (mantidas) ===
+      summary("phoenix.endpoint.stop.duration",
+        unit: {:native, :millisecond}
+      ),
+      summary("phoenix.router_dispatch.stop.duration",
+        tags: [:route],
+        unit: {:native, :millisecond}
+      ),
+
+      # Database Metrics
+      summary("task_flow.repo.query.total_time",
+        unit: {:native, :millisecond},
+        description: "Tempo total da query (fila + execução + decode)"
+      ),
+      summary("task_flow.repo.query.query_time",
+        unit: {:native, :millisecond}
+      ),
+
+      # VM Metrics
+      summary("vm.memory.total", unit: {:byte, :kilobyte}),
+      summary("vm.total_run_queue_lengths.total")
+    ]
+  end
+
+  defp periodic_measurements do
+    []
+  end
+end
+```
+
+O ponto que conecta tudo é o nome. A métrica `counter("task_flow.task.created.count", ...)`
+casa **exatamente** com o evento `[:task_flow, :task, :created]` que emitimos no contexto: o
+`Telemetry.Metrics` converte `task_flow.task.created` no nome do evento e usa o último segmento
+(`count`) como a **medição** a observar. E o `tags: [:status]` faz o contador ser **quebrado por
+status** (`:todo`, `:doing`, `:done`), usando o metadado que mandamos no `execute`.
+
+:::tip[Vindo de POO]
+A função `metrics/0` é uma **declaração**, não um efeito. Você não está incrementando contadores
+imperativamente em cada ponto do código (o `counter.inc()` espalhado do Micrometer/Prometheus).
+Você descreve, num único lugar, **quais** métricas existem e **de quais eventos** elas se
+alimentam. O domínio só dispara fatos; este módulo é a "tabela de derivação" entre fatos e
+métricas. Centralizar isso é o que evita aquela métrica órfã que ninguém sabe de onde vem.
+:::
+
+Com isso, sempre que uma tarefa é criada — pelo board LiveView, pela API REST, por uma mutation
+GraphQL ou por um job Oban — o **mesmo** evento sobe e a **mesma** métrica é incrementada. Uma
+fonte de verdade para a instrumentação, espelhando a fonte única de verdade que é o contexto.
+
+## 📖 LiveDashboard protegido por autenticação
+
+O [LiveDashboard](/docs/observabilidade) é o painel oficial do Phoenix: gráficos das métricas
+acima, lista de processos, uso de memória/ETS, requisições, e até as queries do Ecto, tudo ao
+vivo. Projetos novos do Phoenix já trazem a dependência `:phoenix_live_dashboard`. O que falta
+é **expor a rota com cuidado**: um dashboard aberto é um vazamento de informação interna do
+sistema, então ele **precisa** ficar atrás de autenticação.
+
+No TaskFlow já temos o `phx.gen.auth` montado (capítulo de [autenticação](./autenticacao)).
+Vamos reusar o plug `require_authenticated_user` para proteger o dashboard. No `router.ex`:
+
+```elixir
+# lib/task_flow_web/router.ex (trecho)
+
+import Phoenix.LiveDashboard.Router
+
+# ... pipelines :browser, :api etc. ...
+
+scope "/admin", TaskFlowWeb do
+  pipe_through [:browser, :require_authenticated_user, :require_admin]
+
+  live_dashboard "/dashboard",
+    metrics: TaskFlowWeb.Telemetry,
+    ecto_repos: [TaskFlow.Repo]
+end
+```
+
+Duas peças importam:
+
+- **`metrics: TaskFlowWeb.Telemetry`** liga o painel à `metrics/0` que acabamos de editar — é
+  assim que o gráfico de "tarefas criadas" aparece na aba **Metrics** do dashboard.
+- **`pipe_through`** empilha os plugs: `:browser` carrega a sessão e o `current_user`,
+  `:require_authenticated_user` (gerado pelo `phx.gen.auth`) barra anônimos, e `:require_admin`
+  é **nosso** plug, que garante que só admins entrem. Login sozinho não basta para ver o painel
+  de operação.
+
+O plug `:require_admin` é simples e vive no router (ou num módulo de plugs). Ele assume um campo
+booleano `admin` no `User` — adicione-o com uma migration se ainda não existir:
+
+```elixir
+# lib/task_flow_web/router.ex (trecho)
+defp require_admin(conn, _opts) do
+  if conn.assigns[:current_user] && conn.assigns.current_user.admin do
+    conn
+  else
+    conn
+    |> Phoenix.Controller.put_flash(:error, "Acesso restrito.")
+    |> Phoenix.Controller.redirect(to: ~p"/projects")
+    |> halt()
+  end
+end
+```
+
+Em desenvolvimento, o gerador costuma deixar o `live_dashboard` aberto dentro de um bloco
+`if Application.compile_env(:task_flow, :dev_routes) do ... end`. Está tudo bem para a sua
+máquina. O cuidado com `:require_admin` é para **produção**: lá, o dashboard precisa estar atrás
+de login **e** de autorização.
+
+## 📖 Logs estruturados com metadados
+
+Um log que diz só `"task created"` é quase inútil quando algo dá errado às 3 da manhã. O que
+você quer é: **qual** requisição, de **qual** usuário, em **qual** projeto. No módulo de
+[observabilidade](/docs/observabilidade) você viu que o `Logger` do Elixir carrega **metadados**
+estruturados — pares chave/valor que viajam junto da mensagem e podem ser indexados pelo seu
+agregador de logs (Loki, Datadog, CloudWatch...).
+
+Primeiro, configure o backend de log para **incluir** os metadados que nos interessam. Em
+produção, logs em **JSON** são muito mais fáceis de consultar:
+
+```elixir
+# config/config.exs (trecho)
+config :logger, :default_formatter,
+  format: "$time $metadata[$level] $message\n",
+  metadata: [:request_id, :user_id, :project_id, :task_id]
+```
+
+O Phoenix já pluga o `Plug.RequestId`, que injeta um `request_id` em **toda** requisição. Esse é
+o fio que costura logs do controller, do contexto e até dos jobs disparados pela requisição. O
+que falta é adicionar **nossos** metadados de domínio. Faça isso com `Logger.metadata/1` no
+ponto onde você conhece o usuário e o projeto — por exemplo, no plug que carrega o usuário, ou
+logo no início de uma ação:
+
+```elixir
+# lib/task_flow_web/controllers/api/task_controller.ex (trecho)
+def create(conn, %{"project_id" => project_id} = params) do
+  user = conn.assigns.current_user
+  project = Projects.get_project!(user, project_id)
+
+  # A partir daqui, todo log nesta requisição carrega esses metadados.
+  Logger.metadata(user_id: user.id, project_id: project.id)
+
+  case Projects.create_task(project, params["task"] || %{}) do
+    {:ok, task} ->
+      Logger.info("Tarefa criada via API REST", task_id: task.id)
+
+      conn
+      |> put_status(:created)
+      |> render(:show, task: task)
+
+    {:error, changeset} ->
+      Logger.warning("Falha ao criar tarefa: changeset inválido")
+
+      conn
+      |> put_status(:unprocessable_entity)
+      |> render(:error, changeset: changeset)
+  end
+end
+```
+
+Com a config acima, a linha do `Logger.info` sai mais ou menos assim — note como `request_id`,
+`user_id` e `project_id` aparecem **sem** você repetir nada na mensagem:
+
+```bash
+12:31:07.482 request_id=F7xK2... user_id=42 project_id=7 task_id=128 [info] Tarefa criada via API REST
+```
+
+Você pode (e deve) repetir o `Logger.metadata/1` nos outros pontos de entrada — no `mount/3` do
+board LiveView, no resolver GraphQL, no `perform/1` do worker Oban — sempre que souber quem é o
+usuário e o projeto. O metadado **propaga** pelo processo atual, então tudo o que rodar dali em
+diante naquela requisição/job herda o contexto automaticamente.
+
+:::tip[Vindo de POO]
+Isso é o equivalente direto do **MDC** (Mapped Diagnostic Context) do SLF4J/Logback no mundo
+Java. A diferença é que, em Elixir, o "contexto de diagnóstico" mora no **processo** (cada
+requisição roda no seu próprio processo isolado), então você não precisa lembrar de **limpar** o
+MDC ao fim — quando o processo da requisição termina, os metadados vão embora com ele. Sem
+vazamento de contexto entre threads de um pool reusado, um dos bugs clássicos de logging em apps
+JVM.
+:::
+
+## 📖 Um span de tracing com OpenTelemetry (conceitual)
+
+Métricas dizem **quanto**; logs dizem **o quê** aconteceu num ponto. O **tracing** responde a
+outra pergunta: para **esta** requisição específica, **por onde** ela passou e **quanto tempo**
+gastou em cada etapa? Um _trace_ é uma árvore de **spans**, e o OpenTelemetry (OTel) é o padrão
+para produzi-los e exportá-los (para Jaeger, Tempo, Honeycomb...).
+
+No ecossistema Elixir, a boa notícia é que **você raramente cria spans à mão**. A biblioteca
+`opentelemetry_phoenix` cria spans automaticamente para cada requisição HTTP, e a
+`opentelemetry_ecto` aninha um span por query do banco. Bastam essas deps e um setup no
+`application.ex`:
+
+```elixir
+# mix.exs (trecho)
+{:opentelemetry, "~> 1.4"},
+{:opentelemetry_exporter, "~> 1.8"},
+{:opentelemetry_phoenix, "~> 1.2"},
+{:opentelemetry_ecto, "~> 1.2"},
+```
+
+```elixir
+# lib/task_flow/application.ex (no início de start/2)
+OpentelemetryPhoenix.setup(adapter: :phoenix_endpoint)
+OpentelemetryEcto.setup([:task_flow, :repo])
+```
+
+Como esses setups se "plugam" no Telemetry, **a requisição já vira um trace de graça**: o span
+do endpoint, com os spans das queries Ecto aninhados dentro. Quando você **quer** um span extra
+em volta de uma operação de domínio importante — como a criação de tarefa, para medir
+explicitamente o tempo da regra de negócio — aí sim você abre um span manual:
+
+```elixir
+# lib/task_flow/projects.ex (variação instrumentada de create_task/2)
+require OpenTelemetry.Tracer, as: Tracer
+
+def create_task(%Project{} = project, attrs) do
+  Tracer.with_span "projects.create_task" do
+    Tracer.set_attributes(%{"project.id" => project.id})
+
+    result =
+      %Task{}
+      |> Task.changeset(attrs)
+      |> Ecto.Changeset.put_assoc(:project, project)
+      |> Repo.insert()
+
+    case result do
+      {:ok, task} ->
+        Tracer.set_attributes(%{"task.id" => task.id, "task.status" => task.status})
+        :telemetry.execute([:task_flow, :task, :created], %{count: 1}, %{
+          task_id: task.id,
+          project_id: project.id,
+          status: task.status
+        })
+
+      {:error, _changeset} ->
+        Tracer.set_status(:error, "changeset inválido")
+    end
+
+    result
+  end
+end
+```
+
+O que ganhamos: no Jaeger/Tempo, a requisição `POST /api/projects/7/tasks` aparece como **um
+trace** com um span pai (o HTTP), um span filho `projects.create_task`, e dentro dele o span da
+query `INSERT` do Ecto. Se a criação ficar lenta, você vê **exatamente** onde — se foi o banco,
+se foi um `put_assoc` carregando associação demais, ou outra coisa. E como o `request_id` dos
+logs e o `trace_id` do OTel podem ser correlacionados, você pula de uma linha de log para o
+trace inteiro daquela requisição.
+
+:::tip[Vindo de POO]
+Se você já usou o **Spring Cloud Sleuth** + **Micrometer Tracing** (ou o agente Java do OTel), o
+modelo é idêntico: spans aninhados, propagação de contexto, exportação para um backend. O
+`Tracer.with_span` é o irmão do `@NewSpan`/`@Observed`. A diferença prática é a mesma das
+métricas: a propagação do contexto de trace acompanha o **processo**, não uma `ThreadLocal`, então
+ela funciona naturalmente mesmo quando você dispara trabalho para outro processo (um `Task`, um
+job Oban) sem o ferramental extra que a JVM exige para "passar o contexto entre threads".
+:::
+
+## 📖 A versão final de `create_task/2` e `add_comment/3`
+
+Ao longo do módulo, cada capítulo **somou** um efeito a `create_task/2` e `add_comment/3`: o
+[domínio](./dominio-e-contextos) começou só com o `insert`, a [interface LiveView](./interface-liveview)
+adicionou o **broadcast PubSub** (para o board reagir), os [jobs](./jobs-e-notificacoes) somaram o
+**enfileiramento no Oban** (notificações) e este capítulo somou a **telemetria**. Cada trecho mostrou
+a função inteira para fins didáticos, mas o que vai para o código é **uma** função que reúne tudo.
+Esta é a **versão final consolidada** — copie-a por cima das anteriores:
+
+```elixir
+# lib/task_flow/projects.ex (versão FINAL de create_task/2 — insert + broadcast + Oban + telemetria)
+alias TaskFlow.Workers.NotificationWorker
+
+def create_task(%Project{} = project, attrs) do
+  result =
+    %Task{}
+    |> Task.changeset(attrs)
+    |> Ecto.Changeset.put_assoc(:project, project)
+    |> Repo.insert()
+
+  with {:ok, task} <- result do
+    # 1) Tempo real: anuncia no tópico que o board (LiveView) e os Channels assinam.
+    broadcast(project.id, {:task_created, task})
+
+    # 2) Assíncrono: enfileira a notificação (e-mail) sem prender a requisição.
+    %{event: "task_created", task_id: task.id}
+    |> NotificationWorker.new()
+    |> Oban.insert()
+
+    # 3) Observabilidade: conta a tarefa criada, quebrada por status.
+    :telemetry.execute(
+      [:task_flow, :task, :created],
+      %{count: 1},
+      %{task_id: task.id, project_id: project.id, status: task.status}
+    )
+  end
+
+  result
+end
+```
+
+E `add_comment/3` na sua forma final — insert, preload do autor, broadcast e enfileiramento:
+
+```elixir
+# lib/task_flow/projects.ex (versão FINAL de add_comment/3)
+def add_comment(%Task{} = task, %User{} = user, attrs) do
+  result =
+    %Comment{}
+    |> Comment.changeset(attrs)
+    |> Ecto.Changeset.put_assoc(:task, task)
+    |> Ecto.Changeset.put_assoc(:user, user)
+    |> Repo.insert()
+
+  with {:ok, comment} <- result do
+    comment = Repo.preload(comment, :user)
+    broadcast(task.project_id, {:comment_added, comment})
+
+    %{event: "comment_added", comment_id: comment.id}
+    |> NotificationWorker.new()
+    |> Oban.insert()
+
+    {:ok, comment}
+  end
+end
+```
+
+Repare na **estrutura comum** das duas: gravam no banco, e só **no `{:ok, _}`** disparam os efeitos
+(broadcast, job, telemetria), sempre devolvendo a tupla original que todas as portas web já esperam.
+O `broadcast/2` é a função privada que vimos no [tempo real](./tempo-real-comentarios)
+(`PubSub.broadcast(TaskFlow.PubSub, topic(project_id), message)`). Em caso de erro de changeset, o
+`with` curto-circuita e **nenhum** efeito acontece — nada de anunciar ou notificar uma tarefa que
+nem foi criada.
+
+:::tip[Por que consolidar aqui?]
+Esses efeitos são **independentes** e foram apresentados em capítulos diferentes de propósito: dá
+para ter só o broadcast (tempo real) sem o Oban (notificações) ou sem a telemetria. Mas no TaskFlow
+final eles convivem na mesma função — e é importante você ter a versão integrada num lugar só, para
+não acabar com uma `create_task/2` que, por exemplo, enfileira o job mas **esqueceu** o broadcast
+(quebrando o board) por ter copiado de um capítulo intermediário.
+:::
+
+## ⚠️ Armadilhas
+
+- **Nome do evento e nome da métrica fora de sincronia.** A métrica
+  `counter("task_flow.task.created.count")` só conta se o `execute` usar **exatamente**
+  `[:task_flow, :task, :created]` com a medição `:count`. Um segmento a mais ou a menos e o
+  contador fica zerado para sempre, sem erro nenhum. Telemetry **não avisa** quando ninguém está
+  escutando um evento, nem quando ninguém emite o evento que uma métrica espera.
+- **Tag em metadado que nem sempre existe.** Se você declara `tags: [:status]`, o evento
+  **precisa** sempre mandar `:status` nos metadados. Faltou em algum `execute`? Aquela amostra cai
+  numa série sem a tag, e o agrupamento no dashboard fica torto. Padronize os metadados na fonte.
+- **Dashboard sem autorização em produção.** Não basta `require_authenticated_user`: **qualquer**
+  usuário logado conseguiria ver processos, memória e queries do sistema inteiro. O `:require_admin`
+  (ou rede interna/VPN) não é opcional. E nunca deixe o `live_dashboard` fora do bloco de
+  `dev_routes` sem proteção.
+- **Logar dado sensível nos metadados.** `user_id` e `project_id` são ótimos; **e-mail**, **token**
+  ou o **corpo** de um comentário, não. Metadado de log costuma ir para um agregador externo —
+  trate-o como dado que sai da sua fronteira de confiança.
+- **Cardinalidade alta em tags de métrica.** Tag por `:status` (3 valores) é saudável. Tag por
+  `:task_id` ou `:user_id` explode em milhares de séries temporais e derruba seu backend de
+  métricas. Identificadores únicos vão em **logs e traces**, não em **tags de métrica**.
+
+## 🧩 Desafios
+
+Estenda a observabilidade do TaskFlow. Cada desafio reusa a instrumentação que você já montou.
+
+**1. 🟢 Métrica de mudança de status.** Emita `[:task_flow, :task, :status_changed]` em
+`update_task_status/2` (com o status antigo e o novo nos metadados) e declare um
+`counter("task_flow.task.status_changed.count", tags: [:to])`. Agora o dashboard mostra quantas
+tarefas chegaram em `:done` por dia.
+
+**2. 🟡 Medição periódica de tarefas em aberto.** Use a `periodic_measurements/0` do
+`TaskFlowWeb.Telemetry` para, a cada 30 segundos, contar tarefas com status `:todo` e emitir um
+evento de _gauge_. Declare uma métrica `last_value(...)` e veja a fila de pendências ao vivo.
+
+**3. 🟡 Span no worker Oban.** Envolva o `perform/1` do `TaskFlow.Workers.DeadlineReminderWorker`
+(do capítulo de [mensageria](/docs/mensageria)) num `Tracer.with_span "workers.deadline_reminder"`,
+com `args.project_id` como atributo, e propague `Logger.metadata(project_id: ...)`. Compare o trace
+de um job com o de uma requisição HTTP.
+
+**4. 🔴 Correlacionar log e trace.** Adicione o `trace_id` atual aos metadados do `Logger` (leia-o
+do `OpenTelemetry.Tracer`) em cada ponto de entrada. Configure seu backend (Grafana, por exemplo)
+para que clicar no `trace_id` de uma linha de log abra o trace correspondente no Tempo/Jaeger. Esse
+é o "santo graal" da depuração em produção: do log direto para o trace.
+
+## 📎 Resumo
+
+- Demos **olhos** ao TaskFlow sem inchar o domínio: a instrumentação parte do **mesmo** contexto
+  `TaskFlow.Projects` que todas as portas web já usam.
+- `create_task/2` emite o evento `[:task_flow, :task, :created]` com `:telemetry.execute/3` —
+  **apenas no sucesso**, devolvendo a tupla original intacta.
+- No `TaskFlowWeb.Telemetry`, declaramos a **métrica customizada**
+  `counter("task_flow.task.created.count", tags: [:status])`, que casa com o evento e quebra o
+  contador por status.
+- O **LiveDashboard** foi exposto em `/admin/dashboard` atrás de `:browser`,
+  `:require_authenticated_user` **e** `:require_admin` — login não basta para ver a operação.
+- **Logs estruturados** ganham `request_id` (do `Plug.RequestId`) e `user_id`/`project_id` (via
+  `Logger.metadata/1`), propagados pelo processo e prontos para um agregador.
+- O **tracing** com OpenTelemetry vem quase de graça com `opentelemetry_phoenix` e
+  `opentelemetry_ecto`; um `Tracer.with_span "projects.create_task"` aninha a regra de negócio no
+  trace da requisição.
+- A regra de ouro: **identificadores únicos** (id de tarefa/usuário) vão em **logs e traces**;
+  **valores de baixa cardinalidade** (status) viram **tags de métrica**.
+
+## ➡️ Próximos passos
+
+O TaskFlow está completo e **observável**: domínio sólido, três portas de API, tempo real, jobs
+e agora métricas, logs e traces para enxergar tudo em produção. Falta a última milha — tirar o
+app da sua máquina e colocá-lo no ar, com release, variáveis de ambiente, migrations
+automáticas e o dashboard protegido rodando de verdade. É o que fecha o projeto final.
+
+👉 [Deploy](./deploy)

@@ -1,0 +1,601 @@
+---
+sidebar_position: 4
+title: "Métricas com Prometheus"
+description: "Expor métricas da aplicação para o Prometheus e visualizar no Grafana."
+---
+
+# Métricas com Prometheus
+
+Logs contam **o que aconteceu** em um evento específico. Métricas contam **a tendência ao
+longo do tempo**: quantas requisições por segundo, qual a latência no percentil 95, quantas
+conexões abertas no banco agora. Nesta lição você vai aprender a transformar os eventos de
+**Telemetry** da sua aplicação Phoenix em métricas no formato **Prometheus**, expor um
+endpoint que o Prometheus **raspa** (_scrape_) e visualizar tudo no **Grafana**.
+
+## 🎯 O que você vai aprender
+
+- A diferença entre **eventos** (Telemetry) e **métricas** (séries temporais agregadas).
+- Os três tipos fundamentais de métrica — **counter**, **gauge** e **histogram** — e o que
+  cada um serve.
+- Como usar **`Telemetry.Metrics`** + **`TelemetryMetricsPrometheus`** (ou **PromEx**) para
+  expor um endpoint `/metrics`.
+- Quais métricas **built-in** você ganha de graça (Phoenix, Ecto, BEAM/VM).
+- Como criar **métricas customizadas** a partir dos seus próprios eventos de telemetry.
+- Como o Prometheus **raspa** o endpoint e como o Grafana **consulta** e desenha gráficos.
+
+## 📖 De eventos a métricas: a cadeia inteira
+
+Antes de qualquer código, fixe o **fluxo**. Ele tem quatro elos:
+
+1. **Telemetry** — sua aplicação (e as libs Phoenix, Ecto, etc.) emite **eventos** com
+   medições. Um evento é instantâneo: "uma query terminou e levou 12 ms".
+2. **`Telemetry.Metrics`** — você **declara** quais métricas quer derivar desses eventos.
+   Aqui você diz "transforme o evento de query em um **histogram** de duração".
+3. **Reporter** (`TelemetryMetricsPrometheus`) — um processo que **agrega** os eventos
+   conforme suas declarações e mantém os números em memória, prontos para serem lidos.
+4. **Prometheus** — um servidor externo que, a cada poucos segundos, faz um `GET /metrics`
+   na sua app (o _scrape_), guarda os números em sua base de séries temporais e responde
+   consultas. O **Grafana** desenha gráficos em cima dessas consultas.
+
+O ponto-chave: a sua aplicação **não envia** métricas para lugar nenhum. Ela apenas **expõe**
+um endpoint de texto, e o Prometheus vem buscar. Esse modelo é chamado de **pull** (puxar),
+e é o oposto do modelo **push** que talvez você conheça.
+
+:::tip[Vindo de POO]
+No ecossistema Java/Spring, esse papel é do **Micrometer**: você instrumenta o código com
+`Counter`, `Timer` e `Gauge`, registra-os em um `MeterRegistry`, e o
+`micrometer-registry-prometheus` expõe `/actuator/prometheus` para o Prometheus raspar.
+
+O mapeamento para Elixir é quase 1 para 1:
+
+| Java / Micrometer            | Elixir                                       |
+| ---------------------------- | -------------------------------------------- |
+| `Counter`                    | `Telemetry.Metrics.counter/2`                |
+| `Timer` / `DistributionSummary` | `Telemetry.Metrics.distribution/2` (histogram) |
+| `Gauge`                      | `Telemetry.Metrics.last_value/2`             |
+| `MeterRegistry`              | o processo do reporter `TelemetryMetricsPrometheus` |
+| `/actuator/prometheus`       | o endpoint `/metrics`                        |
+
+A grande diferença filosófica: no Micrometer você **chama** o registry para incrementar um
+contador. Em Elixir, você **emite um evento** de telemetry e **declara à parte** que aquele
+evento vira uma métrica. O código que mede e o código que agrega ficam **desacoplados**.
+:::
+
+## 📖 Os três tipos de métrica
+
+Quase tudo no Prometheus se reduz a três tipos. Entender o que cada um significa é mais
+importante do que decorar a API.
+
+### Counter — "quantas vezes aconteceu"
+
+Um **counter** só **sobe**. Ele conta ocorrências acumuladas: total de requisições, total de
+erros, total de tarefas criadas. Você nunca pergunta "qual o valor do counter?" — você
+pergunta "qual a **taxa** de crescimento dele?" (com `rate()` no Prometheus). Reiniciar a app
+zera o counter, e o Prometheus sabe lidar com isso.
+
+### Gauge — "qual o valor agora"
+
+Um **gauge** representa um valor instantâneo que **sobe e desce**: memória em uso, número de
+conexões abertas no pool, tamanho de uma fila. Em `Telemetry.Metrics`, o gauge é expresso
+como `last_value/2` — ele guarda o **último valor** medido.
+
+### Histogram — "como os valores se distribuem"
+
+Um **histogram** agrupa medições em **faixas** (_buckets_) para você responder perguntas
+sobre distribuição: "qual a latência no percentil 95?", "quantas requisições levaram menos
+de 100 ms?". É o tipo certo para **durações** e **tamanhos**. Em `Telemetry.Metrics` ele se
+chama `distribution/2`.
+
+:::note
+Não use a **média** para latência. A média esconde os usuários sofrendo: 99 requisições de
+10 ms e 1 de 5 segundos dão média de ~60 ms, que parece ótima e é mentira. Por isso latência
+quase sempre é um **histogram**, do qual você extrai **percentis** (p50, p95, p99).
+:::
+
+## 📖 Setup: dependências e o reporter
+
+Vamos usar `telemetry_metrics` (que você provavelmente já tem, pois o Phoenix o instala) e o
+reporter `telemetry_metrics_prometheus`. No `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    # ... outras deps ...
+    {:telemetry_metrics, "~> 1.0"},
+    {:telemetry_poller, "~> 1.1"},
+    {:telemetry_metrics_prometheus, "~> 1.1"}
+  ]
+end
+```
+
+Depois, `mix deps.get`.
+
+O reporter `TelemetryMetricsPrometheus` **já sobe seu próprio servidor HTTP** (via Cowboy / Plug.Cowboy)
+numa porta separada — por padrão a `9568` — e expõe `/metrics` lá. Isso é ótimo para
+produção, porque mantém as métricas **fora** do endpoint público da sua aplicação. Adicione-o
+à árvore de supervisão, normalmente em `lib/minha_app/application.ex`:
+
+```elixir
+defmodule MinhaApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      MinhaApp.Repo,
+      MinhaAppWeb.Telemetry,
+      # Sobe um servidor na porta 9568 expondo GET /metrics
+      {TelemetryMetricsPrometheus, metrics: MinhaAppWeb.Telemetry.metrics()},
+      MinhaAppWeb.Endpoint
+      # ... resto ...
+    ]
+
+    opts = [strategy: :one_for_one, name: MinhaApp.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Repare que passamos `metrics: MinhaAppWeb.Telemetry.metrics()`. Essa função `metrics/0` é o
+**coração** da configuração: é nela que você **declara** quais métricas existem. Vamos
+escrevê-la agora.
+
+## 📖 Declarando as métricas
+
+O Phoenix já gera um módulo `Telemetry` (em `lib/minha_app_web/telemetry.ex`). Dentro dele há
+uma função `metrics/0` que retorna uma **lista** de métricas. Cada item é uma das funções de
+`Telemetry.Metrics` — `counter`, `last_value`, `summary` ou `distribution` — apontando para
+um **nome de evento** de telemetry.
+
+```elixir
+defmodule MinhaAppWeb.Telemetry do
+  use Supervisor
+  import Telemetry.Metrics
+
+  def start_link(arg) do
+    Supervisor.start_link(__MODULE__, arg, name: __MODULE__)
+  end
+
+  @impl true
+  def init(_arg) do
+    children = [
+      # Coleta periódica de métricas da VM (memória, schedulers, etc.)
+      {:telemetry_poller, measurements: periodic_measurements(), period: 10_000}
+    ]
+
+    Supervisor.init(children, strategy: :one_for_one)
+  end
+
+  def metrics do
+    [
+      # --- Phoenix (HTTP) ---
+      distribution("phoenix.endpoint.stop.duration",
+        unit: {:native, :millisecond},
+        tags: [:method, :route],
+        reporter_options: [buckets: [10, 50, 100, 250, 500, 1000]]
+      ),
+      distribution("phoenix.router_dispatch.stop.duration",
+        unit: {:native, :millisecond},
+        tags: [:route],
+        reporter_options: [buckets: [10, 50, 100, 250, 500, 1000]]
+      ),
+
+      # --- Ecto (banco de dados) ---
+      distribution("minha_app.repo.query.total_time",
+        unit: {:native, :millisecond},
+        description: "Tempo total da query (fila + execução + decode)",
+        reporter_options: [buckets: [10, 50, 100, 250, 500, 1000]]
+      ),
+      distribution("minha_app.repo.query.query_time",
+        unit: {:native, :millisecond},
+        description: "Tempo gasto executando a query no banco",
+        reporter_options: [buckets: [10, 50, 100, 250, 500, 1000]]
+      ),
+
+      # --- BEAM / VM ---
+      last_value("vm.memory.total", unit: {:byte, :kilobyte}),
+      last_value("vm.total_run_queue_lengths.total"),
+      last_value("vm.system_counts.process_count")
+    ]
+  end
+
+  defp periodic_measurements do
+    [
+      # {Modulo, :funcao, []} chamados a cada `period` para emitir eventos
+      {:process_info, event: [:minha_app, :worker], name: MinhaApp.Worker, keys: [:message_queue_len]}
+    ]
+  end
+end
+```
+
+Vamos ler isso com calma, porque há muita densidade aqui:
+
+- **`distribution(...)`** gera, no formato Prometheus, um **histogram** (com os _buckets_ que
+  você define), de onde se extraem os percentis. Atenção: o `TelemetryMetricsPrometheus`
+  **não suporta** o tipo `summary` — em runtime ele apenas registra um `Logger.warning` e
+  **descarta** a métrica. Por isso, para durações use sempre `distribution`. (O `summary` é
+  suportado por **outros** reporters, como `TelemetryMetricsStatsd` e o LiveDashboard.)
+- **`"phoenix.endpoint.stop.duration"`** é o **nome do evento** de telemetry que o Phoenix
+  emite ao terminar de processar uma requisição. A medição `duration` vem em unidade
+  **nativa** da VM; `unit: {:native, :millisecond}` converte para milissegundos.
+- **`tags: [:method, :route]`** quebra a métrica por dimensão — você terá durações separadas
+  por verbo HTTP e por rota. (Mais adiante veremos o perigo das tags com alta cardinalidade.)
+- **`buckets: [...]`** define as faixas do histogram em milissegundos. Escolha faixas que
+  façam sentido para o seu SLA.
+- **`last_value("vm.memory.total")`** vira um **gauge**: o último valor de memória medido
+  pelo `telemetry_poller`.
+
+## 📖 Métricas built-in que você ganha de graça
+
+Você não precisa instrumentar nada manualmente para ter um dashboard inicial decente. Basta
+**declarar** as métricas a partir de eventos que essas bibliotecas **já emitem**:
+
+- **Phoenix** — `phoenix.endpoint.stop.duration` (latência total da requisição),
+  `phoenix.router_dispatch.stop.duration` (tempo dentro do controller), além de eventos de
+  socket e channel para LiveView.
+- **Ecto** — `minha_app.repo.query.*` traz `total_time`, `query_time`, `queue_time`,
+  `decode_time` e `idle_time`. Com isso você vê se o gargalo é o **banco**, a **fila do pool**
+  ou o **decode**.
+- **BEAM / VM** — via `telemetry_poller`, você captura `vm.memory.total`,
+  `vm.total_run_queue_lengths` (indicador de saturação de CPU) e `vm.system_counts`
+  (número de processos, ports e atoms).
+
+Esse conjunto — latência HTTP, tempo de banco e saúde da VM — já cobre as perguntas mais
+comuns numa madrugada de plantão.
+
+## 📖 Criando uma métrica customizada
+
+Agora a parte realmente sua. Suponha que você queira saber **quantas tarefas são criadas por
+minuto** no seu sistema. O caminho idiomático tem **dois passos desacoplados**: emitir um
+evento onde a tarefa nasce, e declarar a métrica no módulo de telemetry.
+
+### Passo 1 — emitir o evento
+
+No ponto do código onde a tarefa é criada, emita um evento de telemetry com
+`:telemetry.execute/3`. Os argumentos são: o **nome** do evento (lista de átomos), um mapa de
+**medições** (números) e um mapa de **metadados** (contexto, usado para as tags).
+
+```elixir
+defmodule MinhaApp.Tarefas do
+  alias MinhaApp.Repo
+  alias MinhaApp.Tarefas.Tarefa
+
+  def criar_tarefa(attrs) do
+    resultado =
+      %Tarefa{}
+      |> Tarefa.changeset(attrs)
+      |> Repo.insert()
+
+    case resultado do
+      {:ok, tarefa} ->
+        # Emite o evento: 1 tarefa criada, com o tipo nos metadados
+        :telemetry.execute(
+          [:minha_app, :tarefas, :criada],
+          %{count: 1},
+          %{tipo: tarefa.tipo}
+        )
+
+        {:ok, tarefa}
+
+      erro ->
+        erro
+    end
+  end
+end
+```
+
+### Passo 2 — declarar a métrica
+
+De volta ao `metrics/0`, adicione um `counter` apontando para esse evento:
+
+```elixir
+counter("minha_app.tarefas.criada.count",
+  tags: [:tipo],
+  description: "Total de tarefas criadas, separado por tipo"
+)
+```
+
+Pronto. Cada `:telemetry.execute/3` incrementa o counter. No Prometheus, você consulta a
+**taxa** com `rate(minha_app_tarefas_criada_count[1m])` para ver "tarefas por segundo" (que,
+multiplicado por 60, dá por minuto).
+
+:::tip[Vindo de POO]
+Compare com o Micrometer. Lá você escreveria algo como
+`meterRegistry.counter("tarefas.criada", "tipo", tarefa.getTipo()).increment()` — o **mesmo
+ponto** do código que cria a tarefa também conhece e mexe no registry de métricas.
+
+Em Elixir, `criar_tarefa/1` só **anuncia** que algo aconteceu (`:telemetry.execute`). Ela não
+sabe que existe Prometheus, nem counter, nem dashboard. Toda a decisão de "isso vira uma
+métrica counter com tag `tipo`" mora **noutro módulo**. Trocar o reporter de Prometheus para
+StatsD não toca em uma única linha de `criar_tarefa/1`. Esse desacoplamento é o ganho central
+do modelo de telemetry.
+:::
+
+## 📖 Como o Prometheus raspa e o Grafana desenha
+
+Com a app no ar expondo `/metrics` na porta `9568`, falta configurar o Prometheus para vir
+buscar. No `prometheus.yml`:
+
+```yaml
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: "minha_app"
+    static_configs:
+      - targets: ["minha_app:9568"]
+```
+
+A cada `scrape_interval`, o Prometheus faz `GET http://minha_app:9568/metrics`. A resposta é
+texto puro, mais ou menos assim:
+
+```bash
+# HELP minha_app_tarefas_criada_count Total de tarefas criadas, separado por tipo
+# TYPE minha_app_tarefas_criada_count counter
+minha_app_tarefas_criada_count{tipo="email"} 1432
+minha_app_tarefas_criada_count{tipo="relatorio"} 87
+
+# TYPE phoenix_endpoint_stop_duration_milliseconds histogram
+phoenix_endpoint_stop_duration_milliseconds_bucket{le="100"} 9234
+phoenix_endpoint_stop_duration_milliseconds_bucket{le="500"} 9871
+phoenix_endpoint_stop_duration_milliseconds_bucket{le="+Inf"} 9880
+```
+
+Para subir tudo localmente e experimentar, um `docker-compose.yml` resolve:
+
+```yaml
+services:
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+```
+
+Com isso:
+
+- O **Prometheus** fica em `http://localhost:9090`. Lá você roda consultas em **PromQL** (a
+  linguagem de query). Exemplos: `rate(minha_app_tarefas_criada_count[5m])` para a taxa de
+  criação, ou `histogram_quantile(0.95, rate(phoenix_endpoint_stop_duration_milliseconds_bucket[5m]))`
+  para a latência p95.
+- O **Grafana** fica em `http://localhost:3000`. Você adiciona o Prometheus como **data
+  source** (URL `http://prometheus:9090`) e monta **dashboards**: cada painel é uma consulta
+  PromQL desenhada como gráfico de linha, _gauge_ ou tabela. A comunidade mantém dashboards
+  prontos para Phoenix/BEAM que você importa por ID.
+
+## 📖 Atalho: PromEx para um setup completo
+
+Configurar Phoenix, Ecto, BEAM e dashboards do Grafana à mão dá trabalho. A biblioteca
+**PromEx** empacota tudo isso: ela traz **plugins** prontos (Phoenix, Ecto, Oban, Broadway,
+BEAM...) que já declaram as métricas relevantes **e** geram os dashboards do Grafana
+automaticamente.
+
+```elixir
+# mix.exs
+{:prom_ex, "~> 1.11"}
+```
+
+```elixir
+defmodule MinhaApp.PromEx do
+  use PromEx, otp_app: :minha_app
+
+  @impl true
+  def plugins do
+    [
+      PromEx.Plugins.Application,
+      PromEx.Plugins.Beam,
+      {PromEx.Plugins.Phoenix, router: MinhaAppWeb.Router, endpoint: MinhaAppWeb.Endpoint},
+      PromEx.Plugins.Ecto,
+      PromEx.Plugins.Oban
+    ]
+  end
+
+  @impl true
+  def dashboards do
+    [
+      {:prom_ex, "application.json"},
+      {:prom_ex, "beam.json"},
+      {:prom_ex, "phoenix.json"},
+      {:prom_ex, "ecto.json"}
+    ]
+  end
+end
+```
+
+A escolha entre os dois: use `TelemetryMetricsPrometheus` quando quiser **controle total** e
+poucas métricas; use **PromEx** quando quiser um **observability stack** completo com
+dashboards prontos em minutos. Os dois falam o mesmo formato Prometheus por baixo.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Alta cardinalidade de labels (tags) é o erro mais perigoso.** Cada combinação **única** de
+valores de tag vira uma **série temporal separada** na memória do Prometheus. Tags com poucos
+valores fixos (método HTTP, nome de rota, tipo de tarefa) são seguras. Mas colocar um valor
+**ilimitado** numa tag — como `user_id`, `email`, `request_id`, ou a **URL crua** com IDs
+embutidos — pode gerar **milhões** de séries e derrubar o Prometheus.
+
+```elixir
+# PÉSSIMO: cada usuário vira uma série temporal nova, para sempre
+counter("minha_app.tarefas.criada.count", tags: [:user_id])
+
+# BOM: o tipo tem um conjunto pequeno e fechado de valores
+counter("minha_app.tarefas.criada.count", tags: [:tipo])
+```
+
+Regra prática: **só use como tag o que tem cardinalidade baixa e conhecida**. Para a rota,
+use o **padrão** (`/usuarios/:id`), nunca o caminho concreto (`/usuarios/42`). O Phoenix já
+dá o padrão da rota nos metadados — prefira `:route` a `:request_path`.
+:::
+
+Outros tropeços frequentes:
+
+- **Expor `/metrics` publicamente na internet.** O endpoint revela detalhes internos da sua
+  app (rotas, volumes, erros) e é um prato cheio para reconhecimento de atacantes. Em
+  produção, deixe-o numa **porta interna** (como a `9568`, que não está atrás do load
+  balancer público) ou proteja-o com autenticação/firewall, liberando só a rede do Prometheus.
+- **Esquecer a unidade.** Sem `unit: {:native, :millisecond}`, as durações ficam em unidade
+  nativa da VM (nanossegundos, em geral), e seus gráficos mostram números enormes e sem
+  sentido. Sempre declare a unidade nas métricas de tempo.
+- **Confundir `count` (counter) com `sum`/`last_value`.** Para "quantas vezes", use `counter`.
+  Para "qual o valor agora" (memória, fila), use `last_value` (gauge). Usar o tipo errado faz
+  o gráfico mentir.
+- **Achar que o nome do evento de telemetry é o nome no Prometheus.** O reporter **converte**
+  `minha_app.tarefas.criada.count` em `minha_app_tarefas_criada_count` (pontos viram
+  underscores). Na hora de escrever PromQL, use o nome **convertido**.
+
+## ✏️ Exercícios
+
+Para os exercícios você precisa de um projeto Phoenix com `telemetry_metrics` e
+`telemetry_metrics_prometheus` instalados (veja a seção de setup). Tente cada um **antes** de
+abrir a solução.
+
+**1. 🟢** No `metrics/0`, declare um **counter** chamado `minha_app.usuarios.cadastrado.count`
+que conte cadastros de usuário, com uma tag `:plano` (para separar `free` de `pago`). Você só
+precisa escrever a linha da métrica.
+
+**2. 🟢** Para o tipo de métrica certo em cada caso, indique se você usaria **counter**,
+**last_value (gauge)** ou **distribution (histogram)**:
+- (a) total de e-mails enviados;
+- (b) número de jobs Oban na fila agora;
+- (c) tempo de resposta de uma chamada HTTP a uma API externa.
+
+**3. 🟡** Emita um evento de telemetry de um ponto qualquer do seu código que registre o
+**tempo** de processamento de um pagamento. Em seguida, declare a métrica como um
+**distribution** em milissegundos. Mostre as duas partes (o `:telemetry.execute/3` e a linha
+no `metrics/0`).
+
+**4. 🟡** Um colega declarou esta métrica e o Prometheus começou a consumir muita memória após
+algumas horas. Aponte o problema e corrija:
+
+```elixir
+summary("minha_app.pagamento.processado.duration",
+  unit: {:native, :millisecond},
+  tags: [:transaction_id, :user_email]
+)
+```
+
+**5. 🔴** Escreva a consulta **PromQL** que responde "quantas tarefas do tipo `email` estão
+sendo criadas **por minuto**, em média nos últimos 5 minutos?", dado o counter
+`minha_app_tarefas_criada_count` com a tag `tipo`. Dica: `rate(...)` devolve a taxa **por
+segundo**.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+counter("minha_app.usuarios.cadastrado.count",
+  tags: [:plano],
+  description: "Total de usuários cadastrados, separado por plano"
+)
+```
+
+O `:plano` é uma tag segura porque tem um conjunto pequeno e fechado de valores
+(`free`, `pago`).
+
+**2.**
+
+- (a) total de e-mails enviados → **counter** (só sobe, conta ocorrências).
+- (b) jobs na fila agora → **last_value (gauge)** (sobe e desce, é um valor instantâneo).
+- (c) tempo de resposta da API externa → **distribution (histogram)** (é uma duração, e você
+  quer percentis, não média).
+
+**3.**
+
+Emitindo o evento, medindo a duração com o relógio monotônico da VM:
+
+```elixir
+def processar_pagamento(attrs) do
+  inicio = System.monotonic_time()
+
+  resultado = Gateway.cobrar(attrs)
+
+  duracao = System.monotonic_time() - inicio
+
+  :telemetry.execute(
+    [:minha_app, :pagamento, :processado],
+    %{duration: duracao},
+    %{gateway: "stripe"}
+  )
+
+  resultado
+end
+```
+
+Declarando a métrica:
+
+```elixir
+distribution("minha_app.pagamento.processado.duration",
+  unit: {:native, :millisecond},
+  tags: [:gateway],
+  reporter_options: [buckets: [50, 100, 250, 500, 1000, 2500]]
+)
+```
+
+Usamos `System.monotonic_time/0` (e não `System.system_time/0`) porque o relógio monotônico
+nunca "anda para trás" com ajustes de NTP, dando uma medição de duração confiável.
+
+**4.**
+
+O problema é **alta cardinalidade**: `:transaction_id` e `:user_email` têm valores
+praticamente ilimitados. Cada transação e cada e-mail criam uma série temporal nova que nunca
+é reaproveitada, e a memória do Prometheus cresce sem parar.
+
+```elixir
+# Corrigido: remova as tags de cardinalidade alta.
+# Se precisar de uma dimensão, use algo de baixa cardinalidade, como o gateway.
+summary("minha_app.pagamento.processado.duration",
+  unit: {:native, :millisecond},
+  tags: [:gateway]
+)
+```
+
+Identificadores únicos (transaction_id, e-mail, request_id) pertencem aos **logs** e ao
+**tracing**, não às tags de métricas.
+
+**5.**
+
+```bash
+rate(minha_app_tarefas_criada_count{tipo="email"}[5m]) * 60
+```
+
+`rate(...[5m])` calcula o crescimento médio **por segundo** do counter na janela de 5
+minutos, filtrando pela tag `tipo="email"`. Multiplicar por `60` converte de "por segundo"
+para "por minuto".
+
+</details>
+
+## 📎 Resumo
+
+- **Métricas** são séries temporais agregadas; **logs** são eventos pontuais. Você precisa
+  dos dois.
+- O fluxo é: **Telemetry** emite eventos → **`Telemetry.Metrics`** declara o que vira métrica
+  → **`TelemetryMetricsPrometheus`** agrega e expõe `/metrics` → **Prometheus** raspa (modelo
+  _pull_) → **Grafana** desenha.
+- Três tipos: **counter** (só sobe, conta ocorrências), **gauge / `last_value`** (valor
+  instantâneo) e **histogram / `distribution`** (distribuição, para percentis de latência).
+- Phoenix, Ecto e a BEAM já **emitem** eventos: você ganha um dashboard inicial só
+  **declarando** as métricas, sem instrumentar nada.
+- Métricas **customizadas** seguem dois passos desacoplados: `:telemetry.execute/3` no ponto
+  do evento e a declaração no `metrics/0`.
+- **PromEx** é o atalho com plugins e dashboards prontos; `TelemetryMetricsPrometheus` é o
+  controle fino.
+- Cuidado com **cardinalidade alta** de tags (nunca use IDs únicos) e **nunca exponha
+  `/metrics` publicamente**.
+
+## ➡️ Próximos passos
+
+O Prometheus e o Grafana são o caminho de produção, mas para **desenvolvimento** existe uma
+ferramenta embutida que mostra as mesmas métricas de telemetry — mais requisições, processos
+e o estado da BEAM — em um painel ao vivo, sem subir infraestrutura nenhuma. É o
+LiveDashboard.
+
+👉 [Phoenix LiveDashboard](./live-dashboard)

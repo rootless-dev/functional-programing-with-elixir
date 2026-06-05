@@ -1,0 +1,457 @@
+---
+sidebar_position: 4
+title: "Sessões e plugs de autenticação"
+description: "Como o login por sessão funciona e como proteger rotas com plugs no router."
+---
+
+# Sessões e plugs de autenticação
+
+Quando você roda `mix phx.gen.auth`, o Phoenix gera um sistema de login pronto: cadastro,
+confirmação por e-mail, troca de senha e — o que nos interessa aqui — **sessões** e os
+**plugs** que protegem suas rotas. Nesta lição vamos abrir essa caixa-preta e entender como
+o login "lembra" de quem você é entre requisições, e como você bloqueia ou libera rotas para
+usuários autenticados.
+
+A descrição de código abaixo é **ilustrativa**: ela segue de perto o que o gerador produz,
+mas o seu projeto pode ter nomes de módulo levemente diferentes (`MeuApp` em vez de
+`Accounts`, por exemplo). O importante é o **mecanismo**, não os nomes exatos.
+
+## 🎯 O que você vai aprender
+
+- Como o HTTP é **stateless** e por que isso exige um **token de sessão** guardado em cookie.
+- Como o token é **validado a cada request** e transformado no usuário atual.
+- Os três plugs centrais: `fetch_current_user`, `require_authenticated_user` e
+  `redirect_if_user_is_authenticated`.
+- Como **encadear** esses plugs em pipelines do router com `pipe_through` para proteger
+  **grupos** de rotas de uma vez.
+- Como ler `conn.assigns.current_user` em controllers e templates.
+
+## 📖 O problema: HTTP não tem memória
+
+Cada requisição HTTP é **independente**. O servidor recebe um request, responde e
+**esquece** tudo. Na próxima requisição do mesmo navegador, o servidor não tem ideia de que
+foi "a mesma pessoa". Isso é o que chamamos de protocolo **stateless** (sem estado).
+
+Então como um site sabe que **você** está logado depois de digitar a senha uma única vez? A
+resposta é a **sessão**: o servidor guarda um identificador no navegador (em um **cookie**) e,
+a cada requisição, o navegador devolve esse cookie. O servidor olha o identificador e
+descobre quem você é.
+
+No Phoenix, a peça que ativa isso é o plug `:fetch_session`, já presente no pipeline
+`:browser` do seu router:
+
+```elixir
+# lib/meu_app_web/router.ex
+pipeline :browser do
+  plug :accepts, ["html"]
+  plug :fetch_session
+  plug :fetch_live_flash
+  plug :put_root_layout, html: {MeuAppWeb.Layouts, :root}
+  plug :protect_from_forgery
+  plug :put_secure_browser_headers
+  plug :fetch_current_user   # <- adicionado pelo phx.gen.auth
+end
+```
+
+O `:fetch_session` apenas lê o cookie de sessão e disponibiliza seu conteúdo. Quem entende
+**o que** está dentro dele e o transforma em um usuário é o `fetch_current_user`, que veremos
+em instantes.
+
+:::tip[Vindo de POO]
+Em um framework Web orientado a objetos (Spring Security, ASP.NET, Rails), você conhece o
+conceito de **principal** da requisição: o objeto que representa "quem está autenticado
+agora". O `conn.assigns.current_user` do Phoenix é exatamente isso — o **principal** da
+requisição. A diferença é que, em Elixir, ele não é um campo mutável de um objeto de contexto
+de thread: é só mais um dado **imutável** dentro da `conn`, colocado lá por um plug. Cada
+requisição carrega a sua própria `conn`, sem estado global compartilhado entre threads.
+:::
+
+## 📖 O token de sessão: o que realmente fica no cookie
+
+Um detalhe importante de segurança: o cookie **não** guarda o `id` do usuário diretamente, e
+muito menos a senha. Ele guarda um **token de sessão** — uma sequência aleatória de bytes,
+sem significado por si só.
+
+Quando você faz login, o `phx.gen.auth` gera esse token, **guarda um hash dele no banco**
+(na tabela `users_tokens`) e coloca o token no cookie de sessão:
+
+```elixir
+# trecho ilustrativo do contexto de contas (lib/meu_app/accounts.ex)
+def generate_user_session_token(user) do
+  {token, user_token} = UserToken.build_session_token(user)
+  Repo.insert!(user_token)
+  token
+end
+
+def get_user_by_session_token(token) do
+  {:ok, query} = UserToken.verify_session_token_query(token)
+  Repo.one(query)
+end
+```
+
+A cada requisição, o servidor pega o token do cookie, procura o hash correspondente no banco
+e descobre **qual usuário** aquele token representa. Como o que viaja no cookie é só o token
+(não o hash que está no banco), mesmo que alguém leia o banco não consegue reconstruir um
+cookie válido facilmente. E para **deslogar**, basta apagar a linha do token no banco: o
+cookie antigo deixa de valer.
+
+:::note
+Por que um token em vez do `id` do usuário direto no cookie? Porque o token é **revogável**.
+Se você guardasse `user_id: 42` no cookie assinado, não teria como invalidá-lo no servidor
+sem trocar a chave secreta de todos. Com tokens no banco, você apaga **um** token (logout em
+um dispositivo) ou **todos** (logout em todos os dispositivos) quando quiser.
+:::
+
+## 📖 `fetch_current_user`: do token ao usuário
+
+Este é o plug que faz a ponte entre "tem um token no cookie" e "este é o usuário". Ele roda
+em **toda** requisição do pipeline `:browser`. O gerador o coloca em um módulo de plugs de
+autenticação (algo como `MeuAppWeb.UserAuth`):
+
+```elixir
+# lib/meu_app_web/user_auth.ex (ilustrativo)
+def fetch_current_user(conn, _opts) do
+  {user_token, conn} = ensure_user_token(conn)
+  user = user_token && Accounts.get_user_by_session_token(user_token)
+  assign(conn, :current_user, user)
+end
+
+defp ensure_user_token(conn) do
+  if token = get_session(conn, :user_token) do
+    {token, conn}
+  else
+    {nil, conn}
+  end
+end
+```
+
+O ponto-chave está na última linha: `assign(conn, :current_user, user)`. O plug **coloca** o
+usuário (ou `nil`, se não houver sessão válida) dentro de `conn.assigns`, sob a chave
+`:current_user`. A partir daí, qualquer controller, view ou template consegue ler
+`conn.assigns.current_user`.
+
+Repare que `fetch_current_user` **nunca bloqueia** ninguém. Se não há sessão, ele
+simplesmente coloca `nil`. Ele só **identifica**; quem **decide** se um anônimo pode passar é
+outro plug.
+
+:::tip[Vindo de POO]
+Pense no `fetch_current_user` como um **filtro/middleware** que roda no começo da cadeia e
+preenche o contexto de segurança da requisição — o equivalente a um `SecurityContextHolder`
+sendo populado antes de o controller rodar. A diferença é que, aqui, ele não preenche um
+estado global; ele devolve uma **nova** `conn` com o usuário anexado, e essa `conn` segue
+fluindo pelos próximos plugs. Plugs são funções que recebem `conn` e devolvem `conn` —
+exatamente como uma cadeia de middlewares, só que sem mutação.
+:::
+
+## 📖 Os plugs que decidem quem passa
+
+Identificar o usuário é metade do trabalho. A outra metade é **autorizar** o acesso. O
+`phx.gen.auth` gera dois plugs de decisão:
+
+### `require_authenticated_user`: barra anônimos
+
+Este plug interrompe a requisição se **não** houver usuário logado, redirecionando para a
+tela de login:
+
+```elixir
+# lib/meu_app_web/user_auth.ex (ilustrativo)
+def require_authenticated_user(conn, _opts) do
+  if conn.assigns.current_user do
+    conn
+  else
+    conn
+    |> put_flash(:error, "Você precisa entrar para acessar esta página.")
+    |> maybe_store_return_to()
+    |> redirect(to: ~p"/users/log-in")
+    |> halt()
+  end
+end
+```
+
+Duas coisas merecem destaque:
+
+- Ele depende de `conn.assigns.current_user` **já existir** — ou seja, depende de o
+  `fetch_current_user` ter rodado **antes** dele. Por isso a ordem dos plugs importa.
+- O `halt(conn)` é o que **interrompe a cadeia**. Sem ele, a requisição continuaria para o
+  controller mesmo após o redirect, e o Phoenix reclamaria de tentar enviar duas respostas.
+
+### `redirect_if_user_is_authenticated`: o oposto
+
+Para páginas que **só** fazem sentido para quem **não** está logado — login, cadastro,
+recuperação de senha —, você não quer mostrar o formulário a quem já entrou. Este plug
+redireciona o usuário **já autenticado** para longe dessas telas:
+
+```elixir
+# lib/meu_app_web/user_auth.ex (ilustrativo)
+def redirect_if_user_is_authenticated(conn, _opts) do
+  if conn.assigns.current_user do
+    conn
+    |> redirect(to: ~p"/")
+    |> halt()
+  else
+    conn
+  end
+end
+```
+
+## 📖 Usando os plugs no router com pipelines
+
+Aqui está a parte que amarra tudo. Em vez de aplicar `require_authenticated_user` rota por
+rota, você o agrupa em uma **pipeline** e usa `pipe_through` para aplicá-la a um **bloco
+inteiro** de rotas:
+
+```elixir
+# lib/meu_app_web/router.ex (ilustrativo)
+defmodule MeuAppWeb.Router do
+  use MeuAppWeb, :router
+
+  import MeuAppWeb.UserAuth
+
+  pipeline :browser do
+    plug :accepts, ["html"]
+    plug :fetch_session
+    plug :fetch_live_flash
+    plug :put_root_layout, html: {MeuAppWeb.Layouts, :root}
+    plug :protect_from_forgery
+    plug :put_secure_browser_headers
+    plug :fetch_current_user
+  end
+
+  # Rotas públicas: passam só pelo :browser
+  scope "/", MeuAppWeb do
+    pipe_through :browser
+
+    get "/", PageController, :home
+    get "/sobre", PageController, :sobre
+  end
+
+  # Rotas só para quem NÃO está logado
+  scope "/", MeuAppWeb do
+    pipe_through [:browser, :redirect_if_user_is_authenticated]
+
+    get "/users/register", UserRegistrationController, :new
+    post "/users/register", UserRegistrationController, :create
+    get "/users/log-in", UserSessionController, :new
+    post "/users/log-in", UserSessionController, :create
+  end
+
+  # Rotas protegidas: exigem usuário autenticado
+  scope "/", MeuAppWeb do
+    pipe_through [:browser, :require_authenticated_user]
+
+    get "/painel", DashboardController, :index
+    resources "/projetos", ProjetoController
+  end
+end
+```
+
+Repare em três coisas:
+
+- `import MeuAppWeb.UserAuth` traz os plugs (`fetch_current_user`, etc.) para o router. Eles
+  são funções, e o router os usa como **function plugs**.
+- `fetch_current_user` está dentro do pipeline `:browser`, então **todas** as rotas que usam
+  `:browser` já têm o usuário identificado (ou `nil`).
+- Os plugs de **decisão** entram na lista do `pipe_through`. A ordem na lista é a ordem de
+  execução: primeiro `:browser` (que identifica o usuário), **depois**
+  `:require_authenticated_user` (que decide se ele passa). Inverter essa ordem quebraria tudo,
+  porque o plug de decisão leria um `current_user` que ainda não foi preenchido.
+
+:::tip[Vindo de POO]
+Isto é o equivalente declarativo de proteger um pacote de endpoints com uma anotação ou uma
+regra de URL. Em Spring você escreveria algo como
+`http.authorizeRequests().antMatchers("/painel/**").authenticated()`; em Rails, um
+`before_action :authenticate_user!`. O `pipe_through [:browser, :require_authenticated_user]`
+faz o mesmo papel: aplica a regra de autorização a **todo** o `scope` de uma vez, em vez de
+repetir a verificação em cada controller. A vantagem do modelo de plugs é que a "cadeia de
+filtros" fica **visível e explícita** no router — você lê o arquivo e sabe exatamente o que
+roda, em que ordem.
+:::
+
+## 📖 Lendo o usuário no controller e no template
+
+Depois que os plugs rodaram, o usuário (ou `nil`) está em `conn.assigns.current_user`. No
+controller, você o acessa direto:
+
+```elixir
+# lib/meu_app_web/controllers/dashboard_controller.ex
+defmodule MeuAppWeb.DashboardController do
+  use MeuAppWeb, :controller
+
+  def index(conn, _params) do
+    user = conn.assigns.current_user
+    projetos = Projetos.listar_do_usuario(user.id)
+    render(conn, :index, projetos: projetos)
+  end
+end
+```
+
+Como essa rota está protegida por `require_authenticated_user`, você tem a **garantia** de
+que `current_user` não é `nil` aqui — o plug já barrou os anônimos antes do controller rodar.
+
+Nos templates (HEEx), os assigns da `conn` ficam disponíveis como assigns do template. Um
+padrão comum é mostrar conteúdo diferente conforme o usuário estar logado:
+
+```heex
+<%= if @current_user do %>
+  <span>Olá, {@current_user.email}</span>
+  <.link href={~p"/users/log-out"} method="delete">Sair</.link>
+<% else %>
+  <.link href={~p"/users/log-in"}>Entrar</.link>
+<% end %>
+```
+
+:::note
+Em **LiveView**, a história é parecida mas tem um detalhe extra: como o LiveView roda em uma
+conexão WebSocket separada do request HTTP, ele não enxerga `conn.assigns` diretamente. O
+`phx.gen.auth` resolve isso com um hook `on_mount` (algo como
+`MeuAppWeb.UserAuth.on_mount/4`) que coloca o `:current_user` em `socket.assigns`. O conceito
+é o mesmo — identificar o usuário e anexá-lo ao estado da conexão —, mas o mecanismo é
+`on_mount` no `live_session` em vez de plug no `pipe_through`.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer o `require_authenticated_user` em uma rota que deveria ser protegida.** Esse é o
+erro mais perigoso, porque **não gera erro nenhum**: a página simplesmente fica acessível a
+qualquer um. Se você adicionar uma rota nova de área restrita, coloque-a dentro de um `scope`
+com `pipe_through [:browser, :require_authenticated_user]` — não dependa de checar o usuário
+manualmente em cada controller, porque mais cedo ou mais tarde você vai esquecer de um.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `fetch_current_user` no pipeline `:browser`.** Sem ele, `conn.assigns` nunca
+  recebe `:current_user`, e qualquer plug ou template que tente ler `conn.assigns.current_user`
+  vai estourar com `KeyError` (a chave nem existe). Os plugs de decisão **dependem** de o
+  `fetch_current_user` ter rodado antes.
+- **Inverter a ordem dos plugs no `pipe_through`.** Escrever
+  `pipe_through [:require_authenticated_user, :browser]` faz o plug de decisão rodar **antes**
+  de o usuário ser identificado, lendo um `current_user` que ainda não existe.
+- **Esquecer o `halt()` em um plug que redireciona.** Sem `halt(conn)`, a cadeia continua e o
+  controller também responde, gerando o erro de "resposta já enviada".
+- **Confiar no `redirect_if_user_is_authenticated` como proteção.** Ele **não** protege nada —
+  só esconde telas de login de quem já entrou. Quem barra anônimos em área restrita é o
+  `require_authenticated_user`. São papéis opostos.
+
+## ✏️ Exercícios
+
+Pense em cada um considerando o router ilustrativo acima.
+
+**1. 🟢** Você criou um `RelatorioController` que só usuários logados podem ver. Em qual
+`scope` do router você colocaria a rota `get "/relatorios", RelatorioController, :index` e com
+qual `pipe_through`?
+
+**2. 🟢** No template do cabeçalho, escreva o trecho HEEx que mostra o e-mail do usuário e um
+link "Sair" **quando houver** alguém logado, e um link "Entrar" caso contrário.
+
+**3. 🟡** Explique, em uma ou duas frases, por que a rota de login (`get "/users/log-in"`) usa
+`redirect_if_user_is_authenticated` e **não** `require_authenticated_user`.
+
+**4. 🟡** No controller abaixo, a rota está protegida por `require_authenticated_user`.
+Reescreva o `index/2` para usar o usuário atual e listar apenas os projetos dele. Por que você
+**não** precisa checar se `current_user` é `nil`?
+
+```elixir
+def index(conn, _params) do
+  projetos = Projetos.listar_todos()
+  render(conn, :index, projetos: projetos)
+end
+```
+
+**5. 🔴** Um colega reclamou que a página `/painel` "às vezes mostra que o usuário não está
+logado, mesmo logado". Olhando o pipeline `:browser` dele, você encontra a linha
+`plug :fetch_current_user` **comentada**. Explique por que esse sintoma acontece e o que
+exatamente quebra ao tentar ler `conn.assigns.current_user`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+A rota vai no `scope` protegido, com `pipe_through [:browser, :require_authenticated_user]`:
+
+```elixir
+scope "/", MeuAppWeb do
+  pipe_through [:browser, :require_authenticated_user]
+
+  get "/painel", DashboardController, :index
+  resources "/projetos", ProjetoController
+  get "/relatorios", RelatorioController, :index   # <- aqui
+end
+```
+
+Assim ela herda a mesma proteção das demais rotas restritas, sem precisar de verificação
+manual.
+
+**2.**
+
+```heex
+<%= if @current_user do %>
+  <span>{@current_user.email}</span>
+  <.link href={~p"/users/log-out"} method="delete">Sair</.link>
+<% else %>
+  <.link href={~p"/users/log-in"}>Entrar</.link>
+<% end %>
+```
+
+**3.**
+
+A tela de login serve para quem **ainda não** entrou. Se você usasse
+`require_authenticated_user`, ela barraria justamente o anônimo que precisa logar (e o
+mandaria... para a tela de login, em loop). O `redirect_if_user_is_authenticated` faz o
+oposto correto: só tira de lá quem **já** está logado, para que não veja o formulário à toa.
+
+**4.**
+
+```elixir
+def index(conn, _params) do
+  user = conn.assigns.current_user
+  projetos = Projetos.listar_do_usuario(user.id)
+  render(conn, :index, projetos: projetos)
+end
+```
+
+Não é preciso checar `nil` porque a rota está dentro de um `scope` com
+`pipe_through [:browser, :require_authenticated_user]`. Esse plug **interrompe** (`halt`) a
+requisição de qualquer anônimo **antes** de o controller rodar. Quando o `index/2` executa,
+há a garantia de que `current_user` é um usuário de verdade.
+
+**5.**
+
+Com `plug :fetch_current_user` comentado, nada coloca a chave `:current_user` em
+`conn.assigns`. Então:
+
+- Se algum código fizer `conn.assigns.current_user`, ele estoura com **`KeyError`**, porque a
+  chave **não existe** no mapa de assigns (é diferente de existir e valer `nil`).
+- Se o template usar `@current_user`, dependendo de como for acessado, ele pode tratar como
+  ausente e mostrar a versão "deslogado" mesmo para quem tem sessão válida.
+
+A causa raiz é a mesma: o token até está no cookie, mas **ninguém o traduziu em usuário**,
+porque o plug que faz essa tradução não está mais rodando. A correção é reativar
+`plug :fetch_current_user` no pipeline `:browser`.
+
+</details>
+
+## 📎 Resumo
+
+- HTTP é **stateless**; a **sessão** (um cookie com um **token**) é o que faz o servidor
+  "lembrar" de quem você é entre requisições.
+- O cookie guarda um **token aleatório**, não o `id` nem a senha. O servidor casa esse token
+  com um hash no banco — o que torna a sessão **revogável** (logout = apagar o token).
+- **`fetch_current_user`** roda em toda requisição, traduz o token em usuário e o coloca em
+  **`conn.assigns.current_user`** (ou `nil`). Ele **identifica**, não bloqueia.
+- **`require_authenticated_user`** barra anônimos (redirect + `halt`);
+  **`redirect_if_user_is_authenticated`** faz o oposto, tirando logados das telas de login.
+- No router, você agrupa esses plugs em **pipelines** e os aplica a blocos de rotas com
+  **`pipe_through`** — a ordem importa: identifique o usuário **antes** de decidir se ele passa.
+- Em controllers e templates, leia o **principal** da requisição em `conn.assigns.current_user`
+  / `@current_user`.
+
+## ➡️ Próximos passos
+
+Vimos a autenticação por **sessão**, ideal para um navegador que guarda cookies. Mas e quando
+o cliente é uma **API**, um app mobile ou um serviço que não tem cookies? Aí entram os
+**tokens** assinados, como os JWT — credenciais autocontidas que viajam em cada requisição.
+
+👉 [Tokens e JWT](./tokens-e-jwt)

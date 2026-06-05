@@ -1,0 +1,579 @@
+---
+sidebar_position: 2
+title: "WebSockets e Sockets"
+description: "O que são WebSockets e como o Phoenix Socket gerencia a conexão e a autenticação inicial."
+---
+
+# WebSockets e Sockets
+
+Até agora, quase tudo que vimos na web seguiu o ritmo do HTTP: o cliente pergunta, o servidor
+responde, a conexão fecha. Mas e quando o **servidor** precisa avisar o cliente de algo —
+uma mensagem nova, uma cotação que mudou, alguém digitando do outro lado? Para isso existe o
+**WebSocket**, e o Phoenix tem uma porta de entrada própria para ele: o **Socket**. Vamos
+entender as duas coisas com calma.
+
+## 🎯 O que você vai aprender
+
+- A diferença entre o ciclo **request/response** do HTTP e a conexão **persistente e
+  bidirecional** de um WebSocket.
+- O que é o **`Phoenix.Socket`** e por que ele é a **porta de entrada** das conexões em tempo real.
+- Como o callback **`connect/3`** **autentica** a conexão, lê _params_/_token_ e guarda dados em `socket.assigns`.
+- O papel do callback **`id/1`** para **identificar** uma conexão e poder desconectá-la depois.
+- Como o socket é **declarado no `Endpoint`** e mapeia **tópicos** para **Channels**.
+
+:::note
+Esta lição é **ilustrativa** e usa o **Phoenix** como exemplo concreto. A ideia de "uma
+camada que aceita e autentica a conexão antes de qualquer troca de mensagens" vale para
+qualquer plataforma de tempo real; aqui mostramos como o Phoenix materializa isso.
+:::
+
+## 📖 HTTP é uma pergunta de cada vez
+
+No modelo clássico da web, cada interação é um ciclo fechado: o navegador **abre** uma
+conexão, **envia** uma requisição, **recebe** uma resposta e a conexão se encerra. Se você
+quer saber se algo mudou no servidor, precisa **perguntar de novo**.
+
+```text
+Cliente:  GET /mensagens  ───────────►  Servidor
+Cliente:  ◄───────────  200 OK + corpo   Servidor
+(conexão fecha)
+
+... 5 segundos depois, para saber se há algo novo ...
+
+Cliente:  GET /mensagens  ───────────►  Servidor
+Cliente:  ◄───────────  200 OK + corpo   Servidor
+```
+
+Isso funciona muito bem para carregar uma página. Mas para algo **ao vivo** — um chat, um
+painel que atualiza sozinho — ficar perguntando "tem novidade? e agora? e agora?" (técnica
+chamada de _polling_) é desperdício: a maioria das perguntas volta com "não, nada novo", e
+ainda assim você pagou uma conexão inteira por cada pergunta.
+
+## 📖 WebSocket: uma conexão que fica aberta
+
+Um **WebSocket** resolve isso virando o jogo. O cliente abre **uma** conexão e ela
+**permanece aberta**. A partir daí, os **dois lados** podem enviar mensagens a qualquer
+momento, sem precisar pedir permissão de novo. É **persistente** (não fecha a cada mensagem)
+e **bidirecional** (servidor fala com cliente e vice-versa).
+
+```text
+Cliente  ──── abre conexão (handshake) ────►  Servidor
+Cliente  ◄═════════ conexão aberta ═════════►  Servidor
+         ──── "entrei na sala 7" ──────────►
+         ◄──── "Bia: olá pessoal" ──────────   (servidor empurrou, sem o cliente pedir)
+         ◄──── "Caio entrou" ────────────────
+         ──── "oi Bia!" ─────────────────────►
+         (a conexão continua aberta o tempo todo)
+```
+
+Curiosamente, um WebSocket **começa** como uma requisição HTTP comum: o cliente faz um `GET`
+especial pedindo um _upgrade_ de protocolo. Se o servidor aceitar, aquela mesma conexão TCP
+**deixa de ser** HTTP e passa a falar o protocolo WebSocket. Esse momento inicial — o
+**_handshake_** — é exatamente onde o Phoenix nos deixa **autenticar** quem está entrando.
+Guarde essa ideia: é o coração desta lição.
+
+:::tip[Vindo de POO]
+Se você já usou a `WebSocket` API do navegador (`new WebSocket(url)`), o `WebSocketSession`
+do Spring, o ActionCable do Rails ou `socket.io` no Node, o conceito é o mesmo: uma conexão
+de longa duração com eventos de `open`, `message`, `close` e `error`. Comparado a uma **SPA**
+que fica fazendo `fetch` em loop (_polling_) para parecer "ao vivo", o WebSocket inverte o
+fluxo — o servidor **empurra** a novidade no instante em que ela acontece, sem o cliente ficar
+perguntando. O que o Phoenix acrescenta é uma camada de organização (Socket + Channels) por
+cima do WebSocket cru, parecida com a relação entre um `Controller` e a requisição HTTP bruta.
+:::
+
+## 📖 O `Phoenix.Socket` é a porta de entrada
+
+No Phoenix, a conexão WebSocket não chega direto num Channel. Ela passa primeiro por um
+**Socket** — um módulo que usa `Phoenix.Socket`. Pense nele como o **porteiro do prédio**: é
+quem **recebe** a conexão, **decide se ela entra** e, uma vez lá dentro, sabe **para qual
+sala (Channel)** cada visitante quer ir.
+
+```text
+   navegador                Phoenix
+  ┌─────────┐           ┌──────────────────────────────────┐
+  │ WebSocket│ ──conexão► │  UserSocket (porteiro)           │
+  └─────────┘           │   ├─ connect/3  (autentica?)      │
+                        │   ├─ id/1       (quem é?)          │
+                        │   └─ channel "room:*" → RoomChannel│
+                        └──────────────────────────────────┘
+```
+
+Um Socket faz **duas** coisas distintas:
+
+1. **Gerencia a conexão inteira** — autentica no início (`connect/3`) e dá uma identidade a
+   ela (`id/1`).
+2. **Roteia tópicos para Channels** — cada `channel "padrão", ModuloChannel` diz "mensagens
+   cujo tópico casa com este padrão vão para este Channel". Os **Channels** em si (as "salas")
+   são tema da próxima lição.
+
+Vamos ver o módulo Socket por inteiro e depois dissecar cada parte:
+
+```elixir
+# lib/meu_app_web/channels/user_socket.ex
+defmodule MeuAppWeb.UserSocket do
+  use Phoenix.Socket
+
+  # Roteamento de tópicos para Channels:
+  # qualquer tópico que comece com "room:" é tratado pelo RoomChannel.
+  channel "room:*", MeuAppWeb.RoomChannel
+
+  # connect/3 roda UMA vez, no handshake. É aqui que autenticamos.
+  @impl true
+  def connect(%{"token" => token}, socket, _connect_info) do
+    case verificar_token(token) do
+      {:ok, user_id} ->
+        # Carregamos o usuário e o guardamos INTEIRO em :current_user.
+        # Assim, todo Channel/Presence desta conexão tem acesso a
+        # current_user.id, current_user.name, current_user.email, etc.
+        user = Accounts.get_user!(user_id)
+        {:ok, assign(socket, :current_user, user)}
+
+      :error ->
+        # Conexão recusada: o cliente recebe a porta na cara.
+        :error
+    end
+  end
+
+  # Sem token nos params? Recusa direto.
+  def connect(_params, _socket, _connect_info) do
+    :error
+  end
+
+  # id/1 dá uma identidade estável à conexão (veja a seção sobre id/1).
+  @impl true
+  def id(socket), do: "user_socket:#{socket.assigns.current_user.id}"
+
+  defp verificar_token(token) do
+    # Exemplo didático. Em produção você usaria Phoenix.Token.verify/4
+    # ou validaria uma sessão/JWT de verdade.
+    case Integer.parse(token) do
+      {user_id, ""} -> {:ok, user_id}
+      _ -> :error
+    end
+  end
+end
+```
+
+:::tip[Por que guardar o usuário inteiro?]
+Poderíamos guardar só o `:user_id`, mas aí cada Channel teria que ir ao banco buscar nome,
+e-mail e afins toda vez. Guardando **o usuário** (`:current_user`) **uma vez** no `connect/3`,
+todos os Channels e o Presence daquela conexão leem `socket.assigns.current_user.id`,
+`socket.assigns.current_user.name`, etc., sem nenhuma consulta extra. É o mesmo
+`:current_user` que você já viu nos plugs de autenticação — agora vivendo na conexão WebSocket.
+O custo é **uma** consulta no handshake; o ganho é uma identidade rica e confiável em todo
+o resto. Use `current_user.name`/`current_user.email` conforme os campos do **seu** schema
+`Accounts.User` (se o seu schema chama o campo de `nome`, leia `current_user.nome`).
+:::
+
+### `connect/3`: autenticar o handshake
+
+O callback **`connect/3`** roda **uma única vez por conexão**, no exato momento do handshake,
+**antes** de qualquer mensagem trafegar. Ele recebe três argumentos:
+
+- **`params`** — um mapa com o que o cliente mandou ao abrir a conexão (tipicamente um `token`).
+- **`socket`** — a estrutura `Phoenix.Socket` que representa **esta** conexão.
+- **`connect_info`** — metadados da conexão (cabeçalhos, _peer_, sessão), úteis para checagens
+  extras.
+
+Seu trabalho é devolver:
+
+- **`{:ok, socket}`** para **aceitar** a conexão (geralmente depois de guardar dados com `assign/3`); ou
+- **`:error`** para **recusar**.
+
+Repare que usamos **pattern matching na cabeça da função**, exatamente como na lição de
+funções: a primeira cláusula só casa quando há um `"token"` nos params; a segunda cláusula
+(`_params`) é o "pega-tudo" que recusa qualquer conexão sem token. Esse é o jeito idiomático
+Elixir de tratar "tem credencial" e "não tem credencial" sem um `if` aninhado.
+
+O `assign/3` aqui é fundamental: o que você guarda em `socket.assigns` durante o `connect/3`
+fica **disponível para todos os Channels** daquela conexão. É assim que o usuário autenticado
+no porteiro chega depois nas "salas", sem precisar autenticar de novo a cada mensagem.
+
+```elixir
+# Depois de {:ok, assign(socket, :current_user, user)}, em qualquer Channel
+# daquela conexão você pode ler:
+socket.assigns.current_user       # => o usuário autenticado no handshake
+socket.assigns.current_user.id    # => o id dele
+socket.assigns.current_user.name  # => o nome dele (conforme o seu schema)
+```
+
+### Como o cliente manda o token (o caminho completo)
+
+Falamos que "o servidor injeta o token no HTML e o JS lê", mas onde, exatamente? Vamos
+percorrer o caminho **inteiro** — do servidor que assina até o navegador que envia —, numa
+única estratégia: uma tag **`<meta>`** no _layout_ raiz.
+
+**1. Assine o token onde você TEM o usuário logado.** Um lugar natural é um _plug_ no router
+(ou no controller). Ele lê `conn.assigns.current_user` (posto lá pelo seu sistema de
+autenticação) e guarda o token assinado em `conn.assigns`:
+
+```elixir
+# lib/meu_app_web/plugs/put_user_token.ex
+defmodule MeuAppWeb.Plugs.PutUserToken do
+  import Plug.Conn
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    case conn.assigns[:current_user] do
+      nil ->
+        conn
+
+      user ->
+        # "user socket" é só um namespace/salt do token (veja a nota abaixo).
+        token = Phoenix.Token.sign(MeuAppWeb.Endpoint, "user socket", user.id)
+        assign(conn, :user_token, token)
+    end
+  end
+end
+```
+
+Plugue-o no _pipeline_ `:browser` do router, **depois** do plug que carrega o usuário:
+
+```elixir
+# lib/meu_app_web/router.ex
+pipeline :browser do
+  # ... plug que coloca :current_user em conn.assigns ...
+  plug MeuAppWeb.Plugs.PutUserToken
+end
+```
+
+**2. Emita o token no _layout raiz_.** No Phoenix 1.7+, o layout raiz é
+`lib/meu_app_web/components/layouts/root.html.heex`. Como ele é renderizado com os `assigns`
+da `conn`, basta ler `@user_token` numa `<meta>` dentro do `<head>`:
+
+```heex
+<head>
+  <meta name="csrf-token" content={get_csrf_token()} />
+  <meta name="user-token" content={@user_token} />
+  <%!-- ... resto do head ... --%>
+</head>
+```
+
+**3. Leia a `<meta>` no JavaScript** e passe o valor em `params`:
+
+```js
+// assets/js/user_socket.js
+import {Socket} from "phoenix"
+
+// Lê o token que o servidor escreveu na <meta> do root.html.heex.
+let token = document.querySelector("meta[name='user-token']").getAttribute("content")
+
+let socket = new Socket("/socket", {params: {token: token}})
+
+socket.connect()
+```
+
+O `{params: {token: token}}` é justamente o que chega no **primeiro** argumento de
+`connect/3` lá no servidor. O ciclo se fecha: o servidor **assina** (plug) → **injeta**
+(`<meta>` no `root.html.heex`) → o JS **lê** (`querySelector`) → **envia** (`params`) → o
+porteiro **confere** (`connect/3`).
+
+:::note[`<meta>` ou `window.userToken`?]
+Você verá por aí duas formas de entregar o token ao JS: a tag **`<meta name="user-token">`**
+(que lemos com `document.querySelector`) e um **`<script>window.userToken = "..."</script>`**
+(que lemos como `window.userToken`). As duas são **equivalentes** — escolha uma e seja
+consistente. Neste curso padronizamos a **`<meta>`**, porque convive bem com a `meta`
+de CSRF que o Phoenix já gera e evita poluir o escopo global do navegador.
+:::
+
+### `id/1`: dar identidade à conexão
+
+O callback **`id/1`** devolve uma **string única** que identifica a conexão — ou `nil`, se
+você não precisar identificá-la. Para que serve isso? Para conseguir **encontrar e
+desconectar** uma conexão depois, de fora.
+
+O caso clássico: o usuário fez **logout**, ou você **revogou** o acesso dele, ou ele trocou
+a senha. Você quer derrubar **todas** as conexões WebSocket daquele usuário imediatamente.
+Como cada conexão dele tem o `id` `"user_socket:42"`, basta um comando:
+
+```elixir
+# Derruba todas as conexões cujo id/1 devolveu "user_socket:42".
+# O cliente é desconectado e (por padrão) tenta reconectar — e aí
+# o connect/3 roda de novo, agora reprovando o token revogado.
+MeuAppWeb.Endpoint.broadcast("user_socket:42", "disconnect", %{})
+```
+
+Sem um `id/1` estável, você não teria como dizer "derrube **este** usuário". Por isso é comum
+o `id/1` ser derivado de algo que você guardou em `assigns` no `connect/3` — aqui,
+`socket.assigns.current_user.id`.
+
+## 📖 Declarando o socket no `Endpoint`
+
+Um módulo Socket sozinho não faz nada — ele precisa ser **plugado** no `Endpoint`, o ponto de
+entrada de toda a aplicação web Phoenix. É lá que dizemos "exponha este Socket nesta URL":
+
+```elixir
+# lib/meu_app_web/endpoint.ex
+defmodule MeuAppWeb.Endpoint do
+  use Phoenix.Endpoint, otp_app: :meu_app
+
+  # Expõe o UserSocket no caminho "/socket".
+  # O transporte :websocket é o que estamos estudando;
+  # :longpoll é um fallback para clientes sem WebSocket.
+  socket "/socket", MeuAppWeb.UserSocket,
+    websocket: true,
+    longpoll: false
+
+  # ... plugs, static, router etc.
+end
+```
+
+A partir daqui, o caminho `/socket/websocket` aceita conexões WebSocket e as encaminha para o
+seu `UserSocket`. Note que **a URL** (`"/socket"`) vive no `Endpoint`, enquanto **os tópicos**
+(`"room:*"`) vivem dentro do próprio módulo Socket. São duas camadas de roteamento: uma para
+**entrar no prédio**, outra para **escolher a sala**.
+
+:::tip[Vindo de POO]
+Se o `Endpoint` lembra o `web.xml`/`SecurityFilterChain` do Spring ou o `routes.rb` do Rails,
+a intuição está certa: é o lugar onde você declara **quais portas existem** e **quem cuida de
+cada uma**. A diferença é que aqui declaramos uma porta para **conexões persistentes**, não só
+para requisições HTTP avulsas. E, ao contrário do `connect` de um cliente WebSocket no Spring
+(onde você costuma autenticar via interceptor configurado à parte), no Phoenix a autenticação
+fica **dentro** do próprio `connect/3` — uma função normal, com pattern matching, que você lê
+de cima a baixo.
+:::
+
+## 📖 O caminho completo de uma conexão
+
+Juntando as peças, eis o que acontece quando um navegador entra:
+
+```text
+1. JS:        new Socket("/socket", {params: {token}}).connect()
+2. Endpoint:  recebe o handshake em /socket/websocket
+3. UserSocket.connect/3:
+      token válido?  → {:ok, socket}  (segue, com current_user em assigns)
+      token inválido? → :error        (conexão recusada, fim)
+4. UserSocket.id/1:  "user_socket:42"  (identidade da conexão)
+5. cliente entra num tópico, ex. "room:7"
+6. UserSocket: "room:*" casa → encaminha para RoomChannel  (próxima lição)
+```
+
+Os passos 1 a 4 — **abrir, autenticar e identificar** — são o território do Socket, e foco
+desta lição. Os passos 5 e 6 — **entrar numa sala e trocar mensagens** — são o território dos
+**Channels**, que veremos a seguir.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Não autenticar no `connect/3` (aceitar qualquer conexão).** O erro mais perigoso é deixar o
+`connect/3` assim:
+
+```elixir
+# PERIGOSO: aceita absolutamente qualquer conexão.
+def connect(_params, socket, _connect_info) do
+  {:ok, socket}
+end
+```
+
+Isso abre seu sistema de tempo real para **qualquer um** na internet. Como o `connect/3` é o
+**único** ponto de autenticação da conexão, é **aqui** que você precisa exigir e verificar a
+credencial. Se nada veio, ou se o token é inválido, devolva **`:error`**. Pense no `connect/3`
+como o `plug :require_authenticated_user` do mundo WebSocket: pular essa checagem é deixar a
+porta escancarada.
+:::
+
+Outros tropeços frequentes:
+
+- **Confundir autenticar a _conexão_ com autorizar o _tópico_.** O `connect/3` decide se a
+  pessoa **entra no prédio**. Quem decide se ela pode entrar **naquela sala específica**
+  (ex.: "este usuário pode ver `room:7`?") é o `join/3` do **Channel** — assunto da próxima
+  lição. Autenticar a conexão **não** autoriza automaticamente todos os tópicos.
+- **Esquecer de guardar dados em `assigns` no `connect/3`.** Se você verifica o token mas não
+  faz `assign(socket, :current_user, ...)`, os Channels não terão como saber quem é o usuário, e
+  você acabará reautenticando a cada mensagem.
+- **Ler um assign que nunca foi definido.** Se o `connect/3` guarda só `:user_id` mas o Channel
+  lê `socket.assigns.current_user`, você toma um `** (KeyError) key :current_user not found`
+  em tempo de execução. A regra de ouro: **o que o Channel/Presence lê** tem que ser
+  **exatamente** o que o `connect/3` (e o `join/3`) **guardou**. Por isso, neste módulo,
+  padronizamos: o `connect/3` guarda `:current_user`, e todos leem `socket.assigns.current_user`.
+- **Definir `id/1` retornando `nil` e depois querer desconectar o usuário.** Sem um `id`
+  estável, o `Endpoint.broadcast("user_socket:42", "disconnect", %{})` não tem como achar a
+  conexão. Se você precisa derrubar conexões, dê a elas uma identidade.
+- **Validar o token "na mão" de forma insegura.** O exemplo com `Integer.parse/1` é só
+  didático. Em produção, gere o token com `Phoenix.Token.sign/4` no servidor e valide com
+  `Phoenix.Token.verify/4` (que confere assinatura e validade), ou valide uma sessão/JWT real.
+
+## ✏️ Exercícios
+
+Estes exercícios são de **leitura e escrita de código** — você não precisa de um servidor
+rodando para raciocinar sobre eles, mas se tiver um projeto Phoenix à mão, melhor ainda. Pense
+na resposta **antes** de abrir a solução.
+
+**1. 🟢** Escreva um módulo `MeuAppWeb.UserSocket` que use `Phoenix.Socket`, roteie o tópico
+`"lobby"` (tópico fixo, sem `*`) para um `LobbyChannel` e, **por enquanto**, aceite **qualquer**
+conexão no `connect/3`. (Sim, isso é inseguro — vamos consertar no exercício 2.)
+
+**2. 🟡** A partir do socket do exercício 1, faça o `connect/3` **exigir** um `"token"` nos
+params. Use pattern matching na cabeça da função: uma cláusula que casa quando há token (e o
+guarda em `assigns` como `:user_id` usando o próprio token) e outra que recusa qualquer
+conexão sem token, devolvendo `:error`.
+
+**3. 🟡** Implemente o `id/1` para o socket do exercício 2, devolvendo a string
+`"user_socket:ID"`, onde `ID` é o `:user_id` guardado em `assigns`. Em seguida, escreva a
+linha que derruba todas as conexões do usuário de `id` `99`.
+
+**4. 🔴** No `connect/3` abaixo, em vez de confiar num número qualquer, use
+`Phoenix.Token.verify/4` para validar um token assinado. Considere que o token foi gerado com
+`Phoenix.Token.sign(MeuAppWeb.Endpoint, "user socket", user.id)` e que ele deve expirar em 1
+dia (`86_400` segundos). Faça a função **carregar o usuário** (`Accounts.get_user!/1`) e
+aceitar a conexão guardando `:current_user` quando o token for válido, recusando (`:error`)
+quando não for.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule MeuAppWeb.UserSocket do
+  use Phoenix.Socket
+
+  channel "lobby", MeuAppWeb.LobbyChannel
+
+  @impl true
+  def connect(_params, socket, _connect_info) do
+    {:ok, socket}
+  end
+
+  @impl true
+  def id(_socket), do: nil
+end
+```
+
+`"lobby"` é um tópico **fixo** (não tem `*`), então só casa com o tópico exatamente igual a
+`"lobby"`. O `connect/3` aqui aceita tudo — inseguro de propósito.
+
+**2.**
+
+```elixir
+@impl true
+def connect(%{"token" => token}, socket, _connect_info) do
+  {:ok, assign(socket, :user_id, token)}
+end
+
+def connect(_params, _socket, _connect_info) do
+  :error
+end
+```
+
+A primeira cláusula só casa quando o mapa de params tem a chave `"token"`; a segunda é o
+pega-tudo que recusa. É o mesmo padrão `{:ok, _}` / "qualquer outra coisa" que já usamos com
+`case`, só que aqui na **cabeça da função**.
+
+**3.**
+
+```elixir
+@impl true
+def id(socket), do: "user_socket:#{socket.assigns.user_id}"
+```
+
+E, para derrubar todas as conexões do usuário 99:
+
+```elixir
+MeuAppWeb.Endpoint.broadcast("user_socket:99", "disconnect", %{})
+```
+
+O `id/1` precisa ler de `assigns` exatamente o que o `connect/3` guardou — por isso a ordem
+importa: sem o `assign(socket, :user_id, ...)` do exercício 2, `socket.assigns.user_id`
+estouraria.
+
+**4.**
+
+```elixir
+@impl true
+def connect(%{"token" => token}, socket, _connect_info) do
+  case Phoenix.Token.verify(MeuAppWeb.Endpoint, "user socket", token, max_age: 86_400) do
+    {:ok, user_id} ->
+      user = Accounts.get_user!(user_id)
+      {:ok, assign(socket, :current_user, user)}
+
+    {:error, _motivo} ->
+      :error
+  end
+end
+
+def connect(_params, _socket, _connect_info) do
+  :error
+end
+```
+
+O `Phoenix.Token.verify/4` confere a **assinatura** (garantindo que o token foi gerado pelo
+seu servidor) **e** a **validade** (`max_age`), devolvendo `{:ok, user_id}` ou `{:error, motivo}`.
+Tratamos os dois com `case` — exatamente o estilo `{:ok, _}` / `{:error, _}` de
+sempre. Com o `user_id` em mãos, carregamos o usuário e guardamos o registro inteiro em
+`:current_user`, deixando-o disponível para todos os Channels da conexão.
+
+:::note[O "salt" é arbitrário]
+O `"user socket"` (terceiro argumento de `sign`/`verify`) é apenas um **namespace/salt**
+escolhido por **você**. Não existe valor "obrigatório" nem "canônico" do Phoenix: poderia ser
+`"user auth"`, `"socket-token"` ou qualquer string. A **única** regra é que ele seja
+**idêntico** no `sign` e no `verify` — se diferirem, a verificação falha. Neste módulo usamos
+sempre `"user socket"` por consistência.
+:::
+
+</details>
+
+## 🛠️ Na prática
+
+Quer ver o esqueleto disso num projeto de verdade? Os passos abaixo criam um app Phoenix e
+mostram onde cada peça mora. (Você precisa de Elixir, Erlang e Postgres instalados.)
+
+```bash
+# 1. Crie um projeto Phoenix novo
+mix phx.new meu_app
+cd meu_app
+
+# 2. Baixe as dependências
+mix deps.get
+
+# 3. Crie o banco (Phoenix já vem com Ecto/Postgres configurado)
+mix ecto.create
+
+# 4. Suba o servidor
+mix phx.server
+```
+
+Agora explore os arquivos que esta lição descreveu — eles **já existem** num projeto novo,
+prontos para você editar:
+
+```bash
+# O Endpoint, onde o socket é declarado (procure pela macro `socket "/socket", ...`)
+# lib/meu_app_web/endpoint.ex
+
+# O módulo Socket (pode vir comentado num projeto novo; descomente para ativar)
+# lib/meu_app_web/channels/user_socket.ex
+
+# O cliente JavaScript que abre a conexão
+# assets/js/user_socket.js
+```
+
+Abra o `lib/meu_app_web/endpoint.ex` e localize a linha que começa com `socket "/socket"`.
+Depois abra (ou crie) o `user_socket.ex` e escreva o `connect/3` e o `id/1` como vimos acima.
+No próximo passo do curso, você adiciona um Channel e finalmente troca mensagens ao vivo.
+
+## 📎 Resumo
+
+- O **HTTP** é **request/response**: o cliente pergunta, o servidor responde, a conexão fecha.
+  Para "tempo real" sobre HTTP puro, sobra o _polling_, que é desperdício.
+- O **WebSocket** mantém **uma conexão aberta**, **persistente e bidirecional** — os dois lados
+  enviam mensagens quando quiserem, e o servidor pode **empurrar** novidades.
+- O **`Phoenix.Socket`** é a **porta de entrada**: recebe a conexão, decide se ela entra e
+  roteia **tópicos** para **Channels** com `channel "padrão", Modulo`.
+- **`connect/3`** roda **uma vez** no handshake; é onde você **autentica** (lê _params_/_token_),
+  guarda dados com `assign/3` e devolve **`{:ok, socket}`** ou **`:error`**.
+- **`id/1`** dá uma **identidade** à conexão (ex.: `"user_socket:42"`), permitindo
+  **desconectá-la** depois via `Endpoint.broadcast(id, "disconnect", %{})`.
+- O socket é **declarado no `Endpoint`** com `socket "/socket", MeuAppWeb.UserSocket, ...`,
+  que expõe a URL do WebSocket.
+- **Nunca** aceite qualquer conexão: o `connect/3` é o seu único ponto de autenticação da
+  conexão — e autenticar a conexão **não** é o mesmo que autorizar cada tópico.
+
+## ➡️ Próximos passos
+
+O Socket abriu e autenticou a conexão; agora falta o que realmente acontece **dentro** dela:
+entrar em tópicos, tratar eventos e transmitir mensagens para todos os participantes. É disso
+que tratam os **Channels** — as "salas" para onde o porteiro encaminha cada visitante.
+
+👉 [Channels](./channels)

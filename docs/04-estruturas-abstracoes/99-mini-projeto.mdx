@@ -1,0 +1,331 @@
+---
+sidebar_position: 9
+title: "Mini-projeto: modelando um baralho"
+description: "Junte structs, protocols e tratamento de erros modelando um baralho de cartas."
+---
+
+# Mini-projeto: modelando um baralho
+
+Chegou a hora de costurar tudo. Neste mini-projeto você vai modelar um **baralho de cartas**
+de verdade, juntando as ideias do módulo: uma **struct** para representar a carta, uma
+**comprehension** para gerar o baralho, **`{:ok, _}` / `{:error, _}`** para distribuir cartas
+com segurança e um **protocol** para imprimir cada carta de forma bonita. É pequeno o
+suficiente para você digitar inteiro, e completo o bastante para sentir como as peças se
+encaixam.
+
+## 🎯 O que você vai aprender
+
+- Como **modelar uma entidade** com uma `struct` (`Carta`, com valor e naipe).
+- Como **gerar dados combinatórios** com uma comprehension de **dois geradores** (naipes × valores).
+- Como **embaralhar** e **distribuir** cartas devolvendo `{:ok, {mao, resto}}` ou `{:error, :cartas_insuficientes}`.
+- Como dar uma **representação textual** bonita a um dado seu implementando o protocol `String.Chars`.
+- Como **compor** tudo num pequeno fluxo de jogo usando `with`.
+
+## 📖 1. A struct `Carta`
+
+Uma carta tem duas informações: um **valor** (1 a 13) e um **naipe**. Esse é o caso clássico
+de uma `struct`: um dado com forma fixa e nomeada. Vamos criá-la dentro de um módulo próprio,
+`Baralho.Carta`, e exigir os dois campos com `@enforce_keys` para nunca criarmos uma carta pela metade.
+
+```elixir
+defmodule Baralho.Carta do
+  @enforce_keys [:valor, :naipe]
+  defstruct [:valor, :naipe]
+end
+```
+
+Pronto: `%Baralho.Carta{valor: 1, naipe: :espadas}` representa o Ás de espadas. O valor `1`
+será o Ás, `11` o Valete, `12` a Dama e `13` o Rei — vamos cuidar dessa "tradução" só na hora de exibir.
+
+:::tip[Vindo de POO]
+Em Java/C# você criaria uma classe `Card` com campos privados, um construtor e *getters*.
+Aqui a `struct` é só **dado** — sem métodos, sem `this`. O comportamento (gerar, embaralhar,
+distribuir, imprimir) mora em **funções** de outros módulos que recebem a carta como
+argumento. Dado de um lado, comportamento do outro.
+:::
+
+## 📖 2. Gerando o baralho com uma comprehension
+
+Um baralho completo é a **combinação** de cada naipe com cada valor: 4 naipes × 13 valores =
+52 cartas. Em estilo imperativo você faria dois laços aninhados acumulando numa lista. Em
+Elixir, uma **comprehension com dois geradores** descreve exatamente isso de forma declarativa.
+
+```elixir
+defmodule Baralho do
+  alias Baralho.Carta
+
+  @naipes [:espadas, :copas, :ouros, :paus]
+  @valores 1..13
+
+  @doc "Cria um baralho completo, ordenado, com 52 cartas."
+  def novo do
+    for naipe <- @naipes, valor <- @valores do
+      %Carta{valor: valor, naipe: naipe}
+    end
+  end
+end
+```
+
+Leia o `for` como "para cada `naipe`, **e** para cada `valor`, produza uma `%Carta{}`". O
+gerador da direita (`valor`) "gira" mais rápido: o Elixir fixa o primeiro naipe e percorre
+todos os valores, depois passa ao próximo naipe. O resultado é uma **lista** de 52 cartas.
+
+## 📖 3. Embaralhar e distribuir
+
+Embaralhar é só delegar para `Enum.shuffle/1`, que devolve uma **nova** lista com as cartas
+em ordem aleatória (lembre-se: nada é modificado no lugar).
+
+Distribuir é mais interessante. Queremos tirar `n` cartas do topo e devolver a **mão** e o
+**resto** do baralho. Mas e se pedirem mais cartas do que existem? Esse é o ponto onde o
+estilo `{:ok, _}` / `{:error, _}` brilha: em vez de estourar uma exceção, devolvemos uma
+tupla que **descreve** o que aconteceu e deixamos quem chamou decidir.
+
+```elixir
+defmodule Baralho do
+  alias Baralho.Carta
+
+  @naipes [:espadas, :copas, :ouros, :paus]
+  @valores 1..13
+
+  def novo do
+    for naipe <- @naipes, valor <- @valores do
+      %Carta{valor: valor, naipe: naipe}
+    end
+  end
+
+  @doc "Devolve uma nova lista com as cartas embaralhadas."
+  def embaralhar(baralho), do: Enum.shuffle(baralho)
+
+  @doc """
+  Tira `n` cartas do topo do baralho.
+
+  Devolve `{:ok, {mao, resto}}` em caso de sucesso, ou
+  `{:error, :cartas_insuficientes}` se faltar carta.
+  """
+  def distribuir(baralho, n) do
+    if length(baralho) >= n do
+      {mao, resto} = Enum.split(baralho, n)
+      {:ok, {mao, resto}}
+    else
+      {:error, :cartas_insuficientes}
+    end
+  end
+end
+```
+
+`Enum.split/2` faz o trabalho pesado: parte a lista na posição `n` e devolve uma tupla
+`{antes, depois}`. Nós só a envelopamos em `{:ok, ...}`. Repare que `distribuir/2` é uma
+função **pura**: para o mesmo baralho e o mesmo `n`, sempre devolve o mesmo resultado — e
+nunca modifica o baralho recebido.
+
+:::tip[Vindo de POO]
+Em POO seria tentador lançar uma exceção (`throw new IllegalArgumentException(...)`) quando
+faltassem cartas. Em Elixir, "faltar carta" não é um *bug* — é um **resultado esperado** do
+jogo. Por isso modelamos isso como um **valor** (`{:error, :cartas_insuficientes}`), não como
+uma explosão. Exceções ficam reservadas para o que é *realmente* excepcional.
+:::
+
+## 📖 4. Exibindo a carta com o protocol `String.Chars`
+
+Se você tentar `IO.puts(uma_carta)`, o Elixir reclama: ele não sabe como transformar a sua
+`struct` em texto. O protocol `String.Chars` é exatamente o contrato de "como virar string" —
+é ele que a interpolação `"#{...}"` e o `to_string/1` usam por baixo dos panos. Vamos
+implementá-lo para a nossa carta e, de quebra, traduzir os valores especiais (Ás, Valete,
+Dama, Rei) e mostrar o símbolo do naipe.
+
+```elixir
+defimpl String.Chars, for: Baralho.Carta do
+  @nomes %{1 => "Ás", 11 => "Valete", 12 => "Dama", 13 => "Rei"}
+  @simbolos %{espadas: "♠", copas: "♥", ouros: "♦", paus: "♣"}
+
+  def to_string(%Baralho.Carta{valor: valor, naipe: naipe}) do
+    nome = Map.get(@nomes, valor, Integer.to_string(valor))
+    "#{nome} de #{@simbolos[naipe]}"
+  end
+end
+```
+
+`Map.get(@nomes, valor, Integer.to_string(valor))` resolve a tradução: se o valor estiver no
+mapa de nomes (1, 11, 12, 13), usa o nome especial; senão, cai no **valor padrão**, que é o
+próprio número como texto. Agora `"#{carta}"` produz algo como `"Valete de ♥"`.
+
+:::tip[Vindo de POO]
+Isto é o gêmeo funcional do `toString()` que você sobrescrevia em Java, ou do `__str__` do
+Python. A diferença: em vez de um **método dentro da classe**, é uma **implementação de
+protocol fora da struct**. Você poderia até implementar `String.Chars` para um tipo de
+terceiros sem tocar no código original dele — algo difícil de fazer com herança.
+:::
+
+## 🧪 Experimente no IEx
+
+Coloque os três blocos (`Baralho.Carta`, o `defimpl` e `Baralho`) num arquivo `baralho.exs`
+e carregue com `iex baralho.exs`. Depois experimente:
+
+```elixir
+# 1. Criar e contar o baralho
+iex> baralho = Baralho.novo()
+iex> length(baralho)
+52
+
+# 2. A representação bonita de uma carta (via String.Chars)
+iex> [primeira | _] = baralho
+iex> to_string(primeira)
+"Ás de ♠"
+iex> "Tirei o #{%Baralho.Carta{valor: 13, naipe: :copas}}"
+"Tirei o Rei de ♥"
+
+# 3. Embaralhar (sua ordem será diferente — é aleatório)
+iex> baralho = Baralho.embaralhar(baralho)
+iex> length(baralho)
+52
+
+# 4. Distribuir 5 cartas: caminho feliz
+iex> {:ok, {mao, resto}} = Baralho.distribuir(baralho, 5)
+iex> length(mao)
+5
+iex> length(resto)
+47
+
+# 5. Pedir mais cartas do que existem: caminho de erro
+iex> Baralho.distribuir(baralho, 60)
+{:error, :cartas_insuficientes}
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+
+- **`(KeyError) key :valor not found`** ao criar a carta — você esqueceu um campo
+  obrigatório. Como usamos `@enforce_keys`, `%Baralho.Carta{naipe: :copas}` falha de
+  propósito: ou passe os dois campos, ou repense a struct.
+- **`(Protocol.UndefinedError) protocol String.Chars not implemented for ...`** — você tentou
+  interpolar ou `IO.puts` a carta **sem** ter carregado o bloco `defimpl`. Garanta que a
+  implementação do protocol esteja no arquivo e tenha sido carregada.
+- **Esquecer de usar o `resto`** depois de distribuir. `distribuir/2` não modifica o baralho
+  (nada é mutável!). Se você ignorar o `resto`, vai continuar distribuindo a partir do
+  baralho **antigo** e repetir cartas. Sempre siga em frente com a lista devolvida.
+- **Casar o sucesso e esquecer o erro.** Se você escreve `{:ok, {mao, resto}} =
+  Baralho.distribuir(...)` e a função devolve `{:error, ...}`, isso vira um `MatchError`. Use
+  `case` (ou `with`) para tratar os dois ramos.
+
+:::
+
+## ✏️ Desafios extras
+
+Os blocos acima já formam um projeto que roda. Agora estenda-o. Tente cada desafio antes de
+abrir a solução.
+
+**1. 🟢** Escreva `Mao.maior_carta/1` que recebe uma lista de cartas e devolve a carta de
+**maior valor**. Dica: `Enum.max_by/2`.
+
+**2. 🟡** Escreva `Mao.comparar/2` que recebe duas mãos e devolve `:mao_a`, `:mao_b` ou
+`:empate`, comparando a **maior carta** de cada uma.
+
+**3. 🟡** Escreva `Baralho.distribuir_para/2` que recebe um baralho e um número de jogadores
+e devolve uma lista de mãos de 3 cartas cada — usando `with` para encadear distribuições e
+propagar o `{:error, :cartas_insuficientes}` se o baralho acabar.
+
+**4. 🔴** Implemente também o protocol `String.Chars` para o **baralho inteiro**? Não dá
+diretamente (uma lista já tem implementação). Em vez disso, escreva `Baralho.mostrar/1` que
+recebe uma lista de cartas e devolve **uma única string** com as cartas separadas por
+vírgula (dica: `Enum.map_join/3`).
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Comparar pelo campo `valor` é trabalho de `Enum.max_by/2`:
+
+```elixir
+defmodule Mao do
+  alias Baralho.Carta
+
+  def maior_carta(mao) do
+    Enum.max_by(mao, fn %Carta{valor: valor} -> valor end)
+  end
+end
+```
+
+```elixir
+mao = [%Baralho.Carta{valor: 13, naipe: :copas}, %Baralho.Carta{valor: 3, naipe: :ouros}]
+to_string(Mao.maior_carta(mao)) # => "Rei de ♥"
+```
+
+**2.** Pegue a maior de cada mão e compare os valores com `cond`:
+
+```elixir
+def comparar(mao_a, mao_b) do
+  a = maior_carta(mao_a).valor
+  b = maior_carta(mao_b).valor
+
+  cond do
+    a > b -> :mao_a
+    b > a -> :mao_b
+    true -> :empate
+  end
+end
+```
+
+```elixir
+mao_a = [%Baralho.Carta{valor: 13, naipe: :copas}]
+mao_b = [%Baralho.Carta{valor: 10, naipe: :paus}]
+Mao.comparar(mao_a, mao_b) # => :mao_a
+```
+
+**3.** O `with` encadeia distribuições e, se qualquer uma devolver `{:error, _}`, o resultado
+inteiro vira esse erro — sem `if` aninhado:
+
+```elixir
+def distribuir_para(baralho, jogadores) do
+  total = jogadores * 3
+
+  with {:ok, {cartas, _resto}} <- distribuir(baralho, total) do
+    maos = Enum.chunk_every(cartas, 3)
+    {:ok, maos}
+  end
+end
+```
+
+```elixir
+baralho = Baralho.embaralhar(Baralho.novo())
+{:ok, maos} = Baralho.distribuir_para(baralho, 4)
+length(maos) # => 4
+
+Baralho.distribuir_para(Baralho.novo(), 100)
+# => {:error, :cartas_insuficientes}
+```
+
+**4.** `Enum.map_join/3` mapeia cada carta para texto **e** junta tudo numa string só:
+
+```elixir
+def mostrar(cartas) do
+  Enum.map_join(cartas, ", ", &to_string/1)
+end
+```
+
+```elixir
+mao = [
+  %Baralho.Carta{valor: 1, naipe: :espadas},
+  %Baralho.Carta{valor: 13, naipe: :copas}
+]
+Baralho.mostrar(mao) # => "Ás de ♠, Rei de ♥"
+```
+
+</details>
+
+## 📌 Resumo
+
+- Modelamos a carta como uma **`struct`** `Baralho.Carta` com `@enforce_keys`: dado puro, sem comportamento embutido.
+- Geramos as 52 cartas com uma **comprehension de dois geradores** (`for naipe <- ..., valor <- ...`), de forma declarativa.
+- **Distribuir** devolve `{:ok, {mao, resto}}` ou `{:error, :cartas_insuficientes}` — modelando a falha como **valor**, não como exceção.
+- Implementamos o protocol **`String.Chars`** para dar à carta uma representação textual bonita, o equivalente funcional de um `toString()`.
+- Nos desafios, **compusemos** tudo (`maior_carta`, `comparar`, `with`, `map_join`) para formar um pequeno fluxo de jogo.
+
+## ➡️ Próximos passos
+
+Parabéns — você chegou ao fim da **Onda 1**! Com este mini-projeto você juntou imutabilidade,
+pattern matching, funções, structs, protocols e tratamento de erros num único projeto que
+roda: o núcleo do Elixir e o jeito funcional de pensar já são seus. O próximo módulo,
+**05 — Concorrência e OTP**, é onde o Elixir mostra a que veio — processos, mensagens,
+*supervisors*. Descanse, releia o que ficou nebuloso e bora para lá.
+
+👉 [Concorrência & OTP](/docs/concorrencia-otp)

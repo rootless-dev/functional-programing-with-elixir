@@ -1,0 +1,364 @@
+---
+sidebar_position: 10
+title: "Mini-projeto: calculadora por pattern matching"
+description: "Construa uma mini calculadora que avalia operacoes representadas como dados, usando pattern matching."
+---
+
+# Mini-projeto: calculadora por pattern matching
+
+Chegou a hora de juntar tudo o que você viu no Módulo 02 — tuplas, átomos, pattern matching
+nas cláusulas de função, o estilo `{:ok, valor}` / `{:error, motivo}` e um pouco de recursão —
+em um projeto pequeno, mas completo. Vamos construir uma **calculadora** que recebe operações
+representadas como **dados** e as avalia.
+
+A ideia-chave é poderosa e muito comum em Elixir: em vez de **chamar** uma operação direto
+(como `2 + 3`), nós a **representamos como um dado** (a tupla `{:add, 2, 3}`) e deixamos uma
+função decidir o que fazer com ela. Dados que descrevem o que fazer são fáceis de guardar,
+passar adiante, transformar em lista e inspecionar.
+
+## 🎯 O que você vai aprender
+
+- Como **representar operações como dados** (tuplas com um átomo de "tag").
+- Como usar **múltiplas cláusulas com pattern matching** para avaliar cada operação.
+- Como sinalizar sucesso e falha com `{:ok, resultado}` e `{:error, motivo}`.
+- Como **tratar a divisão por zero** com uma cláusula dedicada.
+- Como evoluir o projeto: **expressões aninhadas** (via recursão) e **listas de operações**.
+
+## 📖 Representando uma operação como dado
+
+Cada operação da nossa calculadora é uma **tupla de três elementos**: um átomo dizendo
+**qual** operação, e os **dois operandos**.
+
+```elixir
+{:add, 2, 3}   # 2 + 3
+{:sub, 10, 4}  # 10 - 4
+{:mul, 3, 5}   # 3 * 5
+{:div, 10, 2}  # 10 / 2
+```
+
+O átomo (`:add`, `:sub`...) funciona como uma **etiqueta** (_tag_) que descreve a forma do
+dado. Como você viu na lição de pattern matching, é exatamente esse tipo de tupla etiquetada
+que o Elixir adora **destrinchar** com padrões.
+
+:::tip[Vindo de POO]
+Em POO, você provavelmente modelaria isso com classes: uma interface `Operacao` e subclasses
+`Soma`, `Subtracao`, etc., cada uma com um método `avaliar()`. Em Elixir, a "operação" é só um
+**dado** (uma tupla), e o "método" é uma **função** com várias cláusulas que reconhecem cada
+forma. Não há objetos nem herança — há dados e funções que combinam padrões sobre eles.
+:::
+
+## 📖 O módulo `Calculadora`
+
+Cada cláusula de `calcular/1` casa com uma **forma específica** de tupla. O Elixir testa as
+cláusulas **de cima para baixo** e executa a primeira que casar:
+
+```elixir
+defmodule Calculadora do
+  # Cada cláusula reconhece uma operação pelo átomo de tag e
+  # já desestrutura os dois operandos em `a` e `b`.
+  def calcular({:add, a, b}), do: {:ok, a + b}
+  def calcular({:sub, a, b}), do: {:ok, a - b}
+  def calcular({:mul, a, b}), do: {:ok, a * b}
+
+  # Divisão por zero PRIMEIRO: cláusula mais específica casa o 0 literal.
+  def calcular({:div, _a, 0}), do: {:error, :divisao_por_zero}
+
+  # Divisão "normal": só chega aqui se o divisor NÃO for 0.
+  def calcular({:div, a, b}), do: {:ok, a / b}
+end
+```
+
+Repare em dois detalhes que fazem este código funcionar:
+
+1. **A ordem importa.** A cláusula `{:div, _a, 0}` vem **antes** de `{:div, a, b}`. Como o
+   Elixir tenta de cima para baixo, qualquer divisão por zero é capturada primeiro. Se
+   invertêssemos a ordem, `{:div, a, b}` casaria com `0` no divisor e o programa tentaria
+   `10 / 0`, gerando um erro de aritmética.
+2. **Sucesso e falha têm formas distintas.** Toda chamada devolve `{:ok, resultado}` **ou**
+   `{:error, motivo}`. Quem chamar a calculadora sempre saberá, pela forma da tupla, se deu
+   certo — e poderá tratar os dois casos com `case`.
+
+:::note
+A divisão `/` em Elixir **sempre** devolve um número de ponto flutuante, por isso
+`{:div, 10, 2}` resulta em `5.0`, e não `5`. Se você quisesse divisão inteira, usaria a função
+`div/2`. Aqui mantemos `/` para simplificar.
+:::
+
+## 🧪 Experimente no IEx
+
+Salve o módulo em um arquivo `calculadora.exs` e carregue-o no IEx com
+`c("calculadora.exs")`, ou cole o `defmodule` direto no IEx. Depois experimente:
+
+```elixir
+iex> Calculadora.calcular({:add, 2, 3})
+{:ok, 5}
+
+iex> Calculadora.calcular({:sub, 10, 4})
+{:ok, 6}
+
+iex> Calculadora.calcular({:mul, 3, 5})
+{:ok, 15}
+
+iex> Calculadora.calcular({:div, 10, 2})
+{:ok, 5.0}
+
+iex> Calculadora.calcular({:div, 10, 0})
+{:error, :divisao_por_zero}
+```
+
+E o mais importante: como o retorno é sempre `{:ok, _}` ou `{:error, _}`, dá para tratar o
+resultado com `case`, exatamente no estilo idiomático que vimos no módulo:
+
+```elixir
+iex> resposta =
+...>   case Calculadora.calcular({:div, 7, 0}) do
+...>     {:ok, valor} -> "Resultado: #{valor}"
+...>     {:error, :divisao_por_zero} -> "Ops! Não dá para dividir por zero."
+...>   end
+"Ops! Não dá para dividir por zero."
+```
+
+## 📖 Desafio extra 1 — expressões aninhadas com recursão
+
+E se um operando, em vez de ser um número, for **outra operação**? Por exemplo,
+`{:add, {:mul, 2, 3}, 4}` significa "(2 × 3) + 4". Para resolver isso, a calculadora precisa
+**avaliar os operandos antes de combiná-los** — e isso é um caso natural de **recursão**:
+`calcular/1` chama `calcular/1` para cada lado.
+
+Adicionamos uma cláusula que diz "um número se avalia para ele mesmo" (o **caso base**) e
+fazemos cada operação avaliar seus dois lados antes de combinar. Usamos o `with` para encadear
+as duas avaliações e parar no primeiro `{:error, _}`:
+
+```elixir
+defmodule Calculadora do
+  # Caso base: um número puro avalia para ele mesmo.
+  def calcular(numero) when is_number(numero), do: {:ok, numero}
+
+  def calcular({:add, a, b}), do: combinar(a, b, &(&1 + &2))
+  def calcular({:sub, a, b}), do: combinar(a, b, &(&1 - &2))
+  def calcular({:mul, a, b}), do: combinar(a, b, &(&1 * &2))
+  def calcular({:div, a, b}), do: combinar_div(a, b)
+
+  # Avalia os dois lados (que podem ser números OU sub-operações)
+  # e só então aplica a função `fun`.
+  defp combinar(a, b, fun) do
+    with {:ok, va} <- calcular(a),
+         {:ok, vb} <- calcular(b) do
+      {:ok, fun.(va, vb)}
+    end
+  end
+
+  defp combinar_div(a, b) do
+    with {:ok, va} <- calcular(a),
+         {:ok, vb} <- calcular(b) do
+      if vb == 0, do: {:error, :divisao_por_zero}, else: {:ok, va / vb}
+    end
+  end
+end
+```
+
+Aqui `&(&1 + &2)` é a **sintaxe curta** para `fn x, y -> x + y end`: uma função anônima que
+soma seus dois argumentos. O `with` tenta cada `<-` em sequência; se qualquer avaliação
+devolver `{:error, motivo}` em vez de `{:ok, _}`, o `with` **interrompe** e devolve esse erro,
+propagando a falha para cima naturalmente.
+
+No IEx:
+
+```elixir
+iex> Calculadora.calcular({:add, {:mul, 2, 3}, 4})
+{:ok, 10}
+
+iex> Calculadora.calcular({:add, 2, 3})
+{:ok, 5}
+
+# Erro lá no fundo da árvore se propaga até o topo:
+iex> Calculadora.calcular({:div, {:add, 1, 1}, {:sub, 5, 5}})
+{:error, :divisao_por_zero}
+```
+
+:::tip[Vindo de POO]
+Essa estrutura "uma operação cujos operandos podem ser outras operações" é uma **árvore** —
+em POO chamaríamos de _Composite_ e percorreríamos com métodos `avaliar()` recursivos. Em
+Elixir, o pattern matching nas cláusulas faz o papel do "qual subclasse é esta?" e a recursão
+desce na árvore sem cerimônia.
+:::
+
+## 📖 Desafio extra 2 — uma lista de operações
+
+Muitas vezes você tem **várias** operações para avaliar de uma vez. Como cada operação já é um
+dado e `calcular/1` é uma função, basta **mapear** a função sobre a lista com `Enum.map`:
+
+```elixir
+defmodule Calculadora do
+  def calcular({:add, a, b}), do: {:ok, a + b}
+  def calcular({:sub, a, b}), do: {:ok, a - b}
+  def calcular({:mul, a, b}), do: {:ok, a * b}
+  def calcular({:div, _a, 0}), do: {:error, :divisao_por_zero}
+  def calcular({:div, a, b}), do: {:ok, a / b}
+
+  # Recebe uma lista de operações e devolve a lista de resultados.
+  def calcular_todas(operacoes) when is_list(operacoes) do
+    Enum.map(operacoes, &calcular/1)
+  end
+end
+```
+
+O `&calcular/1` é a forma curta de passar a função `calcular/1` como argumento — equivale a
+`fn op -> calcular(op) end`. No IEx:
+
+```elixir
+iex> Calculadora.calcular_todas([{:add, 1, 1}, {:mul, 2, 3}, {:div, 4, 0}])
+[ok: 2, ok: 6, error: :divisao_por_zero]
+```
+
+:::note
+A saída `[ok: 2, ok: 6, error: :divisao_por_zero]` é apenas o jeito **bonito** que o Elixir
+mostra uma lista de tuplas de dois elementos cujo primeiro é um átomo. Ela é idêntica a
+`[{:ok, 2}, {:ok, 6}, {:error, :divisao_por_zero}]` — pode usar qualquer uma das duas formas
+nos seus padrões.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Colocar a divisão por zero depois da divisão normal.** Se `{:div, a, b}` vier antes de
+  `{:div, _a, 0}`, a cláusula genérica casa o `0` e o programa explode com
+  `(ArithmeticError) bad argument in arithmetic expression`. Coloque sempre a cláusula
+  **mais específica** primeiro.
+- **Esquecer o caso base na versão recursiva.** Sem a cláusula
+  `calcular(numero) when is_number(numero)`, ao avaliar `{:add, 2, 3}` a função tentaria
+  `calcular(2)` e não acharia cláusula que case com o número `2`, gerando
+  `(FunctionClauseError) no function clause matching`.
+- **Misturar valor cru com tupla de resultado.** Se uma cláusula devolvesse só `a + b` (sem o
+  `{:ok, ...}`), quem chama não conseguiria distinguir sucesso de erro com um único `case`.
+  Mantenha **todas** as cláusulas devolvendo `{:ok, _}` ou `{:error, _}`.
+- **Comparar com `=` em vez de `==`.** Dentro do `combinar_div`, é `if vb == 0`, não
+  `if vb = 0`. O `=` é match, não comparação de igualdade.
+:::
+
+## ✏️ Desafios extras
+
+Use a versão do módulo que fizer mais sentido para cada desafio. Tente no IEx **antes** de
+abrir a solução.
+
+**1. 🟢** Adicione uma operação de **negação** representada como `{:neg, n}` (uma tupla de
+**dois** elementos) que devolva `{:ok, -n}`. Teste com `{:neg, 5}`.
+
+**2. 🟡** Adicione uma cláusula "pega-tudo" no final que trate qualquer operação
+**desconhecida** devolvendo `{:error, {:operacao_invalida, operacao}}`. Teste com
+`{:pow, 2, 3}`.
+
+**3. 🟡** Escreva uma função `somar_resultados/1` que receba uma lista de operações, avalie
+todas com `calcular_todas/1` e devolva a **soma apenas dos resultados que deram `{:ok, _}`**,
+ignorando os erros. (Dica: combine `Enum.filter` com `Enum.reduce`, ou use `for`.)
+
+**4. 🔴** Estenda a versão **recursiva** (a do Desafio extra 1) para também aceitar a operação
+`{:neg, expr}`, onde `expr` pode ser um número **ou** outra operação aninhada. Teste com
+`{:neg, {:add, 2, 3}}` (deve dar `{:ok, -5}`).
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Basta uma cláusula nova. Como `{:neg, n}` tem dois elementos, ela não conflita com as
+tuplas de três:
+
+```elixir
+def calcular({:neg, n}), do: {:ok, -n}
+
+# iex> Calculadora.calcular({:neg, 5})
+# {:ok, -5}
+```
+
+**2.** A cláusula pega-tudo precisa ser a **última**, senão "engoliria" as operações válidas:
+
+```elixir
+defmodule Calculadora do
+  def calcular({:add, a, b}), do: {:ok, a + b}
+  def calcular({:sub, a, b}), do: {:ok, a - b}
+  def calcular({:mul, a, b}), do: {:ok, a * b}
+  def calcular({:div, _a, 0}), do: {:error, :divisao_por_zero}
+  def calcular({:div, a, b}), do: {:ok, a / b}
+  # Pega-tudo: qualquer outra forma cai aqui.
+  def calcular(operacao), do: {:error, {:operacao_invalida, operacao}}
+end
+
+# iex> Calculadora.calcular({:pow, 2, 3})
+# {:error, {:operacao_invalida, {:pow, 2, 3}}}
+```
+
+**3.** Filtramos os `{:ok, _}`, extraímos os valores e somamos:
+
+```elixir
+def somar_resultados(operacoes) do
+  operacoes
+  |> calcular_todas()
+  |> Enum.filter(fn resultado -> match?({:ok, _}, resultado) end)
+  |> Enum.map(fn {:ok, valor} -> valor end)
+  |> Enum.sum()
+end
+
+# iex> Calculadora.somar_resultados([{:add, 1, 1}, {:div, 4, 0}, {:mul, 2, 5}])
+# 12
+```
+
+O `match?({:ok, _}, resultado)` devolve `true`/`false` conforme o padrão case ou não — perfeito
+para usar dentro de `Enum.filter`.
+
+**4.** Adicionamos uma cláusula `{:neg, expr}` que **avalia `expr` recursivamente** antes de
+negar, reaproveitando o caso base de número:
+
+```elixir
+defmodule Calculadora do
+  def calcular(numero) when is_number(numero), do: {:ok, numero}
+
+  def calcular({:add, a, b}), do: combinar(a, b, &(&1 + &2))
+  def calcular({:sub, a, b}), do: combinar(a, b, &(&1 - &2))
+  def calcular({:mul, a, b}), do: combinar(a, b, &(&1 * &2))
+  def calcular({:div, a, b}), do: combinar_div(a, b)
+
+  def calcular({:neg, expr}) do
+    with {:ok, valor} <- calcular(expr) do
+      {:ok, -valor}
+    end
+  end
+
+  defp combinar(a, b, fun) do
+    with {:ok, va} <- calcular(a),
+         {:ok, vb} <- calcular(b) do
+      {:ok, fun.(va, vb)}
+    end
+  end
+
+  defp combinar_div(a, b) do
+    with {:ok, va} <- calcular(a),
+         {:ok, vb} <- calcular(b) do
+      if vb == 0, do: {:error, :divisao_por_zero}, else: {:ok, va / vb}
+    end
+  end
+end
+
+# iex> Calculadora.calcular({:neg, {:add, 2, 3}})
+# {:ok, -5}
+```
+
+</details>
+
+## 📌 Resumo
+
+- Representar operações como **dados** (tuplas etiquetadas como `{:add, 2, 3}`) deixa o
+  comportamento por conta de **funções com pattern matching** — sem objetos nem herança.
+- **Múltiplas cláusulas** de `calcular/1` reconhecem cada forma de operação; a **ordem**
+  importa, então cláusulas mais específicas (como divisão por zero) vêm primeiro.
+- Devolver sempre `{:ok, resultado}` ou `{:error, motivo}` deixa quem chama tratar tudo com um
+  `case` — o estilo idiomático de sucesso/falha do Elixir.
+- **Recursão** sobre as cláusulas resolve **expressões aninhadas**; `Enum.map` aplica a
+  calculadora a uma **lista** de operações de uma vez.
+- O `with` encadeia avaliações e **propaga o primeiro erro** automaticamente.
+
+## ➡️ Próximos passos
+
+Você fechou o Módulo 02 construindo algo real só com dados, pattern matching e um toque de
+recursão. No próximo módulo damos um passo atrás para consolidar a **mentalidade funcional**:
+como modelar problemas pensando em transformações de dados, e não em estado mutável.
+
+👉 [Pensar funcional](/docs/pensar-funcional)

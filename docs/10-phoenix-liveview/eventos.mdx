@@ -1,0 +1,469 @@
+---
+sidebar_position: 4
+title: "Eventos"
+description: "Interatividade com phx-click, phx-change e handle_event, além de mensagens do servidor."
+---
+
+# Eventos
+
+Até aqui sua tela já vive como um processo no servidor e guarda o estado nos _assigns_. Falta
+o ingrediente que a torna **viva**: reagir ao que o usuário faz. Um clique, uma tecla, o envio
+de um formulário — tudo isso vira um **evento** que viaja pelo WebSocket até o seu LiveView, é
+tratado em Elixir e devolve uma nova versão da tela. Esta lição é sobre esse ciclo.
+
+## 🎯 O que você vai aprender
+
+- Como **declarar bindings** no HEEx: `phx-click`, `phx-submit`, `phx-change`, `phx-keyup`.
+- Como tratar esses eventos no servidor com o callback **`handle_event/3`**.
+- Por que o retorno é quase sempre **`{:noreply, socket}`** e o que isso significa.
+- Como passar dados junto com o evento usando **`phx-value-*`**.
+- Como **o próprio servidor** envia mensagens à tela com `send/2` e **`handle_info/2`** —
+  a base de atualizações periódicas e de _push_ vindo de outros processos.
+
+:::note
+Os exemplos desta lição são **ilustrativos**: pequenos trechos para focar em um conceito de
+cada vez. Você não precisa montar um projeto completo para acompanhar o raciocínio — mas, se
+quiser testar, qualquer LiveView gerado por `mix phx.gen.live` serve de laboratório.
+:::
+
+## 📖 O ciclo de um evento
+
+Antes do código, fixe o fluxo na cabeça, porque tudo depende dele:
+
+1. No template **HEEx**, você marca um elemento com um **binding** (ex.: `phx-click`) e dá um
+   **nome** ao evento (ex.: `"incrementar"`).
+2. O usuário interage. O JavaScript do LiveView (que **já vem pronto**) captura a interação e
+   manda o nome do evento — mais quaisquer dados — pelo **WebSocket**.
+3. No servidor, o LiveView chama a função **`handle_event("incrementar", params, socket)`**.
+4. Sua função atualiza o estado (os _assigns_) e devolve **`{:noreply, socket}`**.
+5. O LiveView re-renderiza, calcula o **diff** e envia só o que mudou de volta ao navegador.
+
+Repare: você nunca toca no DOM, nunca escreve `fetch`, nunca serializa nada para JSON. Você
+descreve **o que** mudou no estado e o LiveView cuida do resto.
+
+:::tip[Vindo de POO]
+Se você vem de React, isto vai parecer familiar e estranho ao mesmo tempo. Em React você
+escreve `onClick={() => setCount(count + 1)}` e o _handler_ roda **no navegador**, mexendo num
+estado que vive **no cliente**. No LiveView, `phx-click="incrementar"` não recebe uma função:
+recebe o **nome** de um evento. Esse evento atravessa a rede e o _handler_ (`handle_event`)
+roda **no servidor**, onde o estado de verdade mora.
+
+É a mesma sensação de "evento dispara, estado muda, tela re-renderiza" — só que o `onClick`
+virou uma string e a lógica saiu do navegador e foi para Elixir. Uma consequência prática:
+seu _handler_ pode falar com o banco de dados direto, sem inventar uma rota de API no meio do
+caminho.
+:::
+
+## 📖 `phx-click`: o evento mais simples
+
+Vamos a um contador. No HEEx, marcamos o botão com `phx-click` e damos o nome `"incrementar"`:
+
+```heex
+<div>
+  <p>Contador: {@contador}</p>
+  <button phx-click="incrementar">+1</button>
+</div>
+```
+
+No módulo LiveView, tratamos esse evento. O `mount/3` define o valor inicial; o
+`handle_event/3` reage ao clique:
+
+```elixir
+defmodule MeuAppWeb.ContadorLive do
+  use MeuAppWeb, :live_view
+
+  def mount(_params, _session, socket) do
+    {:ok, assign(socket, contador: 0)}
+  end
+
+  def handle_event("incrementar", _params, socket) do
+    # Lê o valor atual dos assigns, soma 1 e devolve um socket atualizado.
+    {:noreply, assign(socket, contador: socket.assigns.contador + 1)}
+  end
+
+  def render(assigns) do
+    ~H"""
+    <div>
+      <p>Contador: {@contador}</p>
+      <button phx-click="incrementar">+1</button>
+    </div>
+    """
+  end
+end
+```
+
+Leia o `handle_event/3` com calma, porque o padrão se repete em todos os eventos:
+
+- O **primeiro argumento** é o nome do evento — uma string. Ele casa com o que você escreveu
+  no `phx-click`. Como é só pattern matching na cabeça da função, você terá **uma cláusula
+  por evento**.
+- O **segundo argumento** são os **parâmetros** que vieram junto (veremos `phx-value-*` e
+  formulários adiante). Aqui não precisamos deles, então usamos `_params`.
+- O **terceiro argumento** é o `socket`, que carrega os _assigns_ — o estado atual da tela.
+
+E o retorno `{:noreply, assign(socket, contador: ...)}` diz: "atualizei o estado, **não tenho
+uma resposta especial a dar**, só re-renderize com os novos _assigns_". Já já explicamos por
+que é `:noreply`.
+
+:::note
+A função `update/3` é um atalho elegante para "pegue o valor atual e transforme-o":
+
+```elixir
+def handle_event("incrementar", _params, socket) do
+  {:noreply, update(socket, :contador, fn n -> n + 1 end)}
+end
+```
+
+`update(socket, :contador, &(&1 + 1))` faz o mesmo que ler `socket.assigns.contador`, somar 1
+e reatribuir — só que sem repetir o nome do _assign_ duas vezes.
+:::
+
+## 📖 `phx-value-*`: passando dados no evento
+
+Um botão "+1" é limpo, mas e se você quisesse botões "+1", "+5" e "+10" reaproveitando o
+**mesmo** evento? É aí que entram os atributos **`phx-value-*`**: tudo o que vier depois de
+`phx-value-` vira uma **chave nos parâmetros** do evento.
+
+```heex
+<div>
+  <p>Contador: {@contador}</p>
+  <button phx-click="somar" phx-value-quanto="1">+1</button>
+  <button phx-click="somar" phx-value-quanto="5">+5</button>
+  <button phx-click="somar" phx-value-quanto="10">+10</button>
+</div>
+```
+
+No servidor, o valor chega como **string** dentro do mapa de parâmetros, na chave `"quanto"`.
+Por isso convertemos com `String.to_integer/1`:
+
+```elixir
+def handle_event("somar", %{"quanto" => quanto}, socket) do
+  incremento = String.to_integer(quanto)
+  {:noreply, update(socket, :contador, &(&1 + incremento))}
+end
+```
+
+Dois pontos valem ouro aqui:
+
+- O segundo argumento é um **mapa**, e nós o **desestruturamos** direto na cabeça da função
+  com `%{"quanto" => quanto}`. É o mesmo pattern matching de sempre — agora aplicado aos
+  parâmetros do evento.
+- As chaves são **strings** (`"quanto"`), não átomos. Dados que vêm "de fora" (do navegador)
+  sempre chegam com chaves de string. É uma convenção de segurança do Phoenix: ele não cria
+  átomos a partir de entrada do usuário.
+
+## 📖 `phx-change` e `phx-submit`: eventos de formulário
+
+Inputs disparam dois eventos importantes:
+
+- **`phx-change`** acontece a **cada mudança** no campo (a cada tecla, em geral). É o que
+  permite a validação "ao vivo" enquanto o usuário digita.
+- **`phx-submit`** acontece quando o formulário é **enviado**.
+
+```heex
+<form phx-change="filtrar" phx-submit="buscar">
+  <input type="text" name="termo" value={@termo} />
+  <button type="submit">Buscar</button>
+</form>
+```
+
+No servidor, o conteúdo dos campos chega nos parâmetros, indexado pelo atributo `name` de
+cada input:
+
+```elixir
+def handle_event("filtrar", %{"termo" => termo}, socket) do
+  # Roda a cada tecla: ótimo para filtrar uma lista em tempo real.
+  {:noreply, assign(socket, termo: termo, resultados: buscar(termo))}
+end
+
+def handle_event("buscar", %{"termo" => termo}, socket) do
+  # Roda no submit (Enter ou clique no botão).
+  {:noreply, assign(socket, resultados: buscar(termo))}
+end
+```
+
+:::tip[Vindo de POO / SPA]
+Pense no `phx-change` como o `onChange` de um input controlado em React — só que, em vez de
+atualizar um `useState` local, ele dispara uma ida ao servidor. E o `phx-submit` é o seu
+`onSubmit`, com uma diferença e tanto: o LiveView **previne o recarregamento da página por
+padrão**, então você não precisa do `event.preventDefault()` nem de montar um `fetch` para o
+_back-end_. O formulário "fala" direto com o processo que detém o estado.
+:::
+
+Esta lição mostra os eventos de formulário só para você reconhecê-los. A forma **idiomática**
+e completa de lidar com formulários — com `to_form/1`, o componente `<.form>`, os
+_core components_ e validação via changesets do Ecto — é o assunto da próxima lição.
+
+## 📖 `phx-keyup`: reagindo ao teclado
+
+Para teclado existem `phx-keyup` e `phx-keydown`. Combinados com `phx-key`, você reage a uma
+tecla específica:
+
+```heex
+<input
+  type="text"
+  phx-keyup="buscar"
+  phx-key="Enter"
+  placeholder="Digite e pressione Enter"
+/>
+```
+
+```elixir
+def handle_event("buscar", %{"value" => texto}, socket) do
+  {:noreply, assign(socket, resultados: buscar(texto))}
+end
+```
+
+Quando o binding está num input, o valor atual do campo chega na chave `"value"` dos
+parâmetros. Sem `phx-key`, o evento dispara para **qualquer** tecla; com `phx-key="Enter"`,
+só quando a tecla `Enter` é solta.
+
+## 📖 Por que o retorno é `{:noreply, socket}`
+
+Aqui está a parte que costuma confundir quem chega de outras stacks — e vale entender o
+**porquê**, não só decorar.
+
+Um LiveView é, por baixo dos panos, um **processo OTP** (um `GenServer`, na prática). Você
+viu no módulo de OTP que processos têm callbacks que devolvem tuplas como `{:noreply, estado}`
+ou `{:reply, resposta, estado}`. O `handle_event/3` segue exatamente essa convenção:
+
+- **`{:noreply, socket}`** — "atualizei o estado (o `socket`), e **não** tenho uma resposta
+  direta para devolver ao cliente; apenas re-renderize". É o caso **quase sempre**: você muda
+  os _assigns_ e deixa o LiveView calcular o diff.
+- **`{:reply, mapa, socket}`** — um caso mais raro, usado quando um _hook_ JavaScript no
+  cliente está **esperando** uma resposta daquele evento específico. No dia a dia você usará
+  `:noreply` na imensa maioria das vezes.
+
+O essencial: o `socket` que você devolve é o **novo estado** da tela. Se você não devolver um
+socket (ou esquecer a tupla), o LiveView não sabe o que renderizar — e o build ou o runtime
+reclama. Trate o retorno do `handle_event/3` com o mesmo cuidado que um `case` que **precisa**
+cobrir o resultado: ele sempre termina numa tupla `{:noreply, socket}`.
+
+## 📖 Mensagens do servidor: `send/2` e `handle_info/2`
+
+Até agora **o usuário** iniciou tudo. Mas e quando é **o servidor** que precisa atualizar a
+tela sozinho? Pense num relógio que avança a cada segundo, num placar que muda quando outra
+pessoa marca um ponto, ou numa notificação que chega de outro processo. Eventos do usuário
+não dão conta disso — porque ninguém clicou em nada.
+
+A resposta está no fato de o LiveView ser um **processo**. Processos recebem **mensagens**, e
+um LiveView trata as mensagens que recebe com o callback **`handle_info/2`** — exatamente como
+um `GenServer`.
+
+O exemplo clássico é uma atualização periódica. No `mount/3`, agendamos uma mensagem para o
+**próprio processo** com `Process.send_after/3`. Quando ela chega, `handle_info/2` atualiza o
+estado e reagenda a próxima:
+
+```elixir
+defmodule MeuAppWeb.RelogioLive do
+  use MeuAppWeb, :live_view
+
+  def mount(_params, _session, socket) do
+    # `connected?/1` evita agendar o timer na primeira renderização (HTTP),
+    # disparando-o só quando o WebSocket já está de pé.
+    if connected?(socket), do: Process.send_after(self(), :tick, 1000)
+
+    {:ok, assign(socket, hora: NaiveDateTime.local_now())}
+  end
+
+  # Não é um evento do usuário: é uma mensagem que o processo mandou para si mesmo.
+  def handle_info(:tick, socket) do
+    Process.send_after(self(), :tick, 1000)
+    {:noreply, assign(socket, hora: NaiveDateTime.local_now())}
+  end
+
+  def render(assigns) do
+    ~H"""
+    <p>Agora são: {Calendar.strftime(@hora, "%H:%M:%S")}</p>
+    """
+  end
+end
+```
+
+Note as semelhanças e a diferença com `handle_event/3`:
+
+- O retorno é o **mesmo**: `{:noreply, socket}`. Você atualiza os _assigns_ e o LiveView
+  re-renderiza com o diff.
+- A diferença é a **origem**: `handle_event/3` trata o que veio do **navegador**;
+  `handle_info/2` trata **mensagens entre processos** no servidor.
+
+E de onde mais essas mensagens podem vir? De **qualquer outro processo**. Outro processo (um
+worker de fundo, um PubSub, outro LiveView) pode fazer `send(pid, {:novo_pedido, pedido})`, e
+o seu LiveView reage:
+
+```elixir
+def handle_info({:novo_pedido, pedido}, socket) do
+  {:noreply, update(socket, :pedidos, fn lista -> [pedido | lista] end)}
+end
+```
+
+:::tip[Vindo de POO / SPA]
+Numa SPA, fazer a tela atualizar "sozinha" costuma exigir montar _polling_ (perguntar de
+tempos em tempos "tem novidade?"), abrir WebSockets na mão ou plugar um serviço de mensageria.
+No LiveView, a conexão **já está aberta** e a tela **já é um processo**. Mandar uma atualização
+de _push_ é só enviar uma mensagem para esse processo — `send(pid, msg)` — e tratá-la em
+`handle_info/2`. Tempo real deixa de ser um projeto à parte e vira um detalhe.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer a tupla `{:noreply, socket}`** é o tropeço número um. Se o seu `handle_event/3`
+devolve só o socket (ou, pior, nada), você verá algo como:
+
+```elixir
+def handle_event("incrementar", _params, socket) do
+  # ERRADO: devolveu o socket "pelado", sem a tupla.
+  assign(socket, contador: socket.assigns.contador + 1)
+end
+# ** (CaseClauseError) ... no callback handle_event/3 ...
+```
+
+A correção é sempre envolver no `{:noreply, ...}`:
+
+```elixir
+def handle_event("incrementar", _params, socket) do
+  {:noreply, assign(socket, contador: socket.assigns.contador + 1)}
+end
+```
+:::
+
+Outros tropeços frequentes:
+
+- **Nome do evento que não casa.** Se o HEEx diz `phx-click="incrementar"` mas a função é
+  `handle_event("incrementa", ...)`, nenhuma cláusula casa e você recebe um erro de
+  `FunctionClauseError` no clique. O nome no `phx-*` e o da `handle_event` precisam ser
+  **idênticos** — string por string.
+- **Tratar parâmetros como átomos.** Dados do navegador chegam com chaves de **string**:
+  `%{"quanto" => q}`, não `%{quanto: q}`. Desestruturar com átomo simplesmente não casa.
+- **Esquecer de converter o tipo.** Valores de `phx-value-*` e de inputs vêm como **string**.
+  Somar `"5"` a um inteiro estoura; use `String.to_integer/1` (ou `Integer.parse/1`) antes.
+- **Confundir `handle_event` com `handle_info`.** Evento do **usuário** vai em `handle_event/3`
+  (tem três argumentos: nome, params, socket). Mensagem **entre processos** vai em
+  `handle_info/2` (dois argumentos: a mensagem e o socket). Usar um no lugar do outro não casa.
+- **Agendar o timer sem checar `connected?/1`.** Sem essa guarda, o `mount` agenda o `:tick`
+  já na renderização HTTP inicial — desperdício, já que aquele processo nem vai durar. Agende
+  só quando `connected?(socket)` for verdadeiro.
+
+## ✏️ Exercícios
+
+Os trechos abaixo são **ilustrativos**: o foco é raciocinar sobre os eventos. Se tiver um
+projeto Phoenix à mão (`mix phx.new laboratorio` e depois um `mix phx.gen.live`), melhor ainda
+para testar de verdade.
+
+**1. 🟢** Escreva o `handle_event/3` para um botão de **decrementar**. O HEEx tem
+`<button phx-click="decrementar">-1</button>` e o _assign_ se chama `:contador`. A função deve
+subtrair 1 e devolver o socket atualizado.
+
+**2. 🟢** Dado o botão `<button phx-click="reiniciar">Zerar</button>`, escreva o
+`handle_event/3` que zera o _assign_ `:contador` (volta para `0`).
+
+**3. 🟡** Você tem três botões que usam o **mesmo** evento `"definir"`, cada um passando um
+valor diferente via `phx-value-cor`:
+
+```heex
+<button phx-click="definir" phx-value-cor="vermelho">Vermelho</button>
+<button phx-click="definir" phx-value-cor="verde">Verde</button>
+<button phx-click="definir" phx-value-cor="azul">Azul</button>
+```
+
+Escreva o `handle_event/3` que lê a cor escolhida dos parâmetros e a guarda no _assign_
+`:cor`.
+
+**4. 🟡** Um input dispara `phx-keyup="buscar"`. Escreva o `handle_event/3` que lê o texto
+digitado (lembre: vem na chave `"value"`), guarda no _assign_ `:termo` e também guarda em
+`:resultados` o retorno de uma função `buscar/1` (suponha que ela já existe).
+
+**5. 🔴** Monte um `mount/3` e um `handle_info/2` que façam um _assign_ `:segundos` crescer de
+1 em 1 a cada segundo, **automaticamente**, sem nenhuma interação do usuário. Não esqueça de
+agendar o primeiro `:tick` apenas quando a conexão estiver de pé, e de **reagendar** o próximo
+dentro do `handle_info/2`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+def handle_event("decrementar", _params, socket) do
+  {:noreply, update(socket, :contador, &(&1 - 1))}
+end
+```
+
+`update/3` é o atalho idiomático; equivale a
+`assign(socket, contador: socket.assigns.contador - 1)`.
+
+**2.**
+
+```elixir
+def handle_event("reiniciar", _params, socket) do
+  {:noreply, assign(socket, contador: 0)}
+end
+```
+
+Como o novo valor é fixo (`0`), `assign/2` direto é mais claro que `update/3`.
+
+**3.**
+
+```elixir
+def handle_event("definir", %{"cor" => cor}, socket) do
+  {:noreply, assign(socket, cor: cor)}
+end
+```
+
+Os três botões compartilham o evento `"definir"`; o que os diferencia é o `phx-value-cor`,
+que chega na chave de **string** `"cor"` dos parâmetros.
+
+**4.**
+
+```elixir
+def handle_event("buscar", %{"value" => termo}, socket) do
+  {:noreply, assign(socket, termo: termo, resultados: buscar(termo))}
+end
+```
+
+Em um binding de teclado num input, o conteúdo atual do campo vem na chave `"value"`.
+
+**5.**
+
+```elixir
+def mount(_params, _session, socket) do
+  if connected?(socket), do: Process.send_after(self(), :tick, 1000)
+  {:ok, assign(socket, segundos: 0)}
+end
+
+def handle_info(:tick, socket) do
+  Process.send_after(self(), :tick, 1000)
+  {:noreply, update(socket, :segundos, &(&1 + 1))}
+end
+```
+
+O `connected?/1` evita agendar o timer na renderização HTTP inicial. Cada `:tick` faz duas
+coisas: **reagenda** o próximo (mantendo o relógio andando) e incrementa o _assign_, o que
+dispara uma nova renderização e o diff vai para a tela.
+
+</details>
+
+## 📎 Resumo
+
+- **Bindings** no HEEx (`phx-click`, `phx-submit`, `phx-change`, `phx-keyup`) recebem o
+  **nome** de um evento e ligam a interação do usuário ao servidor.
+- O callback **`handle_event(nome, params, socket)`** trata o evento; há **uma cláusula por
+  nome**, casada por pattern matching.
+- O retorno é quase sempre **`{:noreply, socket}`** — você atualiza os _assigns_ e o LiveView
+  envia só o **diff**.
+- **`phx-value-*`** passa dados junto com o evento; eles chegam nos parâmetros com chaves de
+  **string** e muitas vezes precisam de conversão de tipo.
+- O LiveView é um **processo**: ele também trata **mensagens** com **`handle_info/2`** —
+  a base de relógios, _polling_ no servidor e _push_ vindo de outros processos via `send/2`.
+- Os erros mais comuns: esquecer o `{:noreply, socket}`, errar o nome do evento e tratar
+  parâmetros (que são strings) como átomos.
+
+## ➡️ Próximos passos
+
+Você viu os eventos de formulário (`phx-change` e `phx-submit`) só de relance. Na próxima
+lição construímos formulários **de verdade**: validação ao vivo com `to_form/1`, o componente
+`<.form>`, os _core components_ (`<.input>`, `<.button>`) e a integração com os changesets do
+Ecto.
+
+👉 [Forms no LiveView](./forms-liveview)

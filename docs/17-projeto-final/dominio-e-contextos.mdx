@@ -1,0 +1,557 @@
+---
+sidebar_position: 5
+title: "Domínio e contextos"
+description: "Modelar Project, Task e Comment no contexto Projects: schemas, migrations, changesets e associações."
+---
+
+# Domínio e contextos
+
+Toda a parte web do TaskFlow — as páginas LiveView, a API REST, o GraphQL, os jobs e os
+canais em tempo real — vai conversar com **um único lugar**: o contexto `TaskFlow.Projects`.
+Antes de abrir qualquer porta de entrada, precisamos do **coração do domínio** bem modelado:
+as tabelas, os schemas, as validações e a API pública que todos os outros capítulos vão
+chamar. É o que construímos aqui.
+
+No módulo [Phoenix — fundamentos](/docs/phoenix-fundamentos) você já tinha esboçado um
+`Project` mínimo (só `title` e um `user_id` inteiro). Agora vamos **promover** esse domínio
+à forma definitiva: `Project` com dono de verdade, `Task` com status e prazo, e `Comment`
+amarrando comentário, tarefa e autor. Toda a teoria de schemas, migrations, changesets e
+associações está no módulo [Ecto — banco de dados](/docs/ecto-banco-de-dados); aqui a gente
+**aplica** tudo de uma vez, montando a fatia real do projeto.
+
+## 🎯 O que vamos construir
+
+- As **migrations** de `projects`, `tasks` e `comments`, com chaves estrangeiras e índices.
+- Os **schemas** `TaskFlow.Projects.Project`, `Task` e `Comment`, com `Ecto.Enum` no status.
+- Os **changesets** com validações (`title` obrigatório, `status` restrito, `due_date` opcional).
+- As **associações**: `User has_many Project`, `Project has_many Task`, `Task has_many Comment`.
+- A **API pública** do contexto `TaskFlow.Projects`, **escopada por usuário** quando faz sentido.
+
+```
+TaskFlow.Accounts.User
+        │ has_many :projects
+        ▼
+TaskFlow.Projects.Project ──┐ belongs_to :user
+        │ has_many :tasks   │
+        ▼                   │
+TaskFlow.Projects.Task      │
+        │ has_many :comments
+        ▼
+TaskFlow.Projects.Comment ──> belongs_to :task, belongs_to :user
+```
+
+O `User` vem do `Accounts` (gerado pelo `mix phx.gen.auth` no capítulo de autenticação). Aqui
+o tratamos como **dado externo**: o contexto `Projects` recebe um `%User{}` e devolve dados que
+pertencem **àquele** usuário. Essa fronteira é o que mantém a regra de "cada um vê só os seus
+projetos" em **um** lugar.
+
+## 📖 As migrations
+
+Cada tabela é uma migration. A ordem importa: `projects` referencia `users` (já existe, criada
+pelo `phx.gen.auth`), `tasks` referencia `projects`, e `comments` referencia `tasks` e `users`.
+Crie os arquivos em `priv/repo/migrations/` (os timestamps no nome serão os do momento em que
+você rodar `mix ecto.gen.migration`).
+
+### `projects`
+
+```elixir
+# priv/repo/migrations/XXXXXX_create_projects.exs
+defmodule TaskFlow.Repo.Migrations.CreateProjects do
+  use Ecto.Migration
+
+  def change do
+    create table(:projects) do
+      add :title, :string, null: false
+      add :description, :text
+      add :user_id, references(:users, on_delete: :delete_all), null: false
+
+      timestamps()
+    end
+
+    create index(:projects, [:user_id])
+  end
+end
+```
+
+### `tasks`
+
+```elixir
+# priv/repo/migrations/XXXXXX_create_tasks.exs
+defmodule TaskFlow.Repo.Migrations.CreateTasks do
+  use Ecto.Migration
+
+  def change do
+    create table(:tasks) do
+      add :title, :string, null: false
+      add :status, :string, null: false, default: "todo"
+      add :due_date, :date
+      add :position, :integer
+      add :project_id, references(:projects, on_delete: :delete_all), null: false
+
+      timestamps()
+    end
+
+    create index(:tasks, [:project_id])
+    create index(:tasks, [:project_id, :status])
+  end
+end
+```
+
+### `comments`
+
+```elixir
+# priv/repo/migrations/XXXXXX_create_comments.exs
+defmodule TaskFlow.Repo.Migrations.CreateComments do
+  use Ecto.Migration
+
+  def change do
+    create table(:comments) do
+      add :body, :text, null: false
+      add :task_id, references(:tasks, on_delete: :delete_all), null: false
+      add :user_id, references(:users, on_delete: :nilify_all)
+
+      timestamps()
+    end
+
+    create index(:comments, [:task_id])
+    create index(:comments, [:user_id])
+  end
+end
+```
+
+Três decisões valem o destaque:
+
+- **`status` é uma `:string` no banco**, com `default: "todo"`. No banco é texto comum; quem dá
+  significado de enum é o **schema** (com `Ecto.Enum`, daqui a pouco). Postgres tem tipos `enum`
+  nativos, mas guardar como string é mais simples de evoluir e basta para o TaskFlow.
+- **`on_delete: :delete_all`** nas FKs de `project_id` e `task_id`: ao apagar um projeto, suas
+  tarefas (e os comentários delas) somem junto, **no banco**, sem código órfão. Já em
+  `comments.user_id` usamos **`:nilify_all`** — se um usuário for removido, o comentário fica
+  (vira "autor desconhecido") em vez de sumir.
+- **Índices nas FKs**: `references` não cria índice sozinho, e consultar `tasks` por `project_id`
+  sem índice fica lento. O índice composto `[:project_id, :status]` antecipa a query do quadro
+  (board), que filtra tarefas de um projeto por coluna de status.
+
+Aplique tudo:
+
+```bash
+mix ecto.migrate
+```
+
+:::tip[Vindo de POO]
+Em um ORM como o **Hibernate/JPA**, a estrutura física costuma ser **derivada** das anotações na
+entidade (`@OneToMany`, `@ManyToOne`) — a tabela é um efeito colateral da classe. No Ecto a
+relação é **invertida e explícita**: a migration descreve o banco (FKs, índices, `on_delete`), e o
+schema descreve como o Elixir enxerga aquilo. São dois artefatos separados que você controla um a
+um. Mais verboso, sim — mas você nunca fica na dúvida sobre **o que foi para o banco**.
+:::
+
+## 📖 O schema `Project`
+
+Abra (ou crie) `lib/task_flow/projects/project.ex`. Ele tem dono (`belongs_to :user`) e muitas
+tarefas (`has_many :tasks`):
+
+```elixir
+# lib/task_flow/projects/project.ex
+defmodule TaskFlow.Projects.Project do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  alias TaskFlow.Accounts.User
+  alias TaskFlow.Projects.Task
+
+  schema "projects" do
+    field :title, :string
+    field :description, :string
+
+    belongs_to :user, User
+    has_many :tasks, Task
+
+    timestamps()
+  end
+
+  @doc false
+  def changeset(project, attrs) do
+    project
+    |> cast(attrs, [:title, :description])
+    |> validate_required([:title])
+    |> validate_length(:title, max: 120)
+  end
+end
+```
+
+Repare que `:user_id` **não** aparece no `cast`: o dono não vem do formulário, vem de quem está
+logado. O contexto vai associar o usuário com `put_assoc` (ou `Ecto.build_assoc`), nunca confiando
+em um `user_id` que o cliente mandou. É uma regra de segurança que mora no domínio.
+
+## 📖 O schema `Task` com `Ecto.Enum`
+
+Abra `lib/task_flow/projects/task.ex`. O destaque é o campo `status`: declaramos um
+**`Ecto.Enum`** com os valores `[:todo, :doing, :done]`. No banco ele é a string que vimos na
+migration; no Elixir, vira um **átomo** validado automaticamente.
+
+```elixir
+# lib/task_flow/projects/task.ex
+defmodule TaskFlow.Projects.Task do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  alias TaskFlow.Projects.{Project, Comment}
+
+  schema "tasks" do
+    field :title, :string
+    field :status, Ecto.Enum, values: [:todo, :doing, :done], default: :todo
+    field :due_date, :date
+    field :position, :integer
+
+    belongs_to :project, Project
+    has_many :comments, Comment
+
+    timestamps()
+  end
+
+  @doc false
+  def changeset(task, attrs) do
+    task
+    |> cast(attrs, [:title, :status, :due_date, :position])
+    |> validate_required([:title])
+    |> validate_length(:title, max: 200)
+  end
+
+  @doc "Changeset focado só na mudança de status (usado pelo board)."
+  def status_changeset(task, status) do
+    task
+    |> cast(%{status: status}, [:status])
+    |> validate_required([:status])
+  end
+end
+```
+
+O `Ecto.Enum` faz dois favores:
+
+- **Validação grátis.** Se chegar `status: "wip"` (que não está na lista), o changeset fica
+  inválido com a mensagem **"is invalid"** — sem precisar de `validate_inclusion` na mão. Os
+  valores permitidos são `[:todo, :doing, :done]` e ponto.
+- **Conversão automática.** Você trabalha com átomos (`task.status == :doing`) no código Elixir,
+  enquanto o banco guarda a string `"doing"`. A tradução nos dois sentidos é transparente.
+
+Note também o `due_date`: ele **não** está no `validate_required`, então é **opcional** — uma
+tarefa pode existir sem prazo. O `status_changeset/2` é uma variação enxuta, pensada para a ação
+de arrastar um cartão de coluna no board, onde só o status muda.
+
+:::tip[Vindo de POO]
+Em Java você criaria um `enum Status { TODO, DOING, DONE }` e talvez um `@Enumerated(STRING)` para
+mapear ao banco. O `Ecto.Enum` é o equivalente direto — mas note que `status` continua sendo um
+**átomo comum** do Elixir, não uma instância de uma classe. Não há objeto `Status.TODO` com
+métodos; é o valor `:todo`, e a "validação de que ele é legal" mora no **changeset**, não no tipo.
+A garantia de integridade é uma função sobre dados, não um construtor que recusa valores inválidos.
+:::
+
+## 📖 O schema `Comment`
+
+Por fim, `lib/task_flow/projects/comment.ex`. Um comentário pertence a uma `Task` **e** a um
+`User` (o autor):
+
+```elixir
+# lib/task_flow/projects/comment.ex
+defmodule TaskFlow.Projects.Comment do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  alias TaskFlow.Accounts.User
+  alias TaskFlow.Projects.Task
+
+  schema "comments" do
+    field :body, :string
+
+    belongs_to :task, Task
+    belongs_to :user, User
+
+    timestamps()
+  end
+
+  @doc false
+  def changeset(comment, attrs) do
+    comment
+    |> cast(attrs, [:body])
+    |> validate_required([:body])
+    |> validate_length(:body, min: 1, max: 2000)
+  end
+end
+```
+
+Igual ao `Project`, nem `task_id` nem `user_id` entram no `cast`: a tarefa e o autor são
+fornecidos pelo **contexto** (a partir da tarefa em questão e do usuário logado), não pelo corpo
+da requisição. Quem escreve não escolhe em nome de quem está comentando.
+
+## 📖 A API pública do contexto `Projects`
+
+Agora a peça central: `lib/task_flow/projects.ex`. Este módulo é a **única** porta para o domínio
+— LiveView, REST, GraphQL e workers chamam **estas** funções, nunca o `Repo` direto. As operações
+que dependem de "quem está logado" recebem o `%User{}` como **primeiro argumento** e filtram por
+ele. É assim que garantimos, no domínio, que um usuário só enxerga o que é dele.
+
+```elixir
+# lib/task_flow/projects.ex
+defmodule TaskFlow.Projects do
+  @moduledoc """
+  O contexto Projects: a fronteira entre a web e o domínio de projetos,
+  tarefas e comentários. As operações de leitura/escrita de projetos são
+  escopadas pelo usuário dono.
+  """
+
+  import Ecto.Query, warn: false
+
+  alias TaskFlow.Repo
+  alias TaskFlow.Accounts.User
+  alias TaskFlow.Projects.{Project, Task, Comment}
+
+  ## Projetos ----------------------------------------------------------------
+
+  @doc "Lista os projetos de um usuário, dos mais recentes para os mais antigos."
+  def list_projects(%User{} = user) do
+    Project
+    |> where([p], p.user_id == ^user.id)
+    |> order_by([p], desc: p.inserted_at)
+    |> Repo.all()
+  end
+
+  @doc """
+  Busca um projeto do usuário pelo id. Levanta `Ecto.NoResultsError` se o
+  projeto não existir OU não pertencer a esse usuário (vira 404 na web).
+  """
+  def get_project!(%User{} = user, id) do
+    Project
+    |> where([p], p.user_id == ^user.id)
+    |> Repo.get!(id)
+  end
+
+  @doc "Cria um projeto já associado ao usuário dono."
+  def create_project(%User{} = user, attrs) do
+    %Project{}
+    |> Project.changeset(attrs)
+    |> Ecto.Changeset.put_assoc(:user, user)
+    |> Repo.insert()
+  end
+
+  @doc "Atualiza um projeto existente."
+  def update_project(%Project{} = project, attrs) do
+    project
+    |> Project.changeset(attrs)
+    |> Repo.update()
+  end
+
+  @doc "Apaga um projeto (e, em cascata no banco, suas tarefas e comentários)."
+  def delete_project(%Project{} = project), do: Repo.delete(project)
+
+  @doc "Changeset vazio para formulários de projeto."
+  def change_project(%Project{} = project, attrs \\ %{}) do
+    Project.changeset(project, attrs)
+  end
+
+  ## Tarefas -----------------------------------------------------------------
+
+  @doc "Lista as tarefas de um projeto, ordenadas por posição."
+  def list_tasks(%Project{} = project) do
+    Task
+    |> where([t], t.project_id == ^project.id)
+    |> order_by([t], asc: t.position, asc: t.inserted_at)
+    |> Repo.all()
+  end
+
+  @doc """
+  Busca uma tarefa do usuário pelo id, com seus comentários e autores
+  pré-carregados. É **escopada por usuário**: faz `join` com o projeto e
+  filtra por `project.user_id`, levantando `Ecto.NoResultsError` (404 na web)
+  se a tarefa não existir OU pertencer a um projeto de outra pessoa.
+  """
+  def get_task!(%User{} = user, id) do
+    Task
+    |> join(:inner, [t], p in assoc(t, :project))
+    |> where([t, p], t.id == ^id and p.user_id == ^user.id)
+    |> preload(:comments)
+    |> Repo.one!()
+  end
+
+  @doc "Cria uma tarefa dentro de um projeto."
+  def create_task(%Project{} = project, attrs) do
+    %Task{}
+    |> Task.changeset(attrs)
+    |> Ecto.Changeset.put_assoc(:project, project)
+    |> Repo.insert()
+  end
+
+  @doc """
+  Move uma tarefa para um novo status (`:todo`, `:doing` ou `:done`).
+  Usado pelo board ao arrastar um cartão entre colunas.
+  """
+  def update_task_status(%Task{} = task, status) do
+    task
+    |> Task.status_changeset(status)
+    |> Repo.update()
+  end
+
+  @doc "Changeset vazio para formulários de tarefa."
+  def change_task(%Task{} = task, attrs \\ %{}) do
+    Task.changeset(task, attrs)
+  end
+
+  ## Comentários -------------------------------------------------------------
+
+  @doc """
+  Adiciona um comentário do `user` a uma `task`. Associa autor e tarefa no
+  servidor — o cliente só fornece o corpo do comentário.
+  """
+  def add_comment(%Task{} = task, %User{} = user, attrs) do
+    %Comment{}
+    |> Comment.changeset(attrs)
+    |> Ecto.Changeset.put_assoc(:task, task)
+    |> Ecto.Changeset.put_assoc(:user, user)
+    |> Repo.insert()
+  end
+end
+```
+
+Quatro pontos para fixar:
+
+- **Escopo por usuário na própria query.** `get_project!/2` filtra por `user.id` **antes** do
+  `Repo.get!`. Resultado: pedir um projeto que é de outra pessoa devolve o **mesmo** 404 de um
+  projeto inexistente — você não vaza nem a existência do recurso alheio. A autorização vira parte
+  da consulta, não um `if` esquecível depois.
+- **`put_assoc` em vez de `user_id` cru.** Em `create_project/2`, `create_task/2` e `add_comment/3`
+  o dono/autor/pai vem de uma struct confiável (o usuário logado, o projeto carregado), não de um
+  campo do formulário. Isso fecha a porta para alguém forjar `user_id: 999` no JSON.
+- **`update_task_status/2` é uma operação de domínio nomeada.** Não é "atualize a tarefa com esses
+  atributos"; é "mova esta tarefa para `:done`". O nome conta a intenção, e o `status_changeset`
+  garante que só o status muda. O board e a mutation GraphQL `:update_task_status` chamam exatamente
+  esta função.
+- **`get_task!/2` é escopada por usuário e já faz `preload`** dos comentários. Assim como
+  `get_project!/2`, ela faz `join` com o projeto e filtra por `project.user_id`, então pedir uma
+  tarefa de outro dono vira o **mesmo** 404. Quem chama recebe a tarefa pronta para exibir, sem
+  disparar consultas extras na hora de renderizar (o velho problema de N+1 que vimos no módulo de
+  [Ecto](/docs/ecto-banco-de-dados)). **Esta é a assinatura única** usada em todo o módulo — board
+  LiveView, resolvers GraphQL, comentários em tempo real e controllers REST chamam todos
+  `get_task!(current_user, id)`.
+
+### O `User` precisa declarar a associação
+
+Para o `has_many :projects` funcionar do lado do `Accounts`, o schema do usuário (gerado pelo
+`mix phx.gen.auth`) precisa conhecer a associação. Adicione a linha no `schema "users"` de
+`lib/task_flow/accounts/user.ex`:
+
+```elixir
+# lib/task_flow/accounts/user.ex (dentro do bloco schema "users")
+has_many :projects, TaskFlow.Projects.Project
+```
+
+Não é obrigatório para criar projetos (o `put_assoc` parte do lado do `Project`), mas habilita
+`user.projects` e os preloads a partir do usuário — útil no GraphQL e no Dataloader mais à frente.
+
+## 📖 Provando no IEx
+
+Antes de plugar qualquer web, dá para exercitar o domínio inteiro no console. Suba `iex -S mix` e,
+assumindo que já existe um usuário (criado no fluxo de autenticação), faça:
+
+```elixir
+iex> alias TaskFlow.{Accounts, Projects}
+iex> user = Accounts.get_user_by_email("ana@example.com")
+
+iex> {:ok, project} = Projects.create_project(user, %{title: "Lançar o app"})
+{:ok, %TaskFlow.Projects.Project{title: "Lançar o app", ...}}
+
+iex> {:ok, task} = Projects.create_task(project, %{title: "Escrever o README"})
+{:ok, %TaskFlow.Projects.Task{status: :todo, ...}}
+
+# O status chega como átomo, validado pelo Ecto.Enum:
+iex> task.status
+:todo
+
+iex> {:ok, task} = Projects.update_task_status(task, :doing)
+iex> task.status
+:doing
+
+# Um status fora da lista é recusado pelo changeset:
+iex> Projects.update_task_status(task, :wip)
+{:error, %Ecto.Changeset{errors: [status: {"is invalid", ...}], ...}}
+
+iex> {:ok, _comment} = Projects.add_comment(task, user, %{body: "Comecei agora."})
+
+# E o escopo por usuário em ação — só os projetos da Ana:
+iex> Projects.list_projects(user)
+[%TaskFlow.Projects.Project{title: "Lançar o app", ...}]
+```
+
+Esse mesmo conjunto de chamadas é o que os controllers REST, o board LiveView, os resolvers
+GraphQL e os workers Oban vão fazer — só que cada um com a sua "casca" web por cima. O domínio já
+está completo e testável **sem** nenhuma requisição HTTP.
+
+## ⚠️ Armadilhas
+
+:::warning
+**Esquecer o índice na chave estrangeira.** `references(:projects, ...)` cria a FK, mas **não** o
+índice. Sem `create index(:tasks, [:project_id])`, toda consulta de "tarefas deste projeto" faz
+varredura na tabela inteira. Em desenvolvimento ninguém percebe; em produção, com milhares de
+tarefas, vira lentidão. Crie o índice junto com a FK, sempre.
+:::
+
+Outros tropeços frequentes:
+
+- **Confiar em `user_id` vindo do cliente.** Se você colocar `:user_id` no `cast` do `Project`,
+  qualquer requisição pode mandar `user_id` de outra pessoa. Mantenha o dono **fora** do
+  changeset e associe via `put_assoc` com o usuário logado, como fizemos.
+- **`get_project!/2` sem o filtro de usuário.** Um `Repo.get!(Project, id)` "cru" devolve o
+  projeto de **qualquer** dono. O filtro `where(p.user_id == ^user.id)` **antes** do `get!` é o
+  que transforma "não é seu" em 404 — não deixe essa cláusula de fora.
+- **Tratar o `status` como string no código Elixir.** Com `Ecto.Enum`, `task.status` é o **átomo**
+  `:doing`, não a string `"doing"`. Comparar com `task.status == "doing"` dá sempre falso. Use os
+  átomos `:todo`, `:doing`, `:done`.
+- **Apagar projeto e ver tarefas órfãs.** Isso só não acontece porque pusemos
+  `on_delete: :delete_all` **na migration**. Sem isso, o banco recusaria o `delete` (violação de FK) ou
+  deixaria lixo. A cascata é configuração de banco, não algo que o `Repo.delete` resolve sozinho.
+
+## 🧩 Desafios
+
+Em vez de exercícios soltos, estes desafios **estendem** o domínio do TaskFlow — exatamente o tipo
+de evolução que os próximos capítulos vão pedir.
+
+**1. 🟢** **Reordenar tarefas.** O campo `position` já existe. Crie uma função
+`reorder_tasks(project, ordered_ids)` no contexto que receba a lista de ids na nova ordem e
+atualize o `position` de cada uma. Dica: pense em um `Repo.transaction` (visto no módulo de
+[Ecto](/docs/ecto-banco-de-dados)) para que ou tudo muda, ou nada muda.
+
+**2. 🟡** **Contar tarefas por status.** Adicione `count_tasks_by_status(project)` que devolva um
+mapa como `%{todo: 3, doing: 1, done: 5}`. Dica: uma query com `group_by` no campo `status` e
+`select` de `{status, count(id)}`, depois `Map.new/1`.
+
+**3. 🟡** **Filtrar tarefas vencidas.** Escreva `list_overdue_tasks(project)` que devolva as
+tarefas com `due_date` no passado e `status != :done`. Essa função vai alimentar o
+`DeadlineReminderWorker` do capítulo de [mensageria](/docs/mensageria). Dica: compare `t.due_date`
+com `^Date.utc_today()` na cláusula `where`.
+
+**4. 🔴** **Autorizar comentários por projeto.** Hoje qualquer usuário logado pode comentar em
+qualquer tarefa. Faça `add_comment/3` (ou uma verificação antes dela) recusar o comentário quando o
+`user` não for o dono do projeto da tarefa, devolvendo `{:error, :unauthorized}`. Pense em como
+carregar `task.project` e comparar `project.user_id` com `user.id`.
+
+## 📎 Resumo
+
+- O domínio do TaskFlow mora no contexto **`TaskFlow.Projects`**, com três schemas:
+  **`Project`**, **`Task`** e **`Comment`** — a fronteira única entre a web e o banco.
+- As **migrations** definem o físico: FKs com `references`, `on_delete` (`:delete_all` para a
+  cascata projeto → tarefa → comentário, `:nilify_all` no autor) e **índices** nas FKs.
+- O **`Ecto.Enum`** no `status` da `Task` restringe os valores a `[:todo, :doing, :done]`, valida
+  de graça e converte átomo ↔ string entre o Elixir e o banco.
+- Os **changesets** centralizam as regras: `title` obrigatório, `due_date` opcional, status válido.
+  Donos e autores **não** entram no `cast` — vêm via `put_assoc`, fechando a porta para forjar ids.
+- A **API pública** expõe operações de domínio nomeadas (`list_projects/1`, `create_task/2`,
+  `update_task_status/2`, `add_comment/3`...), **escopadas por usuário** com o filtro na própria
+  query, de modo que "não é seu" vira um 404.
+
+## ➡️ Próximos passos
+
+Com o domínio modelado e testável no IEx, é hora de abrir a **primeira porta de entrada** para ele.
+No próximo capítulo construímos a **API REST JSON** do TaskFlow: controllers finos que só chamam
+estas funções do contexto, views JSON explícitas e um pipeline `:api` autenticado por token Bearer.
+O domínio não muda — ganha só uma casca HTTP.
+
+👉 [Interface REST](./interface-rest)

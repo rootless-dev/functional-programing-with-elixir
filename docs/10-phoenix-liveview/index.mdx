@@ -1,0 +1,124 @@
+---
+sidebar_position: 1
+title: "Phoenix LiveView"
+description: "Visão geral: UIs interativas em tempo real renderizadas no servidor, sem escrever JavaScript."
+---
+
+# Phoenix LiveView
+
+Você provavelmente já construiu uma interface rica: filtros que respondem na hora, formulários
+que validam enquanto você digita, listas que atualizam sozinhas. E provavelmente fez isso com
+um _front-end_ separado — React, Vue, Angular — falando com uma API por trás. O **LiveView**
+propõe algo que, à primeira vista, parece impossível: toda essa interatividade, em tempo real,
+com o **estado** e a **renderização** morando no **servidor** — e quase nenhum JavaScript escrito
+por você.
+
+Este módulo é a apresentação dessa ideia. Aqui você vai entender **o que** é o LiveView e **por
+que** ele é tão diferente do que você conhece de SPAs. Nas próximas lições, colocamos a mão na
+massa.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Phoenix LiveView** e qual problema ele resolve.
+- Por que renderizar no **servidor** sobre **WebSocket** muda o jogo para quem vem de _Single
+  Page Applications_.
+- O **roteiro** deste módulo: do primeiro `mount` até um mini-projeto completo.
+
+## 📖 O que é o LiveView
+
+O LiveView é uma biblioteca do Phoenix para construir **interfaces interativas em tempo real**.
+A diferença central em relação a uma SPA está em **onde o estado vive** e **quem renderiza o HTML**.
+
+Num aplicativo tradicional com SPA, há dois mundos: um _front-end_ JavaScript que guarda o estado
+no navegador e renderiza a tela, e um _back-end_ que expõe uma API (REST ou GraphQL). Você escreve,
+mantém e testa **dois** aplicativos — em **duas** linguagens — e gasta um esforço considerável só
+para manter os dois lados em sincronia.
+
+O LiveView colapsa esses dois mundos em **um só**. O fluxo é assim:
+
+- Na primeira visita, o servidor renderiza o HTML completo e o envia — bom para o usuário (a tela
+  aparece rápido) e para os buscadores (o conteúdo já vem pronto).
+- Em seguida, o navegador abre uma conexão **WebSocket** persistente com o servidor.
+- Cada LiveView é um **processo** no servidor que guarda o estado daquela tela.
+- Quando o usuário interage (um clique, uma tecla, o envio de um formulário), um **evento** viaja
+  pela conexão até esse processo. O servidor atualiza o estado, calcula o que **mudou** no HTML e
+  manda de volta apenas o **diff** — os pedacinhos que precisam mudar.
+- Uma biblioteca JavaScript minúscula, que **já vem pronta**, aplica esse diff no DOM. Você não a
+  escreve.
+
+O resultado: a sensação de uma SPA, mas com **um** aplicativo, **uma** linguagem (Elixir) e o
+estado num lugar só — o servidor.
+
+:::tip[Vindo de POO]
+Se você vem do mundo SPA (React, Vue, Angular falando com uma API Spring/Rails/Node), está
+acostumado a uma fronteira dolorosa: estado duplicado, serialização para JSON, _data fetching_,
+camadas de cache, e a eterna dúvida de "qual lado é a fonte da verdade". O LiveView **apaga essa
+fronteira**. Não há API para desenhar nem cliente para sincronizar: o componente que renderiza a
+tela é o **mesmo** que detém o estado e fala com o banco. É menos código, menos peças móveis e uma
+fonte da verdade só.
+
+E aquele processo leve que guarda o estado de cada tela? É o mesmo modelo de concorrência que você
+viu no módulo de OTP. Cada aba aberta é um processo isolado e barato — o BEAM aguenta milhares
+deles tranquilamente.
+:::
+
+## 📖 Por que isso é revolucionário para quem vem de SPAs
+
+Vale insistir no ponto, porque a mudança de mentalidade é grande:
+
+- **Uma linguagem, um modelo mental.** Toda a lógica — estado, eventos, renderização e acesso a
+  dados — fica em Elixir. Acabou o ziguezague constante entre JavaScript e a linguagem do servidor.
+- **Tempo real de graça.** Como o servidor já mantém uma conexão viva com cada tela, empurrar
+  atualizações (um novo pedido chegou, um preço mudou, alguém comentou) é natural. Em SPA, isso
+  normalmente exige montar _polling_, WebSockets na mão ou um serviço à parte.
+- **Menos JavaScript — às vezes nenhum.** Boa parte das telas interativas do dia a dia (CRUDs,
+  filtros, formulários com validação ao vivo, paginação) sai **sem uma linha** de JavaScript seu.
+  Quando você precisa de algo muito específico no navegador, há um mecanismo dedicado (os _hooks_),
+  mas ele é a exceção, não a regra.
+- **HTML que volta para o servidor.** A renderização é declarada com **HEEx**, um template que
+  conhece a estrutura do HTML, escapa valores por padrão (adeus, uma classe inteira de XSS) e
+  acusa erros em **tempo de compilação** em vez de quebrar silenciosamente no navegador.
+
+Nada disso significa que SPAs morreram ou que JavaScript não tem valor. Significa que, para a
+**enorme** maioria das telas que construímos, o LiveView entrega a mesma experiência com uma
+fração do esforço.
+
+## 📖 O roteiro deste módulo
+
+Vamos construir o entendimento em camadas, da peça mais simples até um projeto que junta tudo:
+
+- **[Introdução ao LiveView](./introducao-liveview)** — o primeiro LiveView do zero: o que é o
+  `mount`, como uma tela vira um processo e como o HTML chega ao navegador.
+- **[Ciclo de vida e assigns](./ciclo-de-vida-assigns)** — o estado da tela mora nos _assigns_;
+  entenda o ciclo de vida (do `mount` à re-renderização) e como as mudanças viram diffs.
+- **[Eventos](./eventos)** — como cliques, teclas e envios viram **eventos** que o servidor
+  trata e usa para atualizar o estado.
+- **[Formulários no LiveView](./forms-liveview)** — formulários com validação **ao vivo** usando
+  `to_form/1`, `<.form>` e os _core components_, integrados aos changesets do Ecto.
+- **[Componentes no LiveView](./componentes-liveview)** — quebrar a UI em peças reutilizáveis com
+  _function components_ e `~H`, mantendo as telas organizadas.
+- **[Streams e uploads](./streams-e-uploads)** — exibir grandes coleções sem inchar a memória do
+  servidor (streams) e receber arquivos do usuário (uploads ao vivo).
+- **[Navegação ao vivo](./navegacao-ao-vivo)** — trocar de tela e guardar estado na URL sem
+  recarregar a página: `handle_params`, `live_action`, `push_patch` vs `push_navigate` e o padrão
+  de modal `new`/`edit` dos geradores.
+- **[Mini-projeto](./mini-projeto)** — uma aplicação completa que costura tudo: estado, eventos,
+  formulários, componentes, tempo real e navegação.
+
+## 📌 Resumo
+
+- O **LiveView** constrói UIs **interativas em tempo real** com o estado e a renderização no
+  **servidor**, sobre uma conexão **WebSocket**, escrevendo pouco ou nenhum JavaScript.
+- O navegador recebe HTML completo na primeira carga; depois, troca **eventos** e **diffs** com um
+  **processo** que mantém o estado daquela tela.
+- Para quem vem de **SPAs**, ele apaga a fronteira cliente/servidor: **uma** linguagem, **uma**
+  fonte da verdade e tempo real como recurso nativo.
+- Este módulo vai da primeira tela (`mount`) até um **mini-projeto** que reúne eventos,
+  formulários, componentes, streams e uploads.
+
+## ➡️ Próximos passos
+
+Chega de teoria — vamos escrever nosso primeiro LiveView e ver, na prática, uma tela renderizada
+no servidor reagindo a uma interação em tempo real.
+
+👉 [Introdução ao LiveView](./introducao-liveview)

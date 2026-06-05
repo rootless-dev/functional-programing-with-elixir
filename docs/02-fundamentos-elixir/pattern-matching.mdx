@@ -1,0 +1,359 @@
+---
+sidebar_position: 4
+title: "Pattern Matching"
+description: "O coração do Elixir: o operador = não é atribuição, é correspondência de padrões. Desestruturação, pin e case."
+---
+
+# Pattern Matching
+
+Esta é, provavelmente, a ideia mais importante de toda a linguagem. Quando ela "clicar",
+muito do código Elixir que parecia estranho vai virar óbvio. Vamos com calma.
+
+## 🎯 O que você vai aprender
+
+- Por que o `=` em Elixir **não** é atribuição, e sim **correspondência de padrões** (_match_).
+- Como **desestruturar** tuplas, listas e maps com pattern matching.
+- O que é o operador **pin** (`^`) e quando usá-lo.
+- Como usar pattern matching para **controlar o fluxo** com `case`.
+
+## 📖 O `=` é um operador de _match_
+
+Em quase toda linguagem que você conhece, `x = 1` significa "atribua 1 a x". Em Elixir, o
+`=` é o **operador de correspondência** (_match operator_). Ele tenta fazer o lado esquerdo
+**combinar** com o lado direito. Quando há uma variável no lado esquerdo, ela é **ligada**
+(_bound_) ao valor correspondente do lado direito.
+
+```elixir
+x = 1
+# Lê-se: "faça o padrão `x` corresponder ao valor `1`".
+# Como `x` é uma variável, ela passa a valer 1.
+```
+
+Até aqui parece atribuição. A diferença aparece quando o lado esquerdo é um **padrão mais
+rico** do que uma simples variável:
+
+```elixir
+{:ok, valor} = {:ok, 42}
+# O lado esquerdo é um padrão: "uma tupla com :ok e algo".
+# O Elixir verifica que o lado direito tem essa forma e liga `valor` a 42.
+valor # => 42
+```
+
+E se a forma **não** corresponder? Você recebe um erro de _match_:
+
+```elixir
+{:ok, valor} = {:error, :not_found}
+# ** (MatchError) no match of right hand side value: {:error, :not_found}
+```
+
+Isso é um recurso, não um defeito: o Elixir **garante a forma** dos seus dados no exato
+ponto em que você os usa. Se algo veio diferente do esperado, você descobre na hora.
+
+:::tip[Vindo de POO]
+Em Java/C#, desestruturar um retorno dá algo como `var resultado = busca(); if
+(resultado.isOk()) { var v = resultado.getValor(); ... }`. Em Elixir, `{:ok, v} =
+busca()` faz a verificação **e** a extração do valor em uma linha só — e ainda explode na
+hora se a forma for inesperada, em vez de deixar passar um estado inválido.
+:::
+
+## 📖 Desestruturação: extrair partes de uma vez
+
+Pattern matching brilha para "abrir" estruturas de dados e pegar exatamente o que você quer.
+
+### Tuplas
+
+```elixir
+{ano, mes, dia} = {2026, 6, 4}
+ano # => 2026
+mes # => 6
+dia # => 4
+```
+
+### Listas
+
+```elixir
+[primeiro, segundo, terceiro] = [10, 20, 30]
+segundo # => 20
+```
+
+A forma mais idiomática de "abrir" uma lista é separar a **cabeça** (head) do **resto**
+(tail) com `|`:
+
+```elixir
+[head | tail] = [1, 2, 3, 4]
+head # => 1
+tail # => [2, 3, 4]
+```
+
+Esse padrão `[head | tail]` é a base de praticamente toda recursão sobre listas — você vai
+revê-lo muito quando estudarmos recursão e o módulo `Enum` mais adiante.
+
+### Maps
+
+Com maps, você combina **apenas as chaves que cita** — as outras são ignoradas:
+
+```elixir
+usuario = %{nome: "Ana", idade: 30, cidade: "Recife"}
+
+%{nome: nome} = usuario
+nome # => "Ana"
+```
+
+Isso é ótimo: você extrai só o que precisa, sem se importar com o resto do mapa.
+
+### Ignorando partes com `_`
+
+Quando uma parte não interessa, use `_` (ou `_nome` para documentar a intenção):
+
+```elixir
+{:ok, _meta, corpo} = {:ok, %{status: 200}, "<html>...</html>"}
+corpo # => "<html>...</html>"
+# `_meta` casa com qualquer coisa e é descartado.
+```
+
+## 📖 O operador pin `^`: "não religue, compare"
+
+Como `x = ...` **religa** a variável, às vezes você quer o oposto: usar o **valor atual**
+de uma variável dentro de um padrão, para **comparar** em vez de religar. Para isso existe
+o **pin** `^`:
+
+```elixir
+esperado = 42
+
+^esperado = 42   # OK: compara 42 com 42, casa.
+^esperado = 99   # ** (MatchError): 99 não corresponde ao valor fixado 42.
+```
+
+Sem o pin, `esperado = 99` simplesmente religaria `esperado` para 99. **Com** o pin, você
+diz "use o valor que `esperado` já tem e compare".
+
+O caso `^esperado = 42` parece pouco útil sozinho. O pin brilha mesmo é **dentro de uma
+desestruturação ou de um `case`**, quando você quer casar contra um valor que só conhece em
+tempo de execução (guardado numa variável), e não um literal fixo:
+
+```elixir
+esperado = :ok
+
+# Casa: a tag da tupla é exatamente o valor de `esperado`.
+{^esperado, valor} = {:ok, 42}
+valor # => 42
+
+# Falha: a tag :erro não corresponde ao valor fixado :ok.
+{^esperado, valor} = {:erro, 0}
+# ** (MatchError) no match of right hand side value: {:erro, 0}
+```
+
+Isso aparece bastante em `case`, para garantir que uma resposta veio com a **tag esperada**
+(por exemplo, um token, um id ou um status que você recebeu antes):
+
+```elixir
+esperado = :ok
+
+case obter_resposta() do
+  {^esperado, dados} -> "deu o resultado esperado: #{inspect(dados)}"
+  {outra_tag, _} -> "veio outra tag: #{outra_tag}"
+end
+```
+
+Sem o pin, escrever `{esperado, dados}` **religaria** `esperado` à tag que viesse — casando
+com qualquer coisa. Com `^esperado`, você exige que a tag seja exatamente aquela.
+
+## 📖 Pattern matching para decidir o fluxo: `case`
+
+Como cada cláusula pode ser um **padrão**, o `case` vira uma forma elegante de ramificar o
+código conforme a **forma** do dado:
+
+```elixir
+resultado = {:error, :timeout}
+
+mensagem =
+  case resultado do
+    {:ok, valor} -> "Deu certo: #{valor}"
+    {:error, :timeout} -> "Tempo esgotado, tente de novo."
+    {:error, motivo} -> "Falhou por: #{motivo}"
+  end
+
+mensagem # => "Tempo esgotado, tente de novo."
+```
+
+O `case` testa os padrões **de cima para baixo** e executa o primeiro que casar. Repare como
+`{:error, :timeout}` (mais específico) vem **antes** de `{:error, motivo}` (mais genérico):
+a ordem importa.
+
+:::note
+Esse trio — função devolve `{:ok, valor}` ou `{:error, motivo}`, e quem chama usa `case`
+para tratar — é o **jeito idiomático** de lidar com sucesso e falha em Elixir. Você verá
+esse padrão o curso inteiro.
+:::
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite, linha por linha, observando cada resultado:
+
+```elixir
+# 1. Match simples
+iex> x = 10
+10
+
+# 2. Desestruturando uma tupla
+iex> {status, valor} = {:ok, 200}
+{:ok, 200}
+iex> status
+:ok
+iex> valor
+200
+
+# 3. Cabeça e cauda de uma lista
+iex> [primeiro | resto] = [1, 2, 3]
+[1, 2, 3]
+iex> primeiro
+1
+iex> resto
+[2, 3]
+
+# 4. Um match que falha de propósito (para ver o erro)
+iex> {:ok, v} = {:error, :oops}
+** (MatchError) no match of right hand side value: {:error, :oops}
+
+# 5. Pin: comparar em vez de religar
+iex> alvo = 5
+5
+iex> ^alvo = 5
+5
+iex> ^alvo = 6
+** (MatchError) no match of right hand side value: 6
+
+# 6. Pin dentro de uma desestruturação (o uso mais útil)
+iex> esperado = :ok
+:ok
+iex> {^esperado, valor} = {:ok, 42}
+{:ok, 42}
+iex> valor
+42
+iex> {^esperado, valor} = {:erro, 0}
+** (MatchError) no match of right hand side value: {:erro, 0}
+```
+
+## ⚠️ Erros comuns
+
+- **`** (MatchError) no match of right hand side value: ...`** — o dado da direita não tem
+  a forma do padrão da esquerda. Leia a forma que veio (`{:error, ...}`?) e ajuste o padrão
+  ou trate o caso com `case`.
+- **Esquecer que `=` religa.** Se você escreve `idade = 30` e mais adiante `idade = 31`,
+  isso **não** é erro: a variável só passou a apontar para um novo valor. Para **comparar**
+  com o valor atual, use o pin `^`.
+- **Achar que `[a, b] = [1, 2, 3]` funciona.** Não funciona: o padrão `[a, b]` exige uma
+  lista de **exatamente** dois elementos. Use `[a, b | resto]` se quiser permitir mais.
+- **Confundir `=` com igualdade.** Comparação de igualdade é `==` (e `===` para igualdade
+  estrita). O `=` é _match_.
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Dado `ponto = {3, 7}`, escreva um match que ligue `x` ao primeiro elemento e `y`
+ao segundo. Confirme que `x` vale 3 e `y` vale 7.
+
+**2. 🟢** A partir de `lista = [:a, :b, :c, :d]`, use um único match para ligar `cabeca` ao
+primeiro elemento e `cauda` ao restante.
+
+**3. 🟡** Dado o mapa `pedido = %{id: 1, total: 250, cliente: "Bia"}`, extraia em variáveis
+**apenas** `total` e `cliente` com um único match (ignore o `id`).
+
+**4. 🟡** Escreva um `case` para a variável `resposta` que devolva:
+- `"sucesso"` quando for `{:ok, _}`,
+- `"não encontrado"` quando for `{:error, :not_found}`,
+- `"erro genérico"` para qualquer outro `{:error, _}`.
+
+Teste com `{:ok, 1}`, `{:error, :not_found}` e `{:error, :timeout}`.
+
+**5. 🔴** Sem rodar, **preveja** o resultado de cada linha e depois confira no IEx:
+
+```elixir
+n = 1
+^n = 1
+[a, a] = [2, 2]
+[a, a] = [2, 3]
+```
+
+Explique, em uma frase, por que a terceira linha funciona e a quarta falha.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+ponto = {3, 7}
+{x, y} = ponto
+x # => 3
+y # => 7
+```
+
+**2.**
+
+```elixir
+lista = [:a, :b, :c, :d]
+[cabeca | cauda] = lista
+cabeca # => :a
+cauda  # => [:b, :c, :d]
+```
+
+**3.**
+
+```elixir
+pedido = %{id: 1, total: 250, cliente: "Bia"}
+%{total: total, cliente: cliente} = pedido
+total   # => 250
+cliente # => "Bia"
+```
+
+**4.**
+
+```elixir
+classificar = fn resposta ->
+  case resposta do
+    {:ok, _} -> "sucesso"
+    {:error, :not_found} -> "não encontrado"
+    {:error, _} -> "erro genérico"
+  end
+end
+
+classificar.({:ok, 1})             # => "sucesso"
+classificar.({:error, :not_found}) # => "não encontrado"
+classificar.({:error, :timeout})   # => "erro genérico"
+```
+
+**5.**
+
+```elixir
+n = 1        # liga n a 1
+^n = 1       # compara 1 com 1 -> casa, devolve 1
+[a, a] = [2, 2]  # liga `a` a 2 e exige que o 2º elemento também seja 2 -> casa
+[a, a] = [2, 3]  # ** (MatchError): a primeira ocorrência liga `a`=2,
+                 #    a segunda exige que o elemento seja 2, mas é 3
+```
+
+A terceira linha funciona porque, quando a **mesma** variável aparece duas vezes em um
+padrão, a primeira ocorrência **liga** o valor e as seguintes precisam **corresponder** a
+ele. Em `[2, 2]` ambos são 2 (casa); em `[2, 3]` o segundo deveria ser 2, mas é 3 (falha).
+
+</details>
+
+## 📌 Resumo
+
+- O `=` é o **operador de match**, não atribuição: ele faz o padrão da esquerda corresponder
+  ao valor da direita, **ligando** variáveis no processo.
+- **Desestruture** tuplas (`{a, b}`), listas (`[head | tail]`) e maps (`%{chave: var}`) para
+  extrair dados de forma declarativa. Use `_` para ignorar.
+- O **pin `^`** usa o valor atual de uma variável para **comparar** em vez de religar — útil
+  sobretudo dentro de uma desestruturação ou `case` (ex.: `{^esperado, v} = ...`).
+- `case` usa padrões para **ramificar** o fluxo — a base do estilo `{:ok, _}` / `{:error, _}`.
+- Um _match_ que falha gera **`MatchError`** — e isso é bom: pega dados malformados cedo.
+
+## ➡️ Próximos passos
+
+Na próxima lição vamos escrever nossas próprias **funções** — incluindo como o pattern
+matching aparece direto na "cabeça" das funções, deixando o código incrivelmente expressivo.
+
+👉 [Funções](./funcoes)

@@ -1,0 +1,545 @@
+---
+sidebar_position: 6
+title: "Mocks com Mox"
+description: "Isolar dependências externas em testes usando mocks baseados em behaviours, do jeito certo."
+---
+
+# Mocks com Mox
+
+Chega um momento em que o código que você quer testar conversa com o **mundo externo**: uma
+API HTTP, um gateway de pagamento, um serviço de e-mail. Você não quer que a sua suíte de
+testes dispare cobranças de verdade nem dependa de a internet estar de pé. A resposta é
+**isolar** essa dependência. Mas a forma de fazer isso em Elixir é, propositalmente,
+diferente do que você provavelmente aprendeu em POO. Vamos com calma — e com filosofia.
+
+## 🎯 O que você vai aprender
+
+- A **filosofia** dos mocks em Elixir: mock como **substantivo**, não como verbo.
+- Por que a comunidade prefere **injeção de dependência** (via _config_ ou argumento) a
+  reescrever funções em tempo de execução.
+- Como definir um **behaviour** que serve de contrato para a dependência.
+- Como usar a biblioteca **Mox** para criar uma implementação de teste a partir desse
+  behaviour: `Mox.defmock`, `expect/3`, `stub/3`, `stub_with/2` e `verify_on_exit!`.
+- A diferença entre o **modo privado** (por processo, base do `async: true`) e o **modo global**.
+- Como configurar a aplicação para usar a implementação **real** em produção e o **mock**
+  nos testes.
+
+## 📖 A filosofia: mock como substantivo, não como verbo
+
+Esta é a parte mais importante da lição, e ela vem de um [artigo clássico do José
+Valim](https://dashbit.co/blog/mocks-and-explicit-contracts), o criador do Elixir. A ideia
+cabe em uma frase:
+
+> **"Mock" é um substantivo, não um verbo.**
+
+Deixe-me traduzir. Em muitas linguagens de POO, "mockar" virou um **verbo**: você pega uma
+função (ou método) real e, em tempo de execução, **substitui** o comportamento dela só
+durante o teste. O teste "mexe" no mundo. Isso parece prático, mas tem um custo escondido:
+os testes passam a **alterar o estado global** do sistema. Dois testes que mexem na mesma
+função não podem rodar em paralelo, e o seu código de produção nunca foi forçado a ter um
+**contrato claro** sobre quem ele chama.
+
+Em Elixir, a abordagem idiomática é tratar mock como **substantivo**: um mock é **uma
+implementação alternativa** de um contrato, criada **para os testes**. Você não reescreve a
+função real; você fornece **outra** implementação do mesmo contrato. E você escolhe qual
+implementação usar através de **injeção de dependência**.
+
+Em resumo, a receita idiomática tem três passos:
+
+1. Defina um **contrato** (um `behaviour`) para a dependência externa.
+2. Escreva a implementação **real** desse contrato (a que fala com a API de verdade).
+3. Nos testes, use uma implementação **de teste** (o _mock_, o tal substantivo) e diga à
+   aplicação para usá-la **via configuração**.
+
+:::tip[Vindo de POO]
+Se você usou **Mockito** (Java) ou **Moq** (C#), está acostumado a algo como
+`when(servico.cobrar(...)).thenReturn(...)` — o framework intercepta a chamada em runtime e
+devolve o valor combinado. Funciona, mas o "encaixe" entre o objeto e o mock costuma ser
+implícito: o mock imita a **classe** real.
+
+Em Elixir, o encaixe é **explícito** e baseado em **behaviour** (um contrato de funções) mais
+**configuração**. Você não imita uma implementação concreta; você implementa o **mesmo
+contrato** que a implementação real implementa. O Mox ainda **valida** que o seu mock só
+expõe funções que existem no behaviour — se a API real mudar, o mock que diverge quebra o
+teste. É a diferença entre "imitar um objeto" e "honrar um contrato".
+:::
+
+## 📖 Passo 1: o contrato (behaviour)
+
+Imagine que precisamos consultar a cotação do dólar em uma API externa. Primeiro definimos o
+**contrato**: o que qualquer "cliente de cotação" precisa saber fazer.
+
+```elixir
+defmodule MeuApp.Cambio do
+  @moduledoc "Contrato para qualquer fonte de cotação de moedas."
+
+  @callback cotacao(moeda :: String.t()) ::
+              {:ok, Decimal.t()} | {:error, term()}
+end
+```
+
+O `@callback` declara a assinatura que toda implementação precisa ter, exatamente como
+estudamos em **behaviours**. Esse módulo não chama nenhuma API; ele só descreve o contrato.
+
+## 📖 Passo 2: a implementação real
+
+Agora a implementação que fala com a API de verdade. Ela declara `@behaviour MeuApp.Cambio`
+para que o compilador confira que ela cumpre o contrato.
+
+```elixir
+defmodule MeuApp.Cambio.HTTP do
+  @behaviour MeuApp.Cambio
+
+  @impl true
+  def cotacao(moeda) do
+    case Req.get("https://api.exemplo.com/cotacao/#{moeda}") do
+      {:ok, %{status: 200, body: %{"valor" => valor}}} ->
+        {:ok, Decimal.new(valor)}
+
+      {:ok, %{status: status}} ->
+        {:error, {:http, status}}
+
+      {:error, motivo} ->
+        {:error, motivo}
+    end
+  end
+end
+```
+
+E o código de negócio **não** chama `MeuApp.Cambio.HTTP` diretamente. Ele pergunta à
+**configuração** qual implementação usar:
+
+```elixir
+defmodule MeuApp.Carteira do
+  @doc "Converte um valor em reais para outra moeda."
+  def converter(valor_reais, moeda) do
+    case cambio().cotacao(moeda) do
+      {:ok, taxa} -> {:ok, Decimal.mult(valor_reais, taxa)}
+      {:error, motivo} -> {:error, motivo}
+    end
+  end
+
+  defp cambio do
+    Application.get_env(:meu_app, :cambio, MeuApp.Cambio.HTTP)
+  end
+end
+```
+
+A função privada `cambio/0` é o coração da **injeção de dependência**: em produção ela
+devolve `MeuApp.Cambio.HTTP`; nos testes vamos fazê-la devolver o **mock**.
+
+## 📖 Passo 3: instalando e configurando o Mox
+
+O Mox é uma **dependência externa**, e ela só faz sentido no ambiente de teste. Adicione ao
+`mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:mox, "~> 1.1", only: :test},
+    # dependências usadas pelos exemplos desta lição:
+    {:req, "~> 0.5"},
+    {:decimal, "~> 2.0"}
+  ]
+end
+```
+
+Instale com:
+
+```bash
+mix deps.get
+```
+
+Agora definimos o **mock** — o substantivo. O Mox gera, a partir do behaviour, um módulo
+fake que implementa o mesmo contrato. Isso fica em `test/support/mocks.ex` (ou no topo do
+`test/test_helper.exs`):
+
+```elixir
+Mox.defmock(MeuApp.Cambio.Mock, for: MeuApp.Cambio)
+```
+
+`Mox.defmock/2` lê o behaviour `MeuApp.Cambio`, vê que ele exige `cotacao/1` e cria o módulo
+`MeuApp.Cambio.Mock` já sabendo quais funções pode expor. Se você tentar definir uma
+expectativa para uma função que **não existe** no behaviour, o Mox reclama na hora.
+
+Por fim, dizemos à aplicação, **apenas no ambiente de teste**, para usar esse mock. Em
+`config/test.exs`:
+
+```elixir
+import Config
+
+config :meu_app, :cambio, MeuApp.Cambio.Mock
+```
+
+Repare no encaixe: `MeuApp.Carteira.cambio/0` lê `Application.get_env(:meu_app, :cambio,
+...)`. Em produção, sem essa config, cai no _default_ `MeuApp.Cambio.HTTP`. Nos testes, a
+config aponta para o mock. **O código de negócio não muda nada** — ele só pergunta à config.
+
+E garanta que o Mox seja iniciado no `test/test_helper.exs`:
+
+```elixir
+ExUnit.start()
+```
+
+(O Mox não precisa ser "iniciado"; basta a app `:mox` estar disponível, o que `mix` faz
+automaticamente em `:test`.)
+
+## 📖 Passo 4: escrevendo o teste
+
+Agora a parte divertida. No teste, definimos **o que o mock deve responder** com `expect/3`
+e validamos que tudo combinado foi de fato chamado com `verify_on_exit!`.
+
+```elixir
+defmodule MeuApp.CarteiraTest do
+  use ExUnit.Case, async: true
+
+  import Mox
+
+  # Garante, ao fim de CADA teste, que todas as `expect` foram cumpridas.
+  setup :verify_on_exit!
+
+  test "converte reais usando a cotação devolvida pelo câmbio" do
+    # Combinamos: quando alguém chamar cotacao("USD"), devolva {:ok, 5.0}
+    expect(MeuApp.Cambio.Mock, :cotacao, fn "USD" ->
+      {:ok, Decimal.new("5.0")}
+    end)
+
+    assert {:ok, resultado} = MeuApp.Carteira.converter(Decimal.new("10"), "USD")
+    assert Decimal.equal?(resultado, Decimal.new("50.0"))
+  end
+
+  test "propaga o erro quando o câmbio falha" do
+    expect(MeuApp.Cambio.Mock, :cotacao, fn _moeda ->
+      {:error, :timeout}
+    end)
+
+    assert {:error, :timeout} = MeuApp.Carteira.converter(Decimal.new("10"), "USD")
+  end
+end
+```
+
+Dois detalhes valiosos:
+
+- **`async: true` funciona.** Como o mock é privado a cada processo de teste (Mox usa
+  _ownership_ por processo), os testes não brigam entre si. Isso só é possível porque não
+  estamos alterando estado global — estamos injetando uma implementação.
+- **`verify_on_exit!` é o policial.** Se você combinou `expect(..., :cotacao, fn ... end)` e
+  o código **não** chamou `cotacao`, o teste **falha**. Ou seja, o mock também serve para
+  afirmar que a interação esperada **aconteceu**.
+
+## 📖 `expect/3` vs. `stub/3`: expectativa vs. atalho
+
+Os dois definem comportamento para o mock, mas com intenções diferentes:
+
+- **`expect(mock, :funcao, fun)`** cria uma **expectativa**: aquela chamada **precisa**
+  acontecer (uma vez, por padrão). É verificada por `verify_on_exit!`. Use quando a chamada
+  **faz parte do que você está testando**.
+- **`stub(mock, :funcao, fun)`** define um **comportamento padrão** que pode ser chamado
+  **zero ou mais vezes**, sem ser verificado. Use para dependências que **só precisam
+  responder algo plausível**, mas cuja chamada não é o foco do teste.
+
+```elixir
+# Espera exatamente UMA chamada de cotacao/1:
+expect(MeuApp.Cambio.Mock, :cotacao, fn "USD" -> {:ok, Decimal.new("5.0")} end)
+
+# Responde a QUALQUER número de chamadas, sem cobrar que aconteçam:
+stub(MeuApp.Cambio.Mock, :cotacao, fn _ -> {:ok, Decimal.new("5.0")} end)
+```
+
+Você também pode fixar a quantidade de chamadas esperadas com o quarto argumento de
+`expect/4`:
+
+```elixir
+# Espera EXATAMENTE 3 chamadas:
+expect(MeuApp.Cambio.Mock, :cotacao, 3, fn _ -> {:ok, Decimal.new("5.0")} end)
+```
+
+### `stub_with/2`: um comportamento padrão para o behaviour inteiro
+
+Quando o behaviour tem **várias** funções e você quer estubar **todas** de uma vez (em vez de
+chamar `stub/3` função por função), use **`Mox.stub_with/2`**. Você cria um módulo "stub" que
+implementa o behaviour com respostas falsas plausíveis e manda o mock delegar tudo para ele:
+
+```elixir
+# Uma implementação falsa, mas completa, do contrato:
+defmodule MeuApp.Cambio.Stub do
+  @behaviour MeuApp.Cambio
+  def cotacao(_moeda), do: {:ok, Decimal.new("1.0")}
+end
+
+# No setup do teste: o mock responde como o Stub em TODAS as funções do behaviour.
+setup do
+  stub_with(MeuApp.Cambio.Mock, MeuApp.Cambio.Stub)
+  :ok
+end
+```
+
+A partir daí, qualquer função do contrato que o código chamar já tem uma resposta padrão, e você
+sobrepõe só o que importa para um teste específico com um `expect/3`. É especialmente prático
+combinado com um `setup` global, para não repetir `stub/3` em cada caso.
+
+## 🧪 Experimente no IEx
+
+O Mox brilha dentro do ExUnit, mas dá para sentir o mecanismo no IEx. Crie um projeto e siga
+os passos:
+
+```bash
+mix new cambio_demo
+cd cambio_demo
+```
+
+Adicione `{:mox, "~> 1.1"}` e `{:decimal, "~> 2.0"}` em `mix.exs`, rode `mix deps.get` e
+então abra `iex -S mix`. Cole, linha por linha:
+
+```elixir
+# 1. Defina o contrato (behaviour)
+iex> defmodule Cambio do
+...>   @callback cotacao(String.t()) :: {:ok, term()} | {:error, term()}
+...> end
+{:module, Cambio, ...}
+
+# 2. Crie o mock a partir do behaviour
+iex> Mox.defmock(CambioMock, for: Cambio)
+CambioMock
+
+# 3. Tome a "posse" do mock para este processo do IEx
+iex> Mox.set_mox_global()
+:ok
+
+# 4. Combine um comportamento com expect/3
+iex> Mox.expect(CambioMock, :cotacao, fn "USD" -> {:ok, "5.0"} end)
+CambioMock
+
+# 5. Agora chame a função do mock como se fosse a real
+iex> CambioMock.cotacao("USD")
+{:ok, "5.0"}
+
+# 6. Chamar de novo, sem nova expectativa, estoura — a expect valia 1 vez
+iex> CambioMock.cotacao("USD")
+** (Mox.UnexpectedCallError) no expectation defined for CambioMock.cotacao/1 ...
+```
+
+A linha 6 mostra a ideia central: o mock só responde **exatamente** ao que você combinou.
+Nada de "magia" silenciosa.
+
+:::warning[`set_mox_global` é só para o IEx — não use em testes `async`]
+Por que o passo 3 chamou `Mox.set_mox_global()`? Porque o Mox, por padrão, opera em **modo
+privado**: cada expectativa pertence ao **processo** que a definiu, e só esse processo (ou
+processos que ele autorizar) enxerga o mock. É justamente esse **ownership por processo** que
+torna `async: true` seguro — dois testes em paralelo não veem o mock um do outro.
+
+O `set_mox_global()` muda para o **modo global**: o mock passa a valer para **qualquer**
+processo. Isso é cômodo no IEx (onde você só quer experimentar) e em testes **síncronos** que
+disparam o código sob teste em processos-filhos — mas é **incompatível com `async: true`**, pois
+volta a ser estado compartilhado entre testes. Em testes de verdade, prefira o modo privado.
+
+E se o código sob teste chamar o mock **em outro processo** (uma `Task`, um `GenServer`) e você
+quiser manter `async: true`? Use **`allow/3`** para autorizar aquele processo específico a usar
+as suas expectativas, ou **`set_mox_from_context`** no `setup` para herdar a posse a partir do
+contexto. Assim você ganha o isolamento do modo privado sem o problema do mock rodar num processo
+que não o "possui".
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer o `verify_on_exit!` (ou o `import Mox`).** Sem `setup :verify_on_exit!`, uma
+`expect` que **nunca foi chamada** passa despercebida — você acha que testou uma interação
+que, na verdade, não aconteceu. Sempre inclua `import Mox` e `setup :verify_on_exit!` no
+módulo de teste.
+:::
+
+Outros tropeços frequentes:
+
+- **Mockar tudo.** Mock é para a **fronteira** do sistema (HTTP, fila, e-mail, relógio).
+  Mockar funções internas do seu próprio domínio deixa o teste **acoplado à implementação**:
+  você refatora o código, a lógica continua certa, mas o teste quebra porque uma chamada
+  interna mudou. Teste o **comportamento**, mock só a **borda**.
+- **Acoplar o teste a detalhes da chamada.** `expect(Mock, :cotacao, fn "USD" -> ... end)`
+  trava o teste no argumento exato `"USD"`. Se isso não é o foco, use `fn _moeda -> ... end`.
+  Combine só o que **importa** para o que está sendo verificado.
+- **`Mox.UnexpectedCallError`** — o código chamou o mock mais vezes (ou com argumentos
+  diferentes) do que você combinou. Ajuste o `expect` (quantidade ou padrão de argumento) ou
+  troque para `stub` se a contagem não importa.
+- **Definir o mock sem o behaviour correspondente.** `Mox.defmock(..., for: ModuloX)` exige
+  que `ModuloX` tenha `@callback`s. Sem um behaviour, não há contrato a honrar — e era esse o
+  ponto todo.
+- **Não isolar via config.** Se `MeuApp.Carteira` chamasse `MeuApp.Cambio.HTTP` **direto**,
+  não haveria por onde injetar o mock. A injeção via `Application.get_env` (ou via argumento
+  da função) é o que torna a substituição possível.
+
+## ✏️ Exercícios
+
+Para estes exercícios, crie um projeto com `mix new` e adicione
+`{:mox, "~> 1.1", only: :test}` ao `mix.exs`. Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Defina um behaviour `MeuApp.Clock` com um `@callback agora() :: DateTime.t()` e
+crie o mock correspondente com `Mox.defmock`. (Esse é o clássico "relógio mockável" para
+testar código que depende da hora atual.)
+
+**2. 🟢** Usando o mock do exercício 1, escreva um teste que combine, com `expect/3`, que
+`agora/0` devolva `~U[2026-06-04 12:00:00Z]` e depois afirme que `MeuApp.Clock.Mock.agora()`
+retorna exatamente esse valor. Inclua `import Mox` e `setup :verify_on_exit!`.
+
+**3. 🟡** Defina um behaviour `MeuApp.Notificador` com um `@callback enviar/2` que recebe um
+e-mail e um texto (ambos `String.t()`) e devolve `:ok` ou `{:error, term()}` — como no bloco
+de código da solução. Crie o mock e escreva um teste em que o `enviar/2` é chamado
+**exatamente duas vezes** (use `expect/4` com a contagem `2`), respondendo `:ok` em ambas.
+
+**4. 🟡** Em qual situação você usaria `stub/3` em vez de `expect/3`? Dê um exemplo concreto
+de uma dependência que faz sentido "estubar" e explique por quê.
+
+**5. 🔴** Considere a função abaixo, que decide se um pedido está "fresco" (menos de 1 hora):
+
+```elixir
+defmodule MeuApp.Pedido do
+  def fresco?(pedido) do
+    diff = DateTime.diff(clock().agora(), pedido.criado_em, :second)
+    diff < 3600
+  end
+
+  defp clock, do: Application.get_env(:meu_app, :clock, MeuApp.Clock.Real)
+end
+```
+
+Escreva **dois** testes usando o mock de `MeuApp.Clock`: um em que o pedido é considerado
+fresco e outro em que **não** é, controlando o "agora" pelo mock. Explique por que mockar o
+relógio é melhor do que usar `DateTime.utc_now()` direto no teste.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+# lib/meu_app/clock.ex
+defmodule MeuApp.Clock do
+  @callback agora() :: DateTime.t()
+end
+
+# test/support/mocks.ex (ou no test_helper.exs)
+Mox.defmock(MeuApp.Clock.Mock, for: MeuApp.Clock)
+```
+
+**2.**
+
+```elixir
+defmodule MeuApp.ClockTest do
+  use ExUnit.Case, async: true
+  import Mox
+
+  setup :verify_on_exit!
+
+  test "agora/0 devolve o instante combinado" do
+    instante = ~U[2026-06-04 12:00:00Z]
+    expect(MeuApp.Clock.Mock, :agora, fn -> instante end)
+
+    assert MeuApp.Clock.Mock.agora() == instante
+  end
+end
+```
+
+**3.**
+
+```elixir
+defmodule MeuApp.Notificador do
+  @callback enviar(String.t(), String.t()) :: :ok | {:error, term()}
+end
+
+Mox.defmock(MeuApp.Notificador.Mock, for: MeuApp.Notificador)
+
+defmodule MeuApp.NotificadorTest do
+  use ExUnit.Case, async: true
+  import Mox
+
+  setup :verify_on_exit!
+
+  test "enviar/2 é chamado exatamente duas vezes" do
+    # O 4º argumento (2) exige exatamente duas chamadas.
+    expect(MeuApp.Notificador.Mock, :enviar, 2, fn _email, _texto -> :ok end)
+
+    assert :ok = MeuApp.Notificador.Mock.enviar("a@x.com", "oi")
+    assert :ok = MeuApp.Notificador.Mock.enviar("b@x.com", "olá")
+  end
+end
+```
+
+Se você chamar `enviar` apenas uma vez (ou três), `verify_on_exit!` fará o teste falhar.
+
+**4.**
+
+Use `stub/3` quando a dependência **precisa responder algo**, mas a chamada **não é o foco**
+do teste e pode acontecer zero, uma ou muitas vezes. Exemplo concreto: um teste que verifica
+a lógica de cálculo de um carrinho, mas que internamente também consulta um **logger** ou um
+serviço de **métricas**. Você não quer cobrar quantas vezes a métrica foi enviada — só não
+quer que a chamada exploda. Um `stub(MetricasMock, :registrar, fn _ -> :ok end)` mantém o
+teste focado no cálculo, sem acoplar a verificação a uma chamada secundária.
+
+**5.**
+
+```elixir
+# config/test.exs
+config :meu_app, :clock, MeuApp.Clock.Mock
+
+# test/meu_app/pedido_test.exs
+defmodule MeuApp.PedidoTest do
+  use ExUnit.Case, async: true
+  import Mox
+
+  setup :verify_on_exit!
+
+  test "pedido recente é considerado fresco" do
+    agora = ~U[2026-06-04 12:00:00Z]
+    pedido = %{criado_em: ~U[2026-06-04 11:30:00Z]}  # 30 min atrás
+
+    expect(MeuApp.Clock.Mock, :agora, fn -> agora end)
+
+    assert MeuApp.Pedido.fresco?(pedido)
+  end
+
+  test "pedido antigo não é fresco" do
+    agora = ~U[2026-06-04 12:00:00Z]
+    pedido = %{criado_em: ~U[2026-06-04 10:00:00Z]}  # 2 horas atrás
+
+    expect(MeuApp.Clock.Mock, :agora, fn -> agora end)
+
+    refute MeuApp.Pedido.fresco?(pedido)
+  end
+end
+```
+
+Mockar o relógio torna o teste **determinístico**: o "agora" é fixo e controlado, então o
+resultado nunca depende do instante em que a suíte roda. Se usássemos `DateTime.utc_now()`
+direto, um teste de borda (pedido criado "há exatamente 59 minutos") poderia passar hoje e
+falhar amanhã, dependendo do relógio da máquina. Tempo é uma **dependência externa** como
+qualquer outra — e merece ser injetada.
+
+</details>
+
+## 📎 Resumo
+
+- Em Elixir, **mock é substantivo**: uma implementação de teste de um **contrato**, não uma
+  reescrita de função em runtime.
+- A receita idiomática é **injeção de dependência**: defina um `behaviour`, escreva a
+  implementação **real** e escolha qual usar via **configuração** (ou argumento).
+- **`Mox.defmock(Nome, for: Behaviour)`** gera o mock a partir do behaviour — e valida que
+  ele só expõe funções do contrato.
+- **`expect/3`** cria uma **expectativa** (precisa ser chamada e é verificada);
+  **`stub/3`** define um comportamento padrão **opcional** e não verificado; **`stub_with/2`**
+  estuba **todas** as funções do behaviour de uma vez, delegando a um módulo falso.
+- **`setup :verify_on_exit!`** garante, ao fim de cada teste, que todas as expectativas
+  foram cumpridas — e habilita testes `async: true` com segurança.
+- O Mox opera em **modo privado** (ownership por processo, base do `async: true`); o **modo
+  global** (`set_mox_global`) é só para IEx/testes síncronos. Para mocks chamados em outro
+  processo, use `allow/3` ou `set_mox_from_context`.
+- Mock só a **fronteira** do sistema (HTTP, e-mail, fila, relógio); mockar o domínio interno
+  acopla o teste à implementação.
+
+## ➡️ Próximos passos
+
+Vimos como isolar dependências para testar comportamentos com entradas **escolhidas a dedo**.
+E se, em vez de escolher exemplos, deixássemos a máquina **gerar centenas de entradas** e
+verificar **propriedades** que devem valer para todas elas? É essa virada de chave que os
+testes baseados em propriedades trazem.
+
+👉 [Property-based testing com StreamData](./property-based-streamdata)

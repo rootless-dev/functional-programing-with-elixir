@@ -1,0 +1,601 @@
+---
+sidebar_position: 5
+title: "GenStage e Flow"
+description: "Controle fino de demanda (backpressure) com GenStage e processamento paralelo de dados com Flow."
+---
+
+# GenStage e Flow
+
+No módulo anterior você usou o **Broadway** e ele parecia quase mágico: lia mensagens de
+uma fila, processava em lote, em paralelo, e nunca derrubava a aplicação por excesso de
+trabalho. Essa "mágica" tem um nome e um motor por baixo: **GenStage**. Nesta lição vamos
+descer um andar e entender como pipelines guiados por **demanda** funcionam, e depois subir
+de novo com o **Flow**, uma API de alto nível para processar grandes coleções em paralelo.
+
+## 🎯 O que você vai aprender
+
+- O que é **backpressure** e por que pipelines guiados por **demanda** evitam que o
+  consumidor seja soterrado de trabalho.
+- Os três tipos de _stage_ do GenStage: **`:producer`**, **`:producer_consumer`** e
+  **`:consumer`**.
+- Como implementar `handle_demand/2` (no produtor) e `handle_events/3` (no consumidor).
+- Como o **Flow** processa grandes coleções em paralelo com uma API parecida com
+  `Enum`/`Stream` (`Flow.from_enumerable`, `Flow.map`, `Flow.partition`, `Flow.reduce`).
+- **Quando** descer até o GenStage e quando ficar com Broadway/Flow já prontos.
+
+## 📖 O problema: quem manda no ritmo?
+
+Imagine uma esteira: de um lado, algo **produz** itens (lê linhas de um arquivo, recebe
+eventos de sensores); do outro, algo **consome** (grava no banco, chama uma API). O perigo
+clássico é o produtor ser **mais rápido** que o consumidor. Se o produtor simplesmente
+"empurra" tudo o que tem, a fila interna cresce sem limite até a memória estourar.
+
+A solução do GenStage é inverter quem dá as ordens: **o consumidor pede**, o produtor só
+manda o que foi pedido. O consumidor diz "me dê no máximo 500 itens"; o produtor entrega
+até 500 e **espera**. Esse mecanismo é o **backpressure** (contrapressão): a demanda flui
+de trás para frente, do consumidor para o produtor, e regula naturalmente o ritmo de todo
+o pipeline.
+
+:::tip[Vindo de POO]
+Se você já mexeu com **Reactive Streams** (RxJava, Project Reactor, Akka Streams) ou com a
+interface `Flow` do Java 9, o conceito de backpressure por demanda é exatamente o mesmo: o
+`Subscriber` chama `request(n)` e o `Publisher` só emite até `n` itens. O GenStage é a
+encarnação desse contrato na BEAM. A diferença é que, em vez de threads e callbacks
+encadeados, cada estágio é um **processo** OTP isolado e supervisionado — se um consumidor
+cair, o supervisor o reinicia sem derrubar o resto da esteira.
+:::
+
+## 📖 Instalando o GenStage
+
+O GenStage não vem embutido: é uma dependência. Adicione no `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:gen_stage, "~> 1.2"}
+  ]
+end
+```
+
+E rode:
+
+```bash
+mix deps.get
+```
+
+O Broadway, que você viu antes, depende justamente do `gen_stage` por baixo dos panos.
+
+## 📖 Os três tipos de stage
+
+Um pipeline GenStage é uma sequência de **estágios** (_stages_), cada um sendo um processo.
+Há três papéis:
+
+- **`:producer`** — só **produz** eventos. Está no início da esteira. Responde à demanda
+  com o callback `handle_demand/2`.
+- **`:consumer`** — só **consome** eventos. Está no fim. Recebe eventos com
+  `handle_events/3` e gera demanda pedindo mais.
+- **`:producer_consumer`** — fica **no meio**: consome de quem está atrás e produz para
+  quem está à frente. Usa `handle_events/3`, mas **devolve** eventos transformados.
+
+A esteira inteira é montada conectando esses estágios. A demanda sempre nasce no consumidor
+final e sobe a corrente.
+
+## 📖 Um produtor: `handle_demand/2`
+
+Vamos construir um produtor simples que gera números inteiros em sequência. O ponto-chave é
+o callback **`handle_demand/2`**: o GenStage o chama dizendo "o consumidor quer mais `N`
+eventos". Você devolve **até** `N` eventos e atualiza seu estado.
+
+```elixir
+defmodule Contador do
+  use GenStage
+
+  def start_link(inicial) do
+    GenStage.start_link(__MODULE__, inicial, name: __MODULE__)
+  end
+
+  @impl true
+  def init(inicial) do
+    # O segundo elemento marca este processo como um :producer.
+    {:producer, inicial}
+  end
+
+  @impl true
+  def handle_demand(demanda, contador) when demanda > 0 do
+    # Gera `demanda` eventos: do contador atual até contador + demanda - 1.
+    eventos = Enum.to_list(contador..(contador + demanda - 1))
+    # Devolve {:noreply, eventos_emitidos, novo_estado}.
+    {:noreply, eventos, contador + demanda}
+  end
+end
+```
+
+Repare nos detalhes que diferenciam um produtor de um GenServer comum:
+
+- O `init/1` devolve `{:producer, estado}` — é isso que marca o papel do estágio.
+- `handle_demand/2` recebe a **quantidade pedida** e o estado. O segundo elemento da tupla
+  de retorno (`eventos`) é a **lista de eventos emitidos** — nunca mais do que a demanda.
+
+## 📖 Um consumidor: `handle_events/3`
+
+Agora o outro lado. Um consumidor declara seu papel com `{:consumer, estado}` e processa
+lotes de eventos no callback **`handle_events/3`**. Ele **não** devolve eventos (é o fim da
+linha); por isso a tupla traz uma lista vazia no lugar dos eventos.
+
+```elixir
+defmodule Impressora do
+  use GenStage
+
+  def start_link(_opts) do
+    GenStage.start_link(__MODULE__, :sem_estado, name: __MODULE__)
+  end
+
+  @impl true
+  def init(estado) do
+    # Marca como :consumer e já se inscreve no produtor Contador.
+    {:consumer, estado, subscribe_to: [{Contador, max_demand: 10}]}
+  end
+
+  @impl true
+  def handle_events(eventos, _from, estado) do
+    # `eventos` é a lista entregue pelo produtor (no máximo max_demand itens).
+    for evento <- eventos do
+      IO.inspect(evento, label: "consumido")
+    end
+
+    # Simula trabalho lento para enxergar o backpressure agindo.
+    Process.sleep(500)
+
+    # Consumidor não emite eventos: a lista do meio é sempre [].
+    {:noreply, [], estado}
+  end
+end
+```
+
+Dois pontos cruciais:
+
+- A opção **`subscribe_to:`** liga este consumidor ao produtor. É aqui que dizemos
+  `max_demand: 10`, ou seja, "nunca peça mais de 10 eventos por vez". Isso é o teto do
+  backpressure: por mais rápido que o `Contador` seja, ele só recebe pedidos de até 10.
+- O retorno `{:noreply, [], estado}` tem a lista de eventos **vazia** porque um consumidor
+  não repassa nada adiante.
+
+Subindo os dois no IEx (ou numa árvore de supervisão), o `Contador` só vai gerar números na
+velocidade em que a `Impressora` consegue consumi-los. Se a impressora demora 500ms por
+lote, o contador **espera** — sem acumular milhões de números na memória. Esse é o
+backpressure em ação.
+
+:::note
+Você quase nunca chama `handle_demand/2` ou `handle_events/3` na mão. O GenStage os invoca
+automaticamente conforme a demanda flui. Seu trabalho é só **implementar** os callbacks e
+deixar o framework orquestrar o ritmo.
+:::
+
+## 📖 O estágio do meio: `:producer_consumer`
+
+Quando você precisa **transformar** eventos no caminho — filtrar, mapear, enriquecer —
+entra o `:producer_consumer`. Ele consome de quem está atrás e produz para quem está à
+frente. Usa `handle_events/3`, mas agora **devolve** os eventos transformados na lista do
+meio.
+
+```elixir
+defmodule Dobrador do
+  use GenStage
+
+  def start_link(_opts) do
+    GenStage.start_link(__MODULE__, :ok, name: __MODULE__)
+  end
+
+  @impl true
+  def init(estado) do
+    {:producer_consumer, estado, subscribe_to: [{Contador, max_demand: 10}]}
+  end
+
+  @impl true
+  def handle_events(eventos, _from, estado) do
+    transformados = Enum.map(eventos, &(&1 * 2))
+    # Aqui a lista do meio NÃO é vazia: são os eventos repassados adiante.
+    {:noreply, transformados, estado}
+  end
+end
+```
+
+Agora a esteira tem três elos: `Contador` (produz) → `Dobrador` (transforma) → `Impressora`
+(consome). Basta a `Impressora` se inscrever no `Dobrador` em vez do `Contador`. A demanda
+flui da impressora para o dobrador, do dobrador para o contador — sempre de trás para
+frente.
+
+## 📖 Montando o pipeline numa árvore de supervisão
+
+Em produção, você não dá `start_link` na mão: coloca os estágios sob um **Supervisor**, na
+ordem certa (produtores antes dos consumidores, para que o `subscribe_to` encontre o
+produtor já vivo).
+
+```elixir
+defmodule Pipeline.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      {Contador, 0},
+      {Dobrador, []},
+      {Impressora, []}
+    ]
+
+    opts = [strategy: :one_for_one, name: Pipeline.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Se a `Impressora` morrer por causa de um evento ruim, o supervisor a reinicia e ela volta a
+se inscrever no `Dobrador` — o pipeline se recompõe sozinho. Esse é o ganho de ter cada
+estágio como um processo OTP supervisionado.
+
+## 📖 Subindo de nível: o Flow
+
+GenStage é poderoso, mas **verboso**: definir produtor, consumidor, inscrições e supervisão
+para algo conceitualmente simples como "transforme em paralelo essas 10 milhões de linhas"
+é trabalho demais. Para esse caso existe o **Flow**, construído **sobre** o GenStage.
+
+O Flow dá uma API que se parece muito com `Enum` e `Stream` — `map`, `filter`, `reduce` —
+mas que roda **em paralelo**, distribuindo o trabalho por vários estágios automaticamente,
+com backpressure já embutido. Você descreve a transformação; o Flow monta o pipeline
+GenStage por baixo.
+
+Adicione a dependência:
+
+```elixir
+defp deps do
+  [
+    {:flow, "~> 1.2"}
+  ]
+end
+```
+
+```bash
+mix deps.get
+```
+
+### `Flow.from_enumerable` e `Flow.map`
+
+Compare a versão sequencial com a paralela. Com `Enum`, tudo roda em um processo só:
+
+```elixir
+1..1_000_000
+|> Enum.map(&trabalho_pesado/1)
+|> Enum.filter(&aprovado?/1)
+```
+
+Com `Flow`, a API é quase idêntica, mas o trabalho se espalha pelos núcleos da máquina:
+
+```elixir
+1..1_000_000
+|> Flow.from_enumerable()
+|> Flow.map(&trabalho_pesado/1)
+|> Flow.filter(&aprovado?/1)
+|> Enum.to_list()
+```
+
+A regra mental: `Flow.from_enumerable/1` transforma uma coleção numa _flow_; cada
+`Flow.map`/`Flow.filter` descreve uma etapa; nada acontece até você **materializar** com
+`Enum.to_list/1`, `Flow.run/1` ou similar (assim como o `Stream` é preguiçoso). Por padrão,
+o Flow cria **um estágio por núcleo** da CPU.
+
+:::tip[Vindo de POO]
+Pense no Flow como o equivalente dos **parallel streams** do Java (`stream().parallel()`) ou
+do **PLINQ** do C# (`.AsParallel()`): a mesma API de coleção, mas a execução é distribuída
+por vários workers. A diferença é que o paralelismo do Flow roda sobre **processos** leves
+da BEAM (não threads do SO) e carrega backpressure de fábrica — você não corre o risco de um
+estágio rápido soterrar um lento.
+:::
+
+### `Flow.partition`: o passo que quase todos esquecem
+
+Aqui está a parte mais sutil. Operações como `Flow.map` e `Flow.filter` agem em cada item
+**isoladamente**, então podem rodar em qualquer estágio sem coordenação. Mas operações que
+**agregam** — contar, somar por chave, agrupar — precisam que todos os itens de uma mesma
+chave caiam no **mesmo** estágio. Senão, cada estágio conta um pedaço e você nunca soma o
+total certo.
+
+`Flow.partition/2` redistribui os eventos entre os estágios usando um **hash da chave**,
+garantindo que itens iguais vão para o mesmo lugar. É o equivalente ao _shuffle_ do
+MapReduce. Veja uma contagem de palavras, o "olá mundo" do processamento paralelo:
+
+```elixir
+texto
+|> Flow.from_enumerable()
+|> Flow.flat_map(&String.split/1)
+|> Flow.partition()
+|> Flow.reduce(fn -> %{} end, fn palavra, acc ->
+  Map.update(acc, palavra, 1, &(&1 + 1))
+end)
+|> Enum.to_list()
+```
+
+O `Flow.partition()` no meio é **obrigatório** aqui: ele garante que todas as ocorrências de
+`"mundo"` caiam no mesmo estágio **antes** do `reduce`. Sem ele, cada estágio contaria as
+palavras que viu, e você terminaria com vários acumuladores parciais e contagens erradas.
+
+### `Flow.reduce` e o acumulador por estágio
+
+`Flow.reduce/3` recebe uma **função que cria o acumulador inicial** (não o valor direto,
+porque cada estágio tem o **seu próprio** acumulador) e a função de redução. Após o
+`partition`, cada estágio reduz a sua fatia de chaves de forma independente — e, como o
+particionamento garantiu que chaves iguais ficam juntas, os resultados não se sobrepõem.
+
+```elixir
+# A função `fn -> %{} end` é chamada UMA vez por estágio,
+# criando um acumulador independente em cada um.
+Flow.reduce(fn -> %{} end, fn palavra, acc ->
+  Map.update(acc, palavra, 1, &(&1 + 1))
+end)
+```
+
+## 📖 GenStage, Flow ou Broadway: qual usar?
+
+A pergunta certa não é "qual é o melhor", e sim "em que altura eu preciso estar":
+
+- **Broadway** — você está **ingerindo de um broker** (SQS, RabbitMQ, Kafka, Pub/Sub) e
+  quer lotes, paralelismo, _acknowledgement_, _rate limiting_ e reprocessamento de falhas
+  prontos. É a escolha padrão para consumir filas. (Você viu na lição anterior.)
+- **Flow** — você tem uma **coleção grande, finita ou em streaming**, e quer aplicar
+  transformações no estilo `Enum`/`Stream` em paralelo, com agregações. Pense em
+  ETL, processar um CSV gigante, contar/agrupar dados.
+- **GenStage puro** — você precisa de um pipeline com **lógica de produção sob medida** que
+  nem Broadway nem Flow cobrem: um produtor que fala com um protocolo exótico, um controle
+  de demanda muito específico, um estágio com estado complexo no meio. É a base de baixo
+  nível; use quando as camadas de cima não servirem.
+
+A regra prática: **comece pelo mais alto** (Broadway ou Flow). Só desça ao GenStage quando
+bater numa parede que as abstrações prontas não resolvem.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Produtor "empurrando" eventos sem demanda.** A tentação de quem vem de filas tradicionais
+é fazer o produtor emitir eventos assim que eles chegam, ignorando a demanda. Em GenStage
+isso quebra o backpressure: se você emitir mais do que foi pedido, os eventos se acumulam
+num buffer interno (que tem limite — o padrão é 10.000) e, ao estourar, são **descartados**
+com um aviso. Sempre emita **no máximo** a `demanda` recebida em `handle_demand/2`. Para
+produtores que recebem dados de fontes externas (e não sob demanda), use o modelo de
+`GenStage.cast` com buffer ou um `BroadcastDispatcher` — não force a emissão.
+:::
+
+:::note[Produtor que recebe eventos "de fora" (push → pull)]
+O `handle_demand/2` resolve o caso **sob demanda** — o produtor gera o que foi pedido na hora.
+Mas e quando os eventos **chegam empurrados** de fora (um webhook, um socket, uma fila externa)
+e você não controla o ritmo? O truque é **guardar no estado** o que chegou e o que foi pedido,
+e emitir só o cruzamento dos dois. O estado vira um `{fila_de_eventos, demanda_pendente}`:
+
+```elixir
+defmodule ProdutorPush do
+  use GenStage
+
+  def start_link(_), do: GenStage.start_link(__MODULE__, :ok, name: __MODULE__)
+
+  # Quem recebe o evento de fora só faz um cast — não emite nada à força.
+  def empurrar(evento), do: GenStage.cast(__MODULE__, {:evento, evento})
+
+  @impl true
+  def init(:ok), do: {:producer, {:queue.new(), 0}}
+
+  # O consumidor pediu N eventos: acumula a demanda e despacha o que der.
+  @impl true
+  def handle_demand(demanda, {fila, pendente}) do
+    despachar(fila, pendente + demanda)
+  end
+
+  # Chegou um evento de fora: enfileira e despacha o que a demanda atual permitir.
+  @impl true
+  def handle_cast({:evento, evento}, {fila, pendente}) do
+    despachar(:queue.in(evento, fila), pendente)
+  end
+
+  # Emite no MÁXIMO `pendente` eventos; o resto fica na fila esperando mais demanda.
+  defp despachar(fila, pendente) do
+    {a_emitir, fila_restante} = retirar(fila, pendente, [])
+    {:noreply, a_emitir, {fila_restante, pendente - length(a_emitir)}}
+  end
+
+  defp retirar(fila, 0, acc), do: {Enum.reverse(acc), fila}
+
+  defp retirar(fila, n, acc) do
+    case :queue.out(fila) do
+      {{:value, evento}, resto} -> retirar(resto, n - 1, [evento | acc])
+      {:empty, fila} -> {Enum.reverse(acc), fila}
+    end
+  end
+end
+```
+
+Repare: nada é emitido "à força". O evento empurrado é **bufferizado** e só sai quando há
+demanda; e a demanda só é atendida até onde há eventos. É assim que o backpressure continua de
+pé mesmo com uma fonte que empurra — é, em essência, o que o Broadway faz por baixo dos panos.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `Flow.partition` antes de agregar.** Esse é o erro número um do Flow. Se você
+  faz `Flow.reduce` (ou `group_by`, `uniq`) **sem** particionar antes, cada estágio agrega
+  só o seu pedaço e os resultados saem fragmentados e errados. Toda agregação por chave pede
+  um `partition` antes.
+- **Achar que `Flow` é sempre mais rápido que `Enum`.** O Flow tem custo de coordenação
+  entre estágios. Para coleções **pequenas** ou trabalho **barato** por item, o `Enum`
+  sequencial vence. Flow compensa quando há **muitos** itens **e** o trabalho por item é
+  caro (CPU ou I/O).
+- **Inscrever o consumidor num produtor que ainda não subiu.** Na árvore de supervisão,
+  coloque os produtores **antes** dos consumidores. Se o `subscribe_to` apontar para um
+  processo que ainda não existe, a inscrição falha.
+- **Devolver mais eventos do que cabe num `:consumer`.** Um `:consumer` é o fim da linha:
+  sua lista de eventos no retorno deve ser **sempre** `[]`. Quem repassa eventos é o
+  `:producer_consumer`.
+
+## ✏️ Exercícios
+
+Para os exercícios de GenStage, crie um projeto com `mix new pipeline --sup` e adicione
+`{:gen_stage, "~> 1.2"}` e `{:flow, "~> 1.2"}` no `mix.exs`. Tente cada um **antes** de abrir
+a solução.
+
+**1. 🟢** Implemente um produtor `Numeros` que, a cada `handle_demand/2`, devolva uma lista
+com `demanda` números **pares** consecutivos a partir do estado atual. Marque corretamente
+o estágio como `:producer` no `init/1`.
+
+**2. 🟢** Implemente um consumidor `Somador` que se inscreva no produtor `Numeros` com
+`max_demand: 5` e, em `handle_events/3`, apenas imprima a soma do lote recebido com
+`IO.inspect/1`. Garanta que ele devolve a tupla correta de um `:consumer`.
+
+**3. 🟡** Usando `Flow`, conte quantas vezes cada palavra aparece na lista
+`["a", "b", "a", "c", "b", "a"]`. Lembre-se do passo de particionamento antes do `reduce`.
+
+**4. 🟡** Escreva um `:producer_consumer` chamado `Filtra` que se inscreva em `Numeros` e
+repasse adiante **apenas** os múltiplos de 4. Explique por que a lista do meio no retorno de
+`handle_events/3` **não** pode ser vazia neste caso.
+
+**5. 🔴** Sem rodar, **explique** o que está errado no pipeline abaixo e como corrigi-lo:
+
+```elixir
+1..1_000_000
+|> Flow.from_enumerable()
+|> Flow.map(&{rem(&1, 3), &1})
+|> Flow.reduce(fn -> %{} end, fn {chave, valor}, acc ->
+  Map.update(acc, chave, [valor], &[valor | &1])
+end)
+|> Enum.to_list()
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Numeros do
+  use GenStage
+
+  def start_link(inicial), do: GenStage.start_link(__MODULE__, inicial, name: __MODULE__)
+
+  @impl true
+  def init(inicial), do: {:producer, inicial}
+
+  @impl true
+  def handle_demand(demanda, contador) when demanda > 0 do
+    # Pares a partir de `contador`: contador, contador+2, contador+4, ...
+    eventos = Enum.map(0..(demanda - 1), &(contador + &1 * 2))
+    {:noreply, eventos, contador + demanda * 2}
+  end
+end
+```
+
+**2.**
+
+```elixir
+defmodule Somador do
+  use GenStage
+
+  def start_link(_opts), do: GenStage.start_link(__MODULE__, :ok, name: __MODULE__)
+
+  @impl true
+  def init(estado) do
+    {:consumer, estado, subscribe_to: [{Numeros, max_demand: 5}]}
+  end
+
+  @impl true
+  def handle_events(eventos, _from, estado) do
+    IO.inspect(Enum.sum(eventos), label: "soma do lote")
+    # Consumidor é o fim da linha: lista de eventos vazia.
+    {:noreply, [], estado}
+  end
+end
+```
+
+**3.**
+
+```elixir
+["a", "b", "a", "c", "b", "a"]
+|> Flow.from_enumerable()
+|> Flow.partition()
+|> Flow.reduce(fn -> %{} end, fn palavra, acc ->
+  Map.update(acc, palavra, 1, &(&1 + 1))
+end)
+|> Enum.to_list()
+# => [{"a", 3}, {"b", 2}, {"c", 1}]  (ordem pode variar)
+```
+
+O `Flow.partition()` garante que todas as ocorrências de cada palavra caiam no mesmo
+estágio antes do `reduce` — sem ele, a contagem sairia fragmentada.
+
+**4.**
+
+```elixir
+defmodule Filtra do
+  use GenStage
+
+  def start_link(_opts), do: GenStage.start_link(__MODULE__, :ok, name: __MODULE__)
+
+  @impl true
+  def init(estado) do
+    {:producer_consumer, estado, subscribe_to: [{Numeros, max_demand: 10}]}
+  end
+
+  @impl true
+  def handle_events(eventos, _from, estado) do
+    multiplos = Enum.filter(eventos, &(rem(&1, 4) == 0))
+    {:noreply, multiplos, estado}
+  end
+end
+```
+
+A lista do meio **não** pode ser vazia porque um `:producer_consumer` está **no meio** da
+esteira: os eventos que ele devolve são justamente os que serão entregues ao próximo
+estágio. Devolver `[]` significaria não repassar nada adiante, e o consumidor final nunca
+receberia dados.
+
+**5.**
+
+O problema é a **falta de `Flow.partition` antes do `Flow.reduce`**. Como o `reduce` agrega
+por chave (`rem(&1, 3)`), os itens de uma mesma chave precisam cair no mesmo estágio. Sem o
+particionamento, cada estágio cria o seu próprio acumulador e agrupa só os valores que viu —
+o resultado final teria **vários** mapas parciais, com a mesma chave aparecendo repartida
+entre estágios. A correção é inserir `|> Flow.partition()` logo antes do `reduce`:
+
+```elixir
+1..1_000_000
+|> Flow.from_enumerable()
+|> Flow.map(&{rem(&1, 3), &1})
+|> Flow.partition(key: {:elem, 0})
+|> Flow.reduce(fn -> %{} end, fn {chave, valor}, acc ->
+  Map.update(acc, chave, [valor], &[valor | &1])
+end)
+|> Enum.to_list()
+```
+
+A opção `key: {:elem, 0}` diz ao `partition` para usar o **primeiro elemento da tupla**
+(`rem(&1, 3)`) como chave de hash, garantindo que tudo da mesma chave fique junto.
+
+</details>
+
+## 📎 Resumo
+
+- **GenStage** é a base de baixo nível para pipelines guiados por **demanda**: o consumidor
+  pede, o produtor só envia o que foi pedido — isso é **backpressure**.
+- Há três papéis: **`:producer`** (gera, via `handle_demand/2`), **`:consumer`** (consome,
+  via `handle_events/3`) e **`:producer_consumer`** (transforma no meio, devolvendo eventos).
+- O consumidor se liga ao produtor com `subscribe_to:` e limita o ritmo com `max_demand:`.
+- Cada estágio é um **processo OTP** supervisionado: se um cai, o supervisor o recompõe.
+- **Flow** é construído sobre o GenStage e oferece uma API estilo `Enum`/`Stream`
+  (`from_enumerable`, `map`, `filter`, `reduce`) que roda **em paralelo**, com um estágio por
+  núcleo.
+- **`Flow.partition`** é obrigatório antes de qualquer **agregação por chave** — sem ele, o
+  resultado sai fragmentado.
+- Suba pela abstração mais alta: **Broadway** para brokers, **Flow** para coleções grandes,
+  **GenStage puro** só quando precisar de controle sob medida.
+
+## ➡️ Próximos passos
+
+Você já domina a engrenagem da demanda. Agora falta conectar esses pipelines ao mundo real:
+**brokers de mensagens** que ligam sistemas inteiros, com filas duráveis e tópicos
+distribuídos. É hora de falar com o RabbitMQ e o Kafka.
+
+👉 [Integração com RabbitMQ e Kafka](./integracao-rabbitmq-kafka)

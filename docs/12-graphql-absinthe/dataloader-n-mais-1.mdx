@@ -1,0 +1,575 @@
+---
+sidebar_position: 7
+title: "Dataloader e o problema N+1"
+description: "Resolver associações em lote para evitar o clássico problema de N+1 queries."
+---
+
+# Dataloader e o problema N+1
+
+Há um problema de performance tão comum que ele tem nome próprio: **N+1 queries**. Ele se
+esconde justamente onde o GraphQL mais brilha — em campos **associados**, aqueles que puxam
+dados relacionados (os posts de um autor, o autor de um post). Nesta lição vamos enxergar o
+problema acontecendo, entender por que ele surge e resolvê-lo com o **Dataloader**, que
+agrupa as buscas em **lote** (_batching_) e troca dezenas de queries por uma só.
+
+## 🎯 O que você vai aprender
+
+- O que é o problema **N+1** e por que campos associados o disparam em GraphQL.
+- Como o **Dataloader** resolve isso fazendo **batching**: juntando as buscas numa query única.
+- Como configurar uma **source Ecto** e adicionar o loader ao **context** do Absinthe.
+- Como trocar um resolver **ingênuo** (que causa N+1) pelo helper `dataloader/1` do Absinthe.
+- Por que o `on_load` (por baixo dos panos) é o que permite o agrupamento.
+
+## 📖 O problema: uma query que vira N+1
+
+Vamos partir de dois tipos relacionados. Um `Post` pertence a um `User` (o autor); um `User`
+tem muitos posts. No Ecto, esse relacionamento já está declarado nos schemas:
+
+```elixir
+# lib/minha_api/blog/post.ex
+defmodule MinhaApi.Blog.Post do
+  use Ecto.Schema
+
+  schema "posts" do
+    field :title, :string
+    field :body, :string
+    belongs_to :user, MinhaApi.Accounts.User
+
+    timestamps()
+  end
+end
+```
+
+```elixir
+# lib/minha_api/accounts/user.ex
+defmodule MinhaApi.Accounts.User do
+  use Ecto.Schema
+
+  schema "users" do
+    field :name, :string
+    field :email, :string
+    has_many :posts, MinhaApi.Blog.Post
+
+    timestamps()
+  end
+end
+```
+
+Agora imagine este campo no schema GraphQL: listar todos os posts e, para **cada** post,
+mostrar o nome do autor. Um resolver **ingênuo** para o campo `author` carregaria a
+associação na hora, post a post:
+
+```elixir
+# Versão INGÊNUA — causa N+1. NÃO faça assim.
+object :post do
+  field :title, :string
+  field :body, :string
+
+  field :author, :user do
+    resolve fn post, _args, _resolution ->
+      # Para CADA post, uma viagem ao banco buscando o autor:
+      author = MinhaApi.Repo.get(MinhaApi.Accounts.User, post.user_id)
+      {:ok, author}
+    end
+  end
+end
+```
+
+A query do cliente parece inofensiva:
+
+```graphql
+query {
+  posts {
+    title
+    author {
+      name
+    }
+  }
+}
+```
+
+Mas veja o que o servidor faz para respondê-la, se há **100** posts:
+
+```sql
+-- 1 query para buscar a lista de posts:
+SELECT * FROM posts;
+
+-- depois, para CADA post, mais 1 query buscando o autor:
+SELECT * FROM users WHERE id = 1;
+SELECT * FROM users WHERE id = 2;
+SELECT * FROM users WHERE id = 1;   -- repetida! o post 3 é do mesmo autor
+SELECT * FROM users WHERE id = 7;
+-- ... mais 96 queries ...
+```
+
+São **1 + 100 = 101** queries para uma única requisição. Daí o nome: **1** query para a lista
+principal **+ N** queries (uma por item) para a associação. Pior: muitas dessas buscas são
+**repetidas** — vários posts do mesmo autor disparam a **mesma** query várias vezes. Com a
+lista crescendo, o tempo de resposta explode e o banco sofre.
+
+:::tip[Vindo de POO]
+Se você vem de **Spring/Hibernate** ou de **Rails/ActiveRecord**, esse problema é velho
+conhecido. No Hibernate ele aparece com associações **lazy** dentro de um laço; no
+ActiveRecord, é o caso clássico que se resolve com `includes(:author)` (o **eager loading**).
+A própria gem `bullet` existe só para gritar quando um N+1 escapa.
+
+A diferença em GraphQL é que **você não controla o laço**: é a forma da query do cliente que
+decide quantos itens serão resolvidos e quais associações serão tocadas. Não dá para colocar
+um `includes` fixo, porque você não sabe de antemão o que vai ser pedido. A solução do
+ecossistema é um **batch loader**: o **DataLoader** original do Node (Facebook) e, no nosso
+mundo, a lib `dataloader` do Elixir. A ideia é a mesma do `includes`/`JOIN FETCH` — buscar o
+relacionado **em lote** —, mas decidida em **tempo de execução**, conforme a query realmente
+pedir.
+:::
+
+## 📖 A ideia do Dataloader: adiar e agrupar
+
+O Dataloader inverte a ordem das coisas. Em vez de cada resolver de `author` ir ao banco na
+hora, ele **registra** o pedido ("preciso do `User` de `user_id` tal") e **adia** a execução.
+O Absinthe resolve a query em **fases**: ele percorre todos os posts, junta todos os pedidos
+de autor, e **no fim de cada fase** dispara **uma só** query com todos os IDs de uma vez:
+
+```sql
+-- Em vez de 100 queries, UMA query em lote:
+SELECT * FROM users WHERE id IN (1, 2, 7, 13, ...);
+```
+
+Os 100 pedidos viram **1** query (`SELECT ... WHERE id IN (...)`). IDs repetidos são
+**deduplicados** automaticamente. O total cai de 101 para **2** queries (a dos posts + a dos
+autores), independentemente do tamanho da lista. Esse agrupamento é o **batching**.
+
+O ponto-chave é o **adiamento**: o resolver não devolve o dado pronto, ele devolve uma
+**promessa** de carregar aquele dado. Quem realmente vai ao banco é o callback `on_load`,
+executado **depois** que todos os pedidos da fase foram coletados. Você quase nunca escreve o
+`on_load` na mão — o helper `dataloader/1` do Absinthe cuida disso —, mas é importante saber
+que é **ele** que torna o lote possível.
+
+## 📖 Passo 1 — Adicionar as dependências
+
+Vale entender exatamente o que vem de onde, porque é uma confusão comum. O **helper**
+`dataloader/1` (e o `on_load/2`) mora em `Absinthe.Resolution.Helpers` e **já vem com o
+`absinthe`** — você não precisa de pacote extra para usá-lo. O que **não** vem com o Absinthe é
+a **source** que sabe falar com o banco: a `Dataloader.Ecto` faz parte do pacote `dataloader`,
+uma **dependência separada**. (No passado existiu um pacote `absinthe_ecto`, hoje
+**descontinuado** — o caminho atual é `absinthe` + `dataloader`.) Ou seja: o `absinthe` você já
+tem desde a primeira lição; basta adicionar o `dataloader`:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    # ... Absinthe da lição anterior ...
+    {:absinthe, "~> 1.7"},
+    {:absinthe_plug, "~> 1.5"},
+
+    # batching de associações:
+    {:dataloader, "~> 2.0"}
+  ]
+end
+```
+
+```bash
+mix deps.get
+```
+
+## 📖 Passo 2 — Criar a source Ecto
+
+Uma **source** é a "fonte de dados" que o Dataloader sabe consultar em lote. Para dados que
+vivem no banco via Ecto, usamos a `Dataloader.Ecto`, dizendo a ela qual é o `Repo`. O lugar
+idiomático para montar isso é o **contexto** da aplicação (o módulo de domínio que já
+encapsula o acesso ao banco), expondo uma função `data/0`:
+
+```elixir
+# lib/minha_api/blog.ex
+defmodule MinhaApi.Blog do
+  alias MinhaApi.Repo
+
+  @doc "Devolve a source Ecto que o Dataloader usará para este contexto."
+  def data do
+    Dataloader.Ecto.new(Repo, query: &query/2)
+  end
+
+  @doc """
+  Permite customizar a query usada no batch por tipo de schema.
+  Por padrão, devolve a query original sem alterações.
+  """
+  def query(queryable, _params) do
+    queryable
+  end
+end
+```
+
+Dois pontos sobre esse módulo:
+
+- `Dataloader.Ecto.new(Repo, ...)` cria uma source ligada ao seu `Repo`. É ela que sabe
+  transformar muitos pedidos individuais num único `SELECT ... WHERE id IN (...)`.
+- A função `query/2` é um **gancho** opcional, mas poderoso: recebe a `queryable` (o schema
+  Ecto que será buscado) e parâmetros, e pode **modificar** a query antes do batch — por
+  exemplo, para filtrar registros publicados ou aplicar uma ordenação. Devolvendo a
+  `queryable` intocada, você usa o comportamento padrão.
+
+:::note
+Você pode ter **várias** sources, uma por contexto (`MinhaApi.Blog`, `MinhaApi.Accounts`...).
+Cada uma recebe um **nome** quando entra no loader (veja o próximo passo), e o resolver diz
+de **qual** source quer carregar. Isso mantém o acesso a dados organizado por domínio, em vez
+de um saco único de queries.
+:::
+
+## 📖 Passo 3 — Adicionar o loader ao context do Absinthe
+
+O Absinthe expõe um `context` que acompanha **toda** a execução de uma query — é por ele que
+os resolvers compartilham coisas como o usuário autenticado e, agora, o **loader**. Montamos
+o loader (com a source do passo anterior, sob um nome) e o injetamos no contexto através do
+callback `context/1` do schema, mais o `plugins/0` que liga o ciclo de batching:
+
+```elixir
+# lib/minha_api_web/schema.ex
+defmodule MinhaApiWeb.Schema do
+  use Absinthe.Schema
+
+  import_types MinhaApiWeb.Schema.BlogTypes
+
+  # Injeta o loader no context de toda execução de query.
+  def context(ctx) do
+    loader =
+      Dataloader.new()
+      |> Dataloader.add_source(MinhaApi.Blog, MinhaApi.Blog.data())
+
+    Map.put(ctx, :loader, loader)
+  end
+
+  # Liga o plugin do Dataloader ao ciclo de resolução (o batching acontece aqui).
+  def plugins do
+    [Absinthe.Middleware.Dataloader] ++ Absinthe.Plugin.defaults()
+  end
+
+  query do
+    field :posts, list_of(:post) do
+      resolve fn _parent, _args, _resolution ->
+        {:ok, MinhaApi.Repo.all(MinhaApi.Blog.Post)}
+      end
+    end
+  end
+end
+```
+
+O que cada peça faz:
+
+- `Dataloader.new() |> Dataloader.add_source(MinhaApi.Blog, MinhaApi.Blog.data())` cria um
+  loader e registra a source do `Blog` sob o **nome** `MinhaApi.Blog`. Esse nome é o "endereço"
+  que os resolvers vão usar para pedir dados.
+- `context/1` coloca esse loader no campo `:loader` do contexto. **Toda** query que rodar terá
+  acesso a ele. Esquecer este passo é o erro número um (voltaremos a ele nos erros comuns).
+- `plugins/0` adiciona o `Absinthe.Middleware.Dataloader` à lista de plugins. É ele quem,
+  entre uma fase e outra, **dispara o `on_load`** que executa as queries em lote. Sem registrar
+  o plugin, os pedidos seriam coletados mas **nunca** carregados.
+
+## 📖 Passo 4 — Usar o `dataloader` no resolver do campo associado
+
+Com a infraestrutura pronta, o campo associado fica **mais simples** que a versão ingênua —
+não há mais código de busca no resolver. O helper `dataloader/1` do Absinthe gera o resolver
+de batching para você. Basta importar os helpers e apontar para a source:
+
+```elixir
+# lib/minha_api_web/schema/blog_types.ex
+defmodule MinhaApiWeb.Schema.BlogTypes do
+  use Absinthe.Schema.Notation
+  import Absinthe.Resolution.Helpers, only: [dataloader: 1]
+
+  object :user do
+    field :name, :string
+    field :email, :string
+
+    # Lado inverso: os posts de um autor, também em lote.
+    field :posts, list_of(:post), resolve: dataloader(MinhaApi.Blog)
+  end
+
+  object :post do
+    field :title, :string
+    field :body, :string
+
+    # Era o resolver ingênuo (N+1). Agora é UMA linha, com batching:
+    field :author, :user, resolve: dataloader(MinhaApi.Blog)
+  end
+end
+```
+
+Repare na elegância: `resolve: dataloader(MinhaApi.Blog)` substitui **todo** o resolver
+manual. O helper assume, por convenção, que existe uma associação Ecto com o **mesmo nome do
+campo** — `author` casa com o `belongs_to :author`... mas no nosso schema Ecto a associação se
+chama `:user`, não `:author`. Quando o nome do campo difere do nome da associação, use a forma
+de três argumentos, dizendo a source e a associação explicitamente:
+
+```elixir
+import Absinthe.Resolution.Helpers, only: [dataloader: 3]
+
+object :post do
+  field :title, :string
+  field :body, :string
+
+  # Campo "author" no GraphQL, associação ":user" no Ecto:
+  field :author, :user, resolve: dataloader(MinhaApi.Blog, :user, [])
+end
+```
+
+A assinatura `dataloader(source, assoc, opts)` deixa explícito de **qual** source carregar
+(`MinhaApi.Blog`) e **qual** associação Ecto seguir (`:user`). Quando o nome do campo GraphQL
+já coincide com o da associação (como `posts` no `:user`), a forma curta `dataloader(source)`
+basta.
+
+Agora a **mesma** query de antes — 100 posts com seus autores — roda em **2** queries, não
+101. O cliente nem percebe a diferença; o banco percebe (e muito).
+
+## 📖 Por baixo dos panos: `on_load` (quando você precisa carregar à mão)
+
+O helper `dataloader/1` cobre o caso comum. Mas em resolvers customizados — quando você
+precisa **transformar** o dado carregado, ou combinar mais de uma fonte — você usa o loader
+diretamente, e aí o `on_load` aparece de forma explícita. O padrão é sempre o mesmo: pegar o
+loader do context, **enfileirar** um pedido com `load/3`, e usar `on_load/2` para continuar
+**só depois** que o lote foi resolvido:
+
+```elixir
+field :author, :user do
+  resolve fn post, _args, %{context: %{loader: loader}} ->
+    loader
+    # 1. Enfileira o pedido: "carregue o :user deste post".
+    |> Dataloader.load(MinhaApi.Blog, :user, post)
+    # 2. on_load roda DEPOIS que o lote inteiro foi resolvido:
+    |> on_load(fn loaded ->
+      author = Dataloader.get(loaded, MinhaApi.Blog, :user, post)
+      {:ok, author}
+    end)
+  end
+end
+```
+
+A sequência é o coração do batching:
+
+1. `Dataloader.load(loader, source, assoc, post)` **registra** que este post quer seu `:user`.
+   Nada vai ao banco ainda — o pedido só entra na fila do lote.
+2. `on_load/2` devolve uma **continuação**: o Absinthe junta os pedidos de todos os posts,
+   dispara **uma** query em lote e, **só então**, executa a função do `on_load`.
+3. Dentro do `on_load`, `Dataloader.get(loaded, source, assoc, post)` lê o resultado **já
+   carregado** para aquele post específico, e o resolver devolve `{:ok, author}`.
+
+Esquecer o `on_load` (tentar ler o resultado logo após o `load`, sem esperar o lote) é um
+erro clássico — o dado **ainda não existe** naquele instante. Anote isso para os erros comuns.
+
+## 📖 Na prática: ver o N+1 sumir nos logs
+
+A forma mais convincente de entender o ganho é **ver as queries no terminal**. Em
+desenvolvimento, o Ecto loga cada query (`config :minha_api, MinhaApi.Repo` com nível de log
+padrão já mostra). Suba o servidor:
+
+```bash
+mix phx.server
+```
+
+Abra o GraphiQL em `http://localhost:4000/api/graphiql` e rode a query de posts com autor:
+
+```graphql
+query {
+  posts {
+    title
+    author {
+      name
+    }
+  }
+}
+```
+
+**Com o resolver ingênuo**, o terminal mostra uma enxurrada de `SELECT ... FROM "users" WHERE
+"id" = $1` — uma por post:
+
+```bash
+[debug] QUERY OK source="posts" ... SELECT p0."id", p0."title" ... FROM "posts" ...
+[debug] QUERY OK source="users" ... SELECT u0."id" ... FROM "users" WHERE (u0."id" = $1) [1]
+[debug] QUERY OK source="users" ... SELECT u0."id" ... FROM "users" WHERE (u0."id" = $1) [2]
+[debug] QUERY OK source="users" ... SELECT u0."id" ... FROM "users" WHERE (u0."id" = $1) [1]
+# ... uma linha por post ...
+```
+
+**Com o `dataloader`**, sobram **duas** linhas — a dos posts e a dos autores em lote:
+
+```bash
+[debug] QUERY OK source="posts" ... SELECT p0."id", p0."title" ... FROM "posts" ...
+[debug] QUERY OK source="users" ... SELECT u0."id" ... FROM "users" WHERE (u0."id" = ANY($1)) [[1, 2, 7, 13]]
+```
+
+O `WHERE ... = ANY($1)` com a lista de IDs é a **prova visual** do batching: muitos pedidos
+viraram uma query só. Esse é o momento em que o conceito "clica".
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de adicionar o loader ao context.** Se você usa `resolve: dataloader(...)` mas não
+montou o loader no `context/1` do schema, a execução estoura porque o resolver procura
+`context.loader` e não acha:
+
+```bash
+** (KeyError) key :loader not found in: %{...}
+```
+
+Garanta que o schema tenha o `def context(ctx)` montando o loader **e** o `def plugins`
+registrando o `Absinthe.Middleware.Dataloader`. Os dois andam juntos: sem o `context`, não há
+loader; sem o `plugins`, os pedidos nunca são carregados.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `on_load` em resolvers manuais.** Ao usar `Dataloader.load/3` diretamente, você
+  **precisa** encadear `on_load/2`. Tentar `Dataloader.get(...)` logo após o `load`, sem
+  esperar o lote, devolve `nil` — o dado ainda não foi buscado. Sempre `load |> on_load`.
+- **Nome de source errado.** O nome em `dataloader(MinhaApi.Blog)` precisa bater **exatamente**
+  com o usado em `Dataloader.add_source(MinhaApi.Blog, ...)`. Se você registrou sob `Blog` e
+  pediu de `MinhaApi.Blog`, o loader não encontra a source e a query falha.
+- **Nome do campo diferente do nome da associação.** `dataloader/1` assume que o campo GraphQL
+  tem o mesmo nome da associação Ecto. Quando diferem (campo `:author`, associação `:user`),
+  use a forma de três argumentos `dataloader(source, :user, [])`, senão o batch procura uma
+  associação `:author` que não existe.
+- **Achar que o Dataloader substitui o Ecto.** Ele **não** busca nada sozinho: é uma camada de
+  agrupamento **sobre** o seu `Repo`. A source Ecto (`Dataloader.Ecto.new(Repo, ...)`) é o que
+  efetivamente vai ao banco — o Dataloader só decide **quando** e **em lote**.
+
+## ✏️ Exercícios
+
+Estes exercícios misturam conceito e código de schema. Pense antes de abrir a solução.
+
+**1. 🟢** Explique, com suas palavras, **por que** o nome do problema é "N+1". O que é o "1" e
+o que são os "N"? Dê um exemplo numérico para uma lista de 50 posts com autor.
+
+**2. 🟢** Dado o schema GraphQL abaixo, complete o resolver do campo `comments` (de um post)
+usando o helper `dataloader/1`. Considere que a source se chama `MinhaApi.Blog` e que existe a
+associação Ecto `has_many :comments`.
+
+```elixir
+object :post do
+  field :title, :string
+  # complete a linha abaixo:
+  field :comments, list_of(:comment), resolve: # ???
+end
+```
+
+**3. 🟡** No schema, alguém escreveu o resolver de `author` assim e está vendo N+1 nos logs.
+Aponte **o que falta** para o batching funcionar e **onde** isso é configurado.
+
+```elixir
+object :post do
+  field :author, :user, resolve: dataloader(MinhaApi.Blog)
+end
+```
+
+**4. 🟡** Reescreva o resolver **manual** abaixo (que está incompleto e quebrado) usando o par
+`Dataloader.load/3` + `on_load/2` corretamente, devolvendo `{:ok, author}`.
+
+```elixir
+field :author, :user do
+  resolve fn post, _args, %{context: %{loader: loader}} ->
+    Dataloader.load(loader, MinhaApi.Blog, :user, post)
+    # falta a continuação...
+  end
+end
+```
+
+**5. 🔴** O campo GraphQL se chama `writer`, mas a associação Ecto do post se chama `:user`.
+Escreva a linha do `field` usando o `dataloader` de **três argumentos** corretamente. Em
+seguida, explique por que a forma curta `dataloader(MinhaApi.Blog)` **falharia** aqui.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** O **"1"** é a query inicial que busca a **lista principal** (por exemplo,
+`SELECT * FROM posts`). Os **"N"** são as queries extras, **uma por item** da lista, para
+carregar a associação de cada um (o autor de cada post). Para 50 posts, são `1 + 50 = 51`
+queries: uma para a lista e cinquenta para os autores — daí "N+1". Com o Dataloader, isso cai
+para **2** (a lista + uma query em lote para todos os autores).
+
+**2.** Como o nome do campo (`comments`) coincide com o nome da associação Ecto
+(`has_many :comments`), basta a forma curta:
+
+```elixir
+object :post do
+  field :title, :string
+  field :comments, list_of(:comment), resolve: dataloader(MinhaApi.Blog)
+end
+```
+
+**3.** O resolver em si está **correto** — o problema está na **configuração do schema**. Para
+o `dataloader/1` funcionar, faltam duas coisas no módulo `MinhaApiWeb.Schema`:
+
+```elixir
+def context(ctx) do
+  loader =
+    Dataloader.new()
+    |> Dataloader.add_source(MinhaApi.Blog, MinhaApi.Blog.data())
+
+  Map.put(ctx, :loader, loader)
+end
+
+def plugins do
+  [Absinthe.Middleware.Dataloader] ++ Absinthe.Plugin.defaults()
+end
+```
+
+Sem o `context/1` montando o loader, o resolver não encontra `context.loader`; sem o
+`plugins/0` registrando o `Absinthe.Middleware.Dataloader`, os pedidos são enfileirados mas
+**nunca** carregados em lote — e o banco continua sofrendo (ou a query estoura).
+
+**4.**
+
+```elixir
+field :author, :user do
+  resolve fn post, _args, %{context: %{loader: loader}} ->
+    loader
+    |> Dataloader.load(MinhaApi.Blog, :user, post)
+    |> on_load(fn loaded ->
+      author = Dataloader.get(loaded, MinhaApi.Blog, :user, post)
+      {:ok, author}
+    end)
+  end
+end
+```
+
+O `load` **enfileira** o pedido; o `on_load` só roda **depois** que o lote foi resolvido, e aí
+o `get` lê o autor já carregado. Lembre de importar o helper: `import
+Absinthe.Resolution.Helpers, only: [on_load: 2]` (ou `[dataloader: 1, on_load: 2]`).
+
+**5.**
+
+```elixir
+object :post do
+  field :writer, :user, resolve: dataloader(MinhaApi.Blog, :user, [])
+end
+```
+
+A forma curta `dataloader(MinhaApi.Blog)` falharia porque ela assume que existe uma associação
+Ecto **com o mesmo nome do campo** — ou seja, procuraria uma associação `:writer` no schema do
+post. Como a associação real se chama `:user`, o batch não a encontraria. A forma de três
+argumentos resolve isso ao dizer **explicitamente** qual associação seguir (`:user`),
+desacoplando o nome do campo GraphQL do nome da associação no banco.
+
+</details>
+
+## 📎 Resumo
+
+- O problema **N+1** é **1** query para a lista principal **+ N** queries (uma por item) para
+  carregar uma associação — e em GraphQL ele surge naturalmente em **campos associados**.
+- Resolvers **ingênuos** (buscar a associação dentro do resolver, item a item) disparam o N+1;
+  pior, repetem a mesma busca várias vezes.
+- O **Dataloader** resolve com **batching**: adia os pedidos, deduplica e dispara **uma** query
+  em lote (`WHERE id IN (...)`), levando o total a **2** queries independentemente do tamanho.
+- O setup tem três peças: uma **source Ecto** (`Dataloader.Ecto.new(Repo, ...)`), o loader no
+  **context** do schema (`context/1`) e o plugin no `plugins/0`.
+- No resolver, `resolve: dataloader(source)` substitui o resolver manual; quando o nome do
+  campo difere da associação, use `dataloader(source, :assoc, [])`.
+- Por baixo, o batching depende do par `Dataloader.load/3` + **`on_load/2`** — esquecer o
+  `on_load` (ou o loader no context) são os erros mais comuns.
+
+## ➡️ Próximos passos
+
+Cobrimos leitura (queries) e escrita (mutations) de forma eficiente. Falta o terceiro modo de
+operação do GraphQL: dados que **chegam em tempo real**, empurrados pelo servidor quando algo
+muda. É disso que tratam as **subscriptions**, e o Absinthe as integra com os canais do
+Phoenix.
+
+👉 [Subscriptions](./subscriptions)

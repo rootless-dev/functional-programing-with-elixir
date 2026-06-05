@@ -1,0 +1,714 @@
+---
+sidebar_position: 9
+title: "API GraphQL"
+description: "Uma segunda porta para o mesmo domínio: queries, mutations, subscriptions e Dataloader com Absinthe."
+---
+
+# API GraphQL
+
+O TaskFlow já tem duas portas de entrada: as páginas LiveView e a API REST JSON. Agora vamos
+abrir uma **terceira** — uma API **GraphQL** com o Absinthe. A graça é que ela não duplica
+nada do domínio: os _resolvers_ chamam **as mesmas** funções do contexto `TaskFlow.Projects`
+que você já construiu. GraphQL é só uma nova forma de **expor** o domínio, com a vantagem de
+o cliente pedir exatamente os campos que quer, em uma única requisição.
+
+Toda a teoria do Absinthe — schema, tipos, resolvers, Dataloader, context e subscriptions —
+foi ensinada no módulo de [GraphQL com Absinthe](/docs/graphql-absinthe). Aqui a gente
+**constrói** a fatia GraphQL do TaskFlow com código real e coerente com o resto do projeto.
+
+## 🎯 O que vamos construir
+
+- O **schema** GraphQL com os tipos `:project`, `:task`, `:user` e `:comment`.
+- As **queries** `:projects` e `:project(id)`, escopadas pelo usuário logado.
+- As **mutations** `:create_task`, `:update_task_status` e `:add_comment`, traduzindo erros
+  de changeset em erros GraphQL legíveis.
+- O **Dataloader** para resolver associações (tarefas, comentários, autores) **sem N+1**.
+- O **context** com `current_user` (um plug que lê o token + um middleware de autorização).
+- Uma **subscription** (`:task_created`) integrada ao Phoenix, disparada quando uma tarefa nasce.
+- O **forward** da rota `/api/graphql` (e o GraphiQL em dev).
+
+```
+Cliente GraphQL (Apollo, GraphiQL, curl)
+        │  POST /api/graphql  { query / mutation }
+        ▼
+   Absinthe.Plug  ──>  TaskFlowWeb.Schema
+        │                     │ resolvers
+        │                     ▼
+        │            TaskFlow.Projects  ──> Repo / Ecto
+        │
+        └─ context.current_user (plug + middleware)
+```
+
+## 📖 As dependências
+
+Adicione o Absinthe, o plug HTTP, o Dataloader e o pacote de integração com Phoenix
+(necessário para as subscriptions) ao `mix.exs`:
+
+```elixir
+# mix.exs (trecho)
+defp deps do
+  [
+    # ... deps já existentes do TaskFlow ...
+    {:absinthe, "~> 1.7"},
+    {:absinthe_plug, "~> 1.5"},
+    {:absinthe_phoenix, "~> 2.0"},
+    {:dataloader, "~> 2.0"}
+  ]
+end
+```
+
+```bash
+mix deps.get
+```
+
+## 📖 Os tipos: `:project`, `:task`, `:user`, `:comment`
+
+No GraphQL, o **schema** descreve a forma do mundo que o cliente pode pedir. Vamos colocar os
+tipos de objeto em um módulo separado, importado pelo schema principal. Crie
+`lib/task_flow_web/schema/types.ex`:
+
+```elixir
+# lib/task_flow_web/schema/types.ex
+defmodule TaskFlowWeb.Schema.Types do
+  use Absinthe.Schema.Notation
+  import Absinthe.Resolution.Helpers, only: [dataloader: 1]
+
+  @desc "Um usuário do TaskFlow."
+  object :user do
+    field :id, non_null(:id)
+    field :email, non_null(:string)
+  end
+
+  @desc "Um projeto, que pertence a um usuário e agrupa tarefas."
+  object :project do
+    field :id, non_null(:id)
+    field :title, non_null(:string)
+    field :description, :string
+
+    @desc "O dono do projeto."
+    field :user, :user, resolve: dataloader(:repo)
+
+    @desc "As tarefas deste projeto."
+    field :tasks, list_of(:task), resolve: dataloader(:repo)
+  end
+
+  @desc "O status possível de uma tarefa."
+  enum :task_status do
+    value :todo, description: "A fazer"
+    value :doing, description: "Em andamento"
+    value :done, description: "Concluída"
+  end
+
+  @desc "Uma tarefa dentro de um projeto."
+  object :task do
+    field :id, non_null(:id)
+    field :title, non_null(:string)
+    field :status, non_null(:task_status)
+    field :due_date, :date
+    field :position, :integer
+
+    @desc "Os comentários da tarefa."
+    field :comments, list_of(:comment), resolve: dataloader(:repo)
+  end
+
+  @desc "Um comentário em uma tarefa."
+  object :comment do
+    field :id, non_null(:id)
+    field :body, non_null(:string)
+
+    @desc "Quem escreveu o comentário."
+    field :user, :user, resolve: dataloader(:repo)
+  end
+end
+```
+
+Pontos a notar:
+
+- O `enum :task_status` espelha **exatamente** o `Ecto.Enum` do schema `TaskFlow.Projects.Task`
+  (`[:todo, :doing, :done]`). GraphQL e Ecto falam a mesma língua de status.
+- Os campos de **associação** (`:user`, `:tasks`, `:comments`) usam `resolve: dataloader(:repo)`.
+  É isso que mata o problema de N+1 — voltamos a ele logo abaixo.
+- O tipo `:date` é o escalar de data que o Absinthe traz no pacote `:absinthe` quando importamos
+  os tipos padrão no schema.
+
+:::tip[Vindo de POO]
+Em uma API REST (ou num DTO de Spring/Jackson), **você** decide de antemão quais campos cada
+endpoint devolve, e cada variação vira um endpoint novo. No GraphQL, o `object :project`
+descreve **tudo** o que existe, e é o **cliente** quem escolhe os campos na query. O tipo é o
+contrato; a seleção é responsabilidade de quem consome. Menos endpoints, menos _over-fetching_.
+:::
+
+## 📖 O schema: queries, Dataloader e context
+
+Agora o schema principal — o que amarra tudo. Crie `lib/task_flow_web/schema.ex`:
+
+```elixir
+# lib/task_flow_web/schema.ex
+defmodule TaskFlowWeb.Schema do
+  use Absinthe.Schema
+  import_types Absinthe.Type.Custom
+  import_types TaskFlowWeb.Schema.Types
+
+  alias TaskFlow.Projects
+  alias TaskFlowWeb.Resolvers
+  alias TaskFlowWeb.Schema.Middleware
+
+  query do
+    @desc "Lista os projetos do usuário logado."
+    field :projects, list_of(:project) do
+      middleware Middleware.RequireAuth
+      resolve &Resolvers.ProjectsResolver.list_projects/3
+    end
+
+    @desc "Busca um projeto do usuário pelo id."
+    field :project, :project do
+      arg :id, non_null(:id)
+      middleware Middleware.RequireAuth
+      resolve &Resolvers.ProjectsResolver.get_project/3
+    end
+  end
+
+  # O Dataloader é montado no contexto da execução, uma vez por requisição.
+  def context(ctx) do
+    loader =
+      Dataloader.new()
+      |> Dataloader.add_source(:repo, Projects.datasource())
+
+    Map.put(ctx, :loader, loader)
+  end
+
+  def plugins do
+    [Absinthe.Middleware.Dataloader | Absinthe.Plugin.defaults()]
+  end
+end
+```
+
+Três peças que merecem atenção:
+
+- `import_types Absinthe.Type.Custom` traz os escalares prontos `:date`, `:datetime` e
+  `:decimal` — é de lá que vem o `:date` usado no `due_date`.
+- `context/1` cria **um** Dataloader por requisição e registra a fonte `:repo`. A função
+  `Projects.datasource/0` é definida no contexto (próxima seção).
+- `plugins/0` liga o middleware do Dataloader, que executa os _batches_ acumulados antes de
+  cada nível da árvore de resolução.
+
+### O datasource no contexto Projects
+
+O Dataloader precisa saber **como** carregar associações a partir do Ecto. Isso mora no contexto,
+junto do resto do domínio. Adicione ao `lib/task_flow/projects.ex`:
+
+```elixir
+# lib/task_flow/projects.ex (adicione ao módulo)
+def datasource do
+  Dataloader.Ecto.new(TaskFlow.Repo, query: &query/2)
+end
+
+# Permite filtrar/ordenar por associação. Aqui ordenamos as tarefas por posição.
+def query(TaskFlow.Projects.Task, _params) do
+  import Ecto.Query
+  from t in TaskFlow.Projects.Task, order_by: [asc: t.position]
+end
+
+def query(queryable, _params), do: queryable
+```
+
+O `query/2` é o gancho do Dataloader: para o schema `Task`, devolvemos uma query já ordenada por
+`position`; para qualquer outra coisa, devolvemos o _queryable_ sem alteração.
+
+## 📖 O context com `current_user`: plug + middleware
+
+GraphQL no Phoenix tem **uma** rota (`/api/graphql`). Quem decide se um campo é permitido não é o
+router, e sim o **context** da resolução. Vamos preenchê-lo com o `current_user` num plug e, depois,
+exigir esse usuário num middleware.
+
+Esta API GraphQL usa o **mesmo token Bearer** da API REST do TaskFlow (gerado no módulo de
+[autenticação](/docs/autenticacao-oidc) e reaproveitado pelo escopo `/api`). O plug lê o cabeçalho
+`Authorization`, resolve o usuário e injeta tudo no `Absinthe.Plug`.
+
+Crie `lib/task_flow_web/plugs/graphql_context.ex`:
+
+```elixir
+# lib/task_flow_web/plugs/graphql_context.ex
+defmodule TaskFlowWeb.Plugs.GraphQLContext do
+  @behaviour Plug
+  import Plug.Conn
+  alias TaskFlow.Accounts
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    context = build_context(conn)
+    Absinthe.Plug.put_options(conn, context: context)
+  end
+
+  defp build_context(conn) do
+    with ["Bearer " <> token] <- get_req_header(conn, "authorization"),
+         {:ok, user} <- Accounts.fetch_user_by_api_token(token) do
+      %{current_user: user}
+    else
+      _ -> %{}
+    end
+  end
+end
+```
+
+O `with` é o nosso velho conhecido: se **qualquer** etapa falhar (sem cabeçalho, token inválido,
+usuário inexistente), caímos no `else` e o context fica **sem** `current_user`. Nenhum erro
+explode aqui — quem barra a requisição é o middleware, na hora de resolver um campo protegido.
+
+Agora o middleware de autorização. Ele lê o context, e ou injeta o `current_user` no campo, ou
+devolve um erro GraphQL. Crie `lib/task_flow_web/schema/middleware/require_auth.ex`:
+
+```elixir
+# lib/task_flow_web/schema/middleware/require_auth.ex
+defmodule TaskFlowWeb.Schema.Middleware.RequireAuth do
+  @behaviour Absinthe.Middleware
+
+  def call(resolution, _config) do
+    case resolution.context do
+      %{current_user: %TaskFlow.Accounts.User{} = user} ->
+        Map.update!(resolution, :context, &Map.put(&1, :current_user, user))
+
+      _ ->
+        resolution
+        |> Absinthe.Resolution.put_result({:error, "não autenticado"})
+    end
+  end
+end
+```
+
+:::tip[Vindo de POO]
+Pense no middleware Absinthe como um **interceptor** ou um filtro de servlet: uma função que roda
+**antes** do resolver e pode curto-circuitar a execução. A diferença é que ele não muta um objeto
+de request global — ele recebe e devolve uma `%Absinthe.Resolution{}`, um **dado imutável** que
+descreve o estado da resolução daquele campo. Sem efeito colateral escondido: o que sai do
+`call/2` é exatamente o que o próximo passo recebe.
+:::
+
+## 📖 Os resolvers das queries
+
+Um resolver Absinthe é uma função `(parent, args, resolution) -> {:ok, valor} | {:error, motivo}`.
+No TaskFlow, eles são finos: leem o `current_user` do context e delegam ao contexto `Projects`.
+Crie `lib/task_flow_web/resolvers/projects_resolver.ex`:
+
+```elixir
+# lib/task_flow_web/resolvers/projects_resolver.ex
+defmodule TaskFlowWeb.Resolvers.ProjectsResolver do
+  alias TaskFlow.Projects
+
+  # query :projects
+  def list_projects(_parent, _args, %{context: %{current_user: user}}) do
+    {:ok, Projects.list_projects(user)}
+  end
+
+  # query :project(id)
+  def get_project(_parent, %{id: id}, %{context: %{current_user: user}}) do
+    {:ok, Projects.get_project!(user, id)}
+  rescue
+    Ecto.NoResultsError -> {:error, "projeto não encontrado"}
+  end
+end
+```
+
+Repare na simetria com os controllers REST do módulo de [Phoenix](/docs/phoenix-fundamentos): a
+**mesma** `Projects.list_projects(user)` que alimenta o LiveView e o JSON alimenta também o
+GraphQL. O resolver só converte a saída para a tupla `{:ok, _}` que o Absinthe espera. O `get_project/3`
+captura o `Ecto.NoResultsError` de `get_project!/2` e o traduz num erro GraphQL educado.
+
+## 📖 As mutations: traduzindo erros de changeset
+
+Mutations escrevem no domínio. As três do TaskFlow — `:create_task`, `:update_task_status` e
+`:add_comment` — chamam o contexto e precisam transformar `{:error, %Ecto.Changeset{}}` em algo
+que o cliente GraphQL entenda. Primeiro, declare as mutations no schema. Adicione ao
+`lib/task_flow_web/schema.ex`, logo após o bloco `query do ... end`:
+
+```elixir
+# lib/task_flow_web/schema.ex (adicione ao módulo)
+mutation do
+  @desc "Cria uma tarefa em um projeto do usuário."
+  field :create_task, :task do
+    arg :project_id, non_null(:id)
+    arg :title, non_null(:string)
+    arg :due_date, :date
+    middleware Middleware.RequireAuth
+    resolve &Resolvers.TasksResolver.create_task/3
+  end
+
+  @desc "Atualiza o status de uma tarefa."
+  field :update_task_status, :task do
+    arg :task_id, non_null(:id)
+    arg :status, non_null(:task_status)
+    middleware Middleware.RequireAuth
+    resolve &Resolvers.TasksResolver.update_status/3
+  end
+
+  @desc "Adiciona um comentário a uma tarefa."
+  field :add_comment, :comment do
+    arg :task_id, non_null(:id)
+    arg :body, non_null(:string)
+    middleware Middleware.RequireAuth
+    resolve &Resolvers.TasksResolver.add_comment/3
+  end
+end
+```
+
+Agora os resolvers. Crie `lib/task_flow_web/resolvers/tasks_resolver.ex`:
+
+```elixir
+# lib/task_flow_web/resolvers/tasks_resolver.ex
+defmodule TaskFlowWeb.Resolvers.TasksResolver do
+  alias TaskFlow.Projects
+  import TaskFlowWeb.Schema.ChangesetErrors, only: [transform_errors: 1]
+
+  def create_task(_parent, %{project_id: project_id} = args, %{context: %{current_user: user}}) do
+    project = Projects.get_project!(user, project_id)
+    attrs = Map.take(args, [:title, :due_date])
+
+    case Projects.create_task(project, attrs) do
+      {:ok, task} -> {:ok, task}
+      {:error, changeset} -> {:error, transform_errors(changeset)}
+    end
+  rescue
+    Ecto.NoResultsError -> {:error, "projeto não encontrado"}
+  end
+
+  def update_status(_parent, %{task_id: task_id, status: status}, %{context: %{current_user: user}}) do
+    task = Projects.get_task!(user, task_id)
+
+    case Projects.update_task_status(task, status) do
+      {:ok, task} -> {:ok, task}
+      {:error, changeset} -> {:error, transform_errors(changeset)}
+    end
+  end
+
+  def add_comment(_parent, %{task_id: task_id, body: body}, %{context: %{current_user: user}}) do
+    task = Projects.get_task!(user, task_id)
+
+    case Projects.add_comment(task, user, %{body: body}) do
+      {:ok, comment} -> {:ok, comment}
+      {:error, changeset} -> {:error, transform_errors(changeset)}
+    end
+  end
+end
+```
+
+Falta a peça que transforma um changeset inválido numa lista de erros GraphQL. Por padrão, um
+`{:error, changeset}` viraria uma mensagem ilegível; queremos algo estruturado, com o campo e a
+mensagem. Crie `lib/task_flow_web/schema/changeset_errors.ex`:
+
+```elixir
+# lib/task_flow_web/schema/changeset_errors.ex
+defmodule TaskFlowWeb.Schema.ChangesetErrors do
+  @doc """
+  Converte os erros de um Ecto.Changeset em uma lista de erros GraphQL,
+  no formato [%{key: campo, message: texto}, ...].
+  """
+  def transform_errors(changeset) do
+    changeset
+    |> Ecto.Changeset.traverse_errors(&format_error/1)
+    |> Enum.flat_map(fn {key, errors} ->
+      Enum.map(errors, fn message -> %{key: key, message: message} end)
+    end)
+  end
+
+  defp format_error({msg, opts}) do
+    Enum.reduce(opts, msg, fn {key, value}, acc ->
+      String.replace(acc, "%{#{key}}", to_string(value))
+    end)
+  end
+end
+```
+
+Com isso, um título em branco devolve algo como `[%{key: :title, message: "can't be blank"}]` —
+que o Absinthe expõe no array `errors` da resposta GraphQL, em vez de uma `MatchError` críptica.
+
+:::tip[Vindo de POO]
+Esse `transform_errors/1` é o equivalente a um `@ExceptionHandler` de Spring que captura
+`MethodArgumentNotValidException` e devolve um JSON de erros de validação. Só que, em vez de
+mágica de anotação por baixo, é uma função pura: changeset entra, lista de mapas sai. O mesmo
+changeset que valida o formulário LiveView e a API REST agora alimenta a camada GraphQL — **uma**
+fonte de verdade para validação, **três** portas consumindo.
+:::
+
+## 📖 A subscription `:task_created`
+
+Subscriptions são o GraphQL em tempo real: o cliente "assina" um evento e recebe pushes quando ele
+acontece. Elas se apoiam no mesmo PubSub que o board LiveView usa (visto no módulo de
+[canais e WebSockets](/docs/canais-websockets)). Vamos publicar `:task_created` por projeto.
+
+Primeiro, declare a subscription no schema. Adicione ao `lib/task_flow_web/schema.ex`:
+
+```elixir
+# lib/task_flow_web/schema.ex (adicione ao módulo)
+subscription do
+  @desc "Notifica quando uma tarefa é criada em um projeto."
+  field :task_created, :task do
+    arg :project_id, non_null(:id)
+
+    config fn args, _resolution ->
+      {:ok, topic: "project:#{args.project_id}"}
+    end
+
+    # O valor publicado já é a própria tarefa; só repassamos.
+    resolve fn task, _args, _resolution ->
+      {:ok, task}
+    end
+  end
+end
+```
+
+O `config/1` amarra cada assinante a um **tópico** — `"project:ID"`, exatamente o mesmo padrão de
+nome de tópico que o Channel e o board do TaskFlow já usam. Para **disparar** a subscription, basta
+publicar quando uma tarefa é criada. O lugar natural é o resolver `create_task/3`, logo após o
+`{:ok, task}`:
+
+```elixir
+# lib/task_flow_web/resolvers/tasks_resolver.ex (dentro de create_task/3, no caso de sucesso)
+case Projects.create_task(project, attrs) do
+  {:ok, task} ->
+    Absinthe.Subscription.publish(
+      TaskFlowWeb.Endpoint,
+      task,
+      task_created: "project:#{project.id}"
+    )
+
+    {:ok, task}
+
+  {:error, changeset} ->
+    {:error, transform_errors(changeset)}
+end
+```
+
+Para as subscriptions funcionarem sobre WebSocket, o Absinthe precisa de um processo no _supervision
+tree_ e de um socket no endpoint. Adicione o `Absinthe.Subscription` à árvore, no
+`lib/task_flow/application.ex`:
+
+```elixir
+# lib/task_flow/application.ex (no children, depois do Endpoint)
+children = [
+  # ... TaskFlow.Repo, TaskFlow.PubSub, etc. ...
+  TaskFlowWeb.Endpoint,
+  {Absinthe.Subscription, TaskFlowWeb.Endpoint}
+]
+```
+
+:::note
+O `{Absinthe.Subscription, TaskFlowWeb.Endpoint}` precisa vir **depois** do `TaskFlowWeb.Endpoint`
+(ele se apoia no endpoint já no ar). Este é só o trecho relevante — a árvore de supervisão
+**completa e ordenada** com todos os children está consolidada no [capítulo de Deploy](./deploy).
+:::
+
+E habilite o Absinthe no endpoint, declarando o `use Absinthe.Phoenix.Endpoint` em
+`lib/task_flow_web/endpoint.ex`:
+
+```elixir
+# lib/task_flow_web/endpoint.ex (dentro do módulo)
+use Absinthe.Phoenix.Endpoint
+```
+
+:::tip[Vindo de POO]
+A subscription não inventa um canal novo: ela **reusa** o `TaskFlow.PubSub` e a convenção de
+tópico `"project:ID"` que o board LiveView já assina. É o mesmo barramento de eventos do projeto
+inteiro — GraphQL, Channels e LiveView todos escutam o mesmo PubSub. Em vez de três sistemas de
+mensagens paralelos, **um** núcleo de tempo real, com três fachadas.
+:::
+
+## 📖 A rota: forward para `/api/graphql`
+
+Falta plugar o Absinthe no router. O context é montado pelo nosso plug, e o `Absinthe.Plug` cuida
+do resto. Em dev, expomos também o GraphiQL para explorar a API. Ajuste o
+`lib/task_flow_web/router.ex`:
+
+```elixir
+# lib/task_flow_web/router.ex (adicione ao módulo)
+pipeline :graphql do
+  plug :accepts, ["json"]
+  plug TaskFlowWeb.Plugs.GraphQLContext
+end
+
+scope "/api" do
+  pipe_through :graphql
+
+  forward "/graphql", Absinthe.Plug, schema: TaskFlowWeb.Schema
+end
+
+# GraphiQL: interface interativa, só em desenvolvimento.
+if Application.compile_env(:task_flow, :dev_routes) do
+  scope "/api" do
+    pipe_through :graphql
+
+    forward "/graphiql", Absinthe.Plug.GraphiQL,
+      schema: TaskFlowWeb.Schema,
+      interface: :playground,
+      socket: TaskFlowWeb.UserSocket
+  end
+end
+```
+
+O `forward "/graphql", Absinthe.Plug, ...` entrega **todas** as requisições daquele caminho ao
+Absinthe — diferente das rotas REST, não há uma ação por verbo: o GraphQL resolve tudo via `POST`
+com a query no corpo. O `socket: TaskFlowWeb.UserSocket` liga o GraphiQL ao WebSocket das
+subscriptions: é o **mesmo** `TaskFlowWeb.UserSocket` autenticado (com `connect/3` validando o token
+e `window.userToken` injetado no layout) que montamos no
+[capítulo de tempo real](./tempo-real-comentarios). Para ele transportar subscriptions GraphQL,
+adicione o `use Absinthe.Phoenix.Socket` ao socket, apontando para o schema:
+
+```elixir
+# lib/task_flow_web/channels/user_socket.ex (adicione ao módulo já existente)
+use Absinthe.Phoenix.Socket, schema: TaskFlowWeb.Schema
+```
+
+## 📖 Na prática: queries e mutations
+
+Suba o servidor com `mix phx.server` e abra `http://localhost:4000/api/graphiql`. Lembre de enviar
+o cabeçalho `Authorization: Bearer SEU_TOKEN` (o GraphiQL tem um painel de _headers_), já que as
+queries exigem `current_user`.
+
+Buscar os projetos do usuário, escolhendo só os campos que interessam:
+
+```graphql
+query MeusProjetos {
+  projects {
+    id
+    title
+    tasks {
+      id
+      title
+      status
+    }
+  }
+}
+```
+
+Um único projeto, com tarefas e comentários (e o autor de cada comentário) — repare que tudo isso
+vem em **uma** requisição, e o Dataloader resolve as associações em lote:
+
+```graphql
+query Quadro {
+  project(id: "1") {
+    title
+    tasks {
+      title
+      status
+      comments {
+        body
+        user {
+          email
+        }
+      }
+    }
+  }
+}
+```
+
+Criar uma tarefa (mutation), pedindo de volta só o que você precisa:
+
+```graphql
+mutation NovaTarefa {
+  createTask(projectId: "1", title: "Escrever o capítulo GraphQL") {
+    id
+    title
+    status
+  }
+}
+```
+
+Mover uma tarefa para "em andamento":
+
+```graphql
+mutation Mover {
+  updateTaskStatus(taskId: "10", status: DOING) {
+    id
+    status
+  }
+}
+```
+
+E assinar a criação de tarefas de um projeto (via WebSocket, no GraphiQL/Playground):
+
+```graphql
+subscription EmTempoReal {
+  taskCreated(projectId: "1") {
+    id
+    title
+    status
+  }
+}
+```
+
+Deixe essa subscription aberta em uma aba e rode a mutation `createTask` em outra: a tarefa nova
+chega sozinha na primeira aba. O mesmo PubSub que atualiza o board LiveView agora empurra eventos
+para clientes GraphQL.
+
+## ⚠️ Armadilhas
+
+:::warning
+**N+1 sem Dataloader.** Se você resolver `:tasks` ou `:comments` com um resolver ingênuo que chama
+`Repo.all/1` para cada projeto, uma query com 50 projetos vira 51 consultas ao banco. O
+`resolve: dataloader(:repo)` (junto do `plugins/0` com `Absinthe.Middleware.Dataloader`) acumula os
+IDs e faz **uma** query por associação. Conferir isso é exatamente o tema do tópico de
+[Dataloader e N+1](/docs/graphql-absinthe).
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer `import_types Absinthe.Type.Custom`.** Sem ele, o escalar `:date` (usado em `due_date`)
+  não existe e o schema nem compila. Importe os tipos custom no schema principal.
+- **O `enum` GraphQL fora de sincronia com o `Ecto.Enum`.** Os valores `:todo`, `:doing`, `:done`
+  precisam bater nos dois lados. Se você adicionar um status no schema `Task`, adicione também no
+  `enum :task_status` — senão a query devolve um valor que o GraphQL não conhece.
+- **Achar que o middleware sozinho protege o dado.** O `RequireAuth` garante que existe um usuário,
+  mas é o **contexto** (`get_project!(user, id)`, `list_projects(user)`) que escopa por dono. Não
+  confie só no middleware: as funções do `Projects` é que filtram por `user`.
+- **Subscription sem `Absinthe.Phoenix.Socket`.** Se o WebSocket não estiver configurado no
+  endpoint e o `{Absinthe.Subscription, ...}` não estiver na árvore de supervisão, a subscription
+  conecta mas nunca recebe push. Confira os dois.
+- **Publicar a tarefa sem a associação carregada.** Se o cliente pedir `comments` ou `user` no
+  payload da subscription, garanta que o Dataloader (ou um `Repo.preload`) consiga resolvê-los — o
+  valor publicado é uma struct `Task`, e os campos de associação ainda passam pelos resolvers.
+
+## 🧩 Desafios
+
+Estenda a fatia GraphQL do TaskFlow. Cada desafio reusa o contexto que você já tem.
+
+**1. 🟢 Subscription de comentários.** Adicione `:comment_added` ao `subscription do ... end`,
+com `arg :task_id` e tópico `"task:ID"`. Publique no resolver `add_comment/3` com
+`Absinthe.Subscription.publish(...)`. Assim o board pode reagir a comentários em tempo real, não só
+a tarefas.
+
+**2. 🟡 Mutation `create_project`.** Crie a mutation `:create_project` (com `arg :title` e
+`arg :description`) chamando `Projects.create_project(user, attrs)`, reusando o
+`transform_errors/1` para os erros. Teste criar um projeto sem título e confira o array `errors`.
+
+**3. 🟡 Filtrar tarefas por status.** Dê ao campo `:tasks` do `:project` um `arg :status` opcional.
+Use a função `query/2` do datasource (o segundo argumento, os `params` do Dataloader) para aplicar
+um `where` por status quando o argumento vier preenchido.
+
+**4. 🔴 Paginação de projetos.** Transforme a query `:projects` em uma _connection_ paginada (cursor
+ou offset), devolvendo `pageInfo` e `edges`. Compare a ergonomia com a paginação da API REST do
+mini-projeto do módulo de [Phoenix](/docs/phoenix-fundamentos): qual fica mais natural para o
+cliente?
+
+## 📎 Resumo
+
+- Abrimos uma **terceira porta** para o TaskFlow — uma API **GraphQL** com Absinthe — sem duplicar
+  domínio: os resolvers chamam **as mesmas** funções de `TaskFlow.Projects`.
+- O **schema** define os tipos `:project`, `:task`, `:user` e `:comment`; as associações usam
+  `resolve: dataloader(:repo)` para evitar **N+1**, com o datasource definido no próprio contexto.
+- As **queries** `:projects` e `:project(id)` e as **mutations** `:create_task`,
+  `:update_task_status` e `:add_comment` são escopadas pelo `current_user`, injetado por um **plug**
+  no context e exigido por um **middleware** `RequireAuth`.
+- Erros de validação viram erros GraphQL legíveis via `transform_errors/1` — o **mesmo** changeset
+  que valida LiveView e API REST.
+- A subscription **`:task_created`** reusa o `TaskFlow.PubSub` e a convenção de tópico
+  `"project:ID"`, integrando GraphQL ao mesmo barramento de tempo real do board.
+- A rota é um **forward** para `Absinthe.Plug` em `/api/graphql`, com **GraphiQL** disponível em dev.
+
+## ➡️ Próximos passos
+
+A API está completa nas três portas (LiveView, REST e GraphQL), mas algumas tarefas não devem
+rodar dentro do ciclo de requisição: enviar e-mails, lembrar prazos, processar em segundo plano.
+No próximo capítulo entram os **jobs em background** com Oban — incluindo o lembrete diário de
+prazos que fecha o ciclo de notificações do TaskFlow.
+
+👉 [Jobs e notificações](./jobs-e-notificacoes)

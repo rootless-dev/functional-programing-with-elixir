@@ -1,0 +1,321 @@
+---
+sidebar_position: 3
+title: "Recursão"
+description: "Pensar recursivo no lugar de loops: caso base, caso recursivo e recursão sobre listas."
+---
+
+# Recursão
+
+Em Elixir não existe `for` que muta um contador, nem `while` que repete até uma variável
+mudar. Como os dados são **imutáveis**, a ferramenta de repetição é outra: a **recursão**.
+Ela parece estranha no começo, mas tem uma estrutura simples e previsível. Quando o padrão
+"clicar", você vai escrever loops sem nunca mais sentir falta do `for`.
+
+## 🎯 O que você vai aprender
+
+- Por que **recursão substitui os loops** imperativos no mundo funcional.
+- A anatomia de toda função recursiva: **caso base** + **caso recursivo**.
+- Como recorrer sobre listas com o padrão `[head | tail]`.
+- A implementar do zero três clássicos: **somar**, **contar** e um **map manual**.
+
+## 📖 Por que recursão no lugar de `for`/`while`
+
+Um loop imperativo funciona modificando uma variável a cada volta:
+
+```java
+// Java — somar uma lista mutando um acumulador
+int total = 0;
+for (int n : numeros) {
+    total += n; // `total` MUDA a cada iteração
+}
+```
+
+Em Elixir, `total` não pode mudar depois de criado. Então, em vez de **modificar** um
+acumulador, descrevemos o problema em termos de si mesmo: a soma de uma lista é o primeiro
+elemento **mais** a soma do resto da lista. Esse "o resto da lista" é a chamada recursiva.
+
+A ideia central é sempre a mesma: **quebrar o problema em uma versão menor dele mesmo**, até
+chegar num caso tão pequeno que a resposta é óbvia.
+
+:::tip[Vindo de POO]
+No loop `for` acima, a repetição vem de **mutar** a variável `total` a cada passo. Na
+recursão, nada é mutado: cada chamada recebe **novos valores** (a lista menor, um acumulador
+novo) e devolve um **novo resultado**. O loop não está num comando de repetição, está na
+**função chamando a si mesma** com argumentos diferentes. Mesmo objetivo, mecânica oposta.
+:::
+
+## 📖 A anatomia: caso base e caso recursivo
+
+Toda função recursiva tem **duas partes**:
+
+- **Caso base:** a situação mais simples possível, em que a resposta é direta e **não há
+  mais chamada recursiva**. É o que faz a recursão **parar**.
+- **Caso recursivo:** resolve um pedaço do problema e delega o **resto** para uma nova
+  chamada, com uma entrada **menor** (mais perto do caso base).
+
+Em Elixir, escrevemos cada caso como uma **cláusula** da função, usando pattern matching na
+cabeça. Veja a soma de uma lista:
+
+```elixir
+defmodule Soma do
+  # Caso base: a soma de uma lista vazia é 0.
+  def total([]), do: 0
+
+  # Caso recursivo: a cabeça MAIS a soma do resto.
+  def total([head | tail]), do: head + total(tail)
+end
+```
+
+Repare como o padrão `[head | tail]` (que você viu em Pattern Matching) separa o primeiro
+elemento do restante. A cada chamada, `tail` é **menor** que a lista original — até virar
+`[]`, quando a cláusula do caso base assume e a recursão para.
+
+Para entender, vale "desenrolar" mentalmente a chamada `Soma.total([1, 2, 3])`:
+
+```text
+total([1, 2, 3])
+= 1 + total([2, 3])
+= 1 + (2 + total([3]))
+= 1 + (2 + (3 + total([])))
+= 1 + (2 + (3 + 0))
+= 6
+```
+
+A lista encolhe de `[1, 2, 3]` até `[]`. Sem o caso base `total([])`, ela nunca pararia.
+
+## 📖 Contar elementos
+
+A receita é a mesma; só muda **o que** fazemos com a cabeça. Para somar, usamos o valor da
+cabeça. Para contar, a cabeça vale `1` (não importa o conteúdo), então a ignoramos com `_`:
+
+```elixir
+defmodule Contador do
+  # Caso base: lista vazia tem 0 elementos.
+  def contar([]), do: 0
+
+  # Caso recursivo: 1 (pela cabeça) MAIS a contagem do resto.
+  def contar([_head | tail]), do: 1 + contar(tail)
+end
+```
+
+```elixir
+Contador.contar([:a, :b, :c]) # => 3
+```
+
+Esse é, essencialmente, o algoritmo por trás de `length/1`, que o próprio Elixir oferece
+pronto. Reimplementá-lo aqui serve para **enxergar a mecânica**.
+
+## 📖 Um `map` manual: aplicar uma função a cada elemento
+
+Os dois exemplos acima devolvem um número. E se quisermos devolver uma **lista nova**, com
+cada elemento transformado? Esse é o trabalho de um `map`. Vamos construí-lo do zero:
+
+```elixir
+defmodule MeuMap do
+  # Caso base: mapear uma lista vazia devolve uma lista vazia.
+  def map([], _funcao), do: []
+
+  # Caso recursivo: aplica a função na cabeça e PREPENDE
+  # ao resultado de mapear o resto.
+  def map([head | tail], funcao) do
+    [funcao.(head) | map(tail, funcao)]
+  end
+end
+```
+
+```elixir
+MeuMap.map([1, 2, 3], fn x -> x * 10 end) # => [10, 20, 30]
+```
+
+Três detalhes que valem ouro:
+
+- No caso base usamos `_funcao` (com `_`) porque, para a lista vazia, a função **não é
+  usada** — o underscore documenta isso e evita um aviso do compilador.
+- `funcao.(head)` chama a função anônima recebida. Esse ponto antes do parêntese é como se
+  invoca funções anônimas em Elixir.
+- O `[transformado | resto]` **constrói** uma lista nova, prependendo o elemento
+  transformado ao resultado da chamada recursiva. Construir prependendo (`[x | ...]`) é
+  barato; é o jeito natural de montar listas no funcional.
+
+Esse `MeuMap.map/2` é uma versão simplificada do `Enum.map/2` da biblioteca padrão — que,
+no dia a dia, é o que você vai realmente usar.
+
+## 🧪 Experimente no IEx
+
+Cole os módulos no IEx (ou rode com `iex` carregando um arquivo) e teste linha por linha:
+
+```elixir
+# Defina o módulo Soma colando-o no IEx primeiro, depois:
+iex> Soma.total([10, 20, 30])
+60
+
+iex> Soma.total([])
+0
+
+iex> Contador.contar([:a, :b, :c])
+3
+
+# Compare com a função pronta da linguagem:
+iex> length([:a, :b, :c])
+3
+
+iex> MeuMap.map([1, 2, 3], fn x -> x * 10 end)
+[10, 20, 30]
+
+# A função passada pode ser qualquer transformação:
+iex> MeuMap.map(["ana", "bia"], fn nome -> String.upcase(nome) end)
+["ANA", "BIA"]
+```
+
+Experimente também **desenrolar** uma chamada na cabeça antes de rodar, como fizemos acima.
+Prever o resultado e depois conferir é a melhor forma de internalizar a recursão.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer o caso base → loop infinito.** Se você escreve só
+  `def total([head | tail]), do: head + total(tail)` sem a cláusula `total([])`, a recursão
+  nunca encontra onde parar. Em algum ponto a lista fica `[]`, **nenhuma** cláusula casa, e
+  você toma um `FunctionClauseError` (ou, em outras formas de recursão, a função roda para
+  sempre). Sempre comece pelo caso base.
+- **Ordem das cláusulas importa.** O Elixir testa as cláusulas **de cima para baixo** e usa
+  a primeira que casar. O caso base (mais específico, como `[]`) deve vir **antes** do caso
+  recursivo (`[head | tail]`, mais genérico). Inverter a ordem pode fazer o caso base nunca
+  ser alcançado.
+- **Não reduzir o problema.** Se o caso recursivo chama a si mesmo com a **mesma** entrada
+  (em vez de uma menor, como `tail`), nunca se chega ao caso base. A cada passo a entrada
+  precisa ficar **mais perto** do caso base.
+- **Confundir `[head | tail]` com `[head, tail]`.** O primeiro separa cabeça do **resto da
+  lista**; o segundo é uma lista de **exatamente dois** elementos. Recursão sobre listas usa
+  a barra `|`.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Implemente `Produto.multiplicar/1` que devolve o **produto** (multiplicação) de
+todos os números de uma lista. Dica: qual é o resultado para a lista vazia, de modo que
+multiplicar por ele não mude nada? Teste com `[2, 3, 4]` (deve dar `24`).
+
+**2. 🟢** Implemente `Tamanho.medir/1` que conta os elementos de uma lista — sua própria
+versão de `length/1`. Teste com `[:x, :y, :z, :w]` (deve dar `4`).
+
+**3. 🟡** Implemente `Inverte.inverter/1`, que devolve a lista **na ordem inversa**. Dica:
+use uma função auxiliar com um **acumulador** que começa em `[]`, e vá prependendo cada
+cabeça nele. Teste com `[1, 2, 3, 4]` (deve dar `[4, 3, 2, 1]`).
+
+**4. 🟡** Implemente `Pares.contar_pares/1`, que conta **quantos números pares** existem na
+lista. Dica: use uma _guard_ `when rem(head, 2) == 0` para distinguir os casos. Teste com
+`[1, 2, 3, 4, 6]` (deve dar `3`).
+
+**5. 🔴** Implemente `MeuFilter.filtrar/2`, que recebe uma lista e uma função, e devolve uma
+**nova lista** só com os elementos para os quais a função devolve `true` (uma versão manual
+de `Enum.filter/2`). Teste mantendo só os pares de `[1, 2, 3, 4, 5, 6]`
+(deve dar `[2, 4, 6]`).
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Produto do
+  # O produto de uma lista vazia é 1 (o elemento neutro da multiplicação).
+  def multiplicar([]), do: 1
+  def multiplicar([head | tail]), do: head * multiplicar(tail)
+end
+
+Produto.multiplicar([2, 3, 4]) # => 24
+```
+
+**2.**
+
+```elixir
+defmodule Tamanho do
+  def medir([]), do: 0
+  def medir([_head | tail]), do: 1 + medir(tail)
+end
+
+Tamanho.medir([:x, :y, :z, :w]) # => 4
+```
+
+**3.**
+
+```elixir
+defmodule Inverte do
+  # Função pública: inicia o acumulador como lista vazia.
+  def inverter(lista), do: inverter(lista, [])
+
+  # Caso base: sem mais elementos, o acumulado já está invertido.
+  defp inverter([], acc), do: acc
+
+  # Caso recursivo: prepende a cabeça no acumulador.
+  # A cabeça de hoje vira o fim depois — por isso a ordem inverte.
+  defp inverter([head | tail], acc), do: inverter(tail, [head | acc])
+end
+
+Inverte.inverter([1, 2, 3, 4]) # => [4, 3, 2, 1]
+```
+
+**4.**
+
+```elixir
+defmodule Pares do
+  def contar_pares([]), do: 0
+
+  # Se a cabeça é par, conta 1 e segue.
+  def contar_pares([head | tail]) when rem(head, 2) == 0 do
+    1 + contar_pares(tail)
+  end
+
+  # Caso contrário (ímpar), ignora a cabeça e segue.
+  def contar_pares([_head | tail]), do: contar_pares(tail)
+end
+
+Pares.contar_pares([1, 2, 3, 4, 6]) # => 3
+```
+
+**5.**
+
+```elixir
+defmodule MeuFilter do
+  def filtrar([], _funcao), do: []
+
+  def filtrar([head | tail], funcao) do
+    if funcao.(head) do
+      # Mantém a cabeça: prepende ao resultado do resto.
+      [head | filtrar(tail, funcao)]
+    else
+      # Descarta a cabeça: só o resto.
+      filtrar(tail, funcao)
+    end
+  end
+end
+
+MeuFilter.filtrar([1, 2, 3, 4, 5, 6], fn x -> rem(x, 2) == 0 end)
+# => [2, 4, 6]
+```
+
+</details>
+
+## 📌 Resumo
+
+- Sem variáveis mutáveis, a repetição em Elixir é feita com **recursão**, não com
+  `for`/`while`.
+- Toda função recursiva tem um **caso base** (onde a resposta é direta e a recursão para) e
+  um **caso recursivo** (resolve um pedaço e delega o resto a uma entrada **menor**).
+- Recursão sobre listas usa o padrão `[head | tail]`: a cada chamada, a cauda encolhe até
+  chegar a `[]`.
+- A mesma receita resolve **somar**, **contar** e **mapear** — muda só o que fazemos com a
+  cabeça e como combinamos com o resultado do resto.
+- **Esquecer o caso base** ou **não reduzir a entrada** leva a loops infinitos; a **ordem
+  das cláusulas** (específica antes da genérica) também importa.
+
+## ➡️ Próximos passos
+
+Você deve ter notado que `Soma.total/1` vai empilhando `1 + (2 + (3 + ...))` antes de somar
+de verdade — para listas enormes isso pode crescer demais. Existe uma forma de recursão que
+resolve isso, mantendo o uso de memória constante.
+
+👉 [Recursão de cauda](./recursao-de-cauda)

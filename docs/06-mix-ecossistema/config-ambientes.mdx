@@ -1,0 +1,525 @@
+---
+sidebar_position: 4
+title: "Configuração e ambientes"
+description: "config.exs vs runtime.exs, os ambientes dev/test/prod e como ler configuração e variáveis de ambiente."
+---
+
+# Configuração e ambientes
+
+Todo projeto de verdade precisa rodar de jeitos diferentes em situações diferentes: um banco
+de dados local no seu computador, outro no servidor de produção; logs verbosos enquanto você
+desenvolve, enxutos quando está no ar. E, claro, **segredos** (senhas, chaves de API) que
+**não** podem ir parar no repositório. O Mix resolve tudo isso com um sistema de
+**ambientes** e dois arquivos de configuração. Vamos entender cada peça.
+
+## 🎯 O que você vai aprender
+
+- O que são os **ambientes** do Mix (`:dev`, `:test`, `:prod`) e como o código sabe em qual está rodando com `Mix.env/0`.
+- A diferença **crucial** entre `config/config.exs` (avaliado em **tempo de compilação**) e `config/runtime.exs` (avaliado **ao iniciar** o sistema).
+- Como **ler** configuração com `Application.get_env/3` e por que **evitar** `Application.put_env/3` em runtime.
+- Como ler **variáveis de ambiente** com `System.get_env/2` e `System.fetch_env!/1`.
+- A boa prática de manter **segredos fora do código**, lidos em `runtime.exs`.
+
+## 📖 Os três ambientes do Mix
+
+Quando você roda comandos `mix`, está sempre dentro de um **ambiente**. Por padrão existem três:
+
+- **`:dev`** — o padrão. É o que você usa ao rodar `iex -S mix` ou `mix run` no dia a dia.
+- **`:test`** — ativado automaticamente quando você roda `mix test`.
+- **`:prod`** — o ambiente de produção, usado para gerar o build que vai para o ar.
+
+O ambiente atual fica disponível em `Mix.env/0`, que devolve um átomo:
+
+```elixir
+Mix.env() # => :dev
+```
+
+Você troca de ambiente pela variável de ambiente `MIX_ENV` na linha de comando:
+
+```bash
+# Roda em :dev (padrão)
+mix run
+
+# Roda explicitamente em :prod
+MIX_ENV=prod mix run
+
+# mix test já força :test sozinho
+mix test
+```
+
+Os ambientes deixam você **separar comportamentos**: usar um banco de teste descartável em
+`:test`, ligar ferramentas de depuração só em `:dev`, otimizar e silenciar logs em `:prod`.
+
+:::warning
+`Mix.env/0` **só existe durante a compilação e em tarefas Mix**. Em um sistema já compilado e
+empacotado (um _release_ de produção), o Mix não está presente, então chamar `Mix.env/0` em
+código de runtime **quebra**. Use `Mix.env/0` apenas dentro de `config/config.exs` ou de
+tarefas `mix`. Para o código da sua aplicação saber "onde está", leia uma **configuração**
+(que veremos a seguir), não o `Mix.env/0`.
+:::
+
+## 📖 `config/config.exs`: configuração de tempo de compilação
+
+Quando você cria um projeto com `mix new meu_app`, o Mix gera (ou você adiciona) a pasta
+`config/`. O arquivo principal é o `config/config.exs`. Ele é lido e avaliado **durante a
+compilação** do projeto.
+
+Dentro dele você usa a macro `config/2` (ou `config/3`) do módulo `Config`:
+
+```elixir
+# config/config.exs
+import Config
+
+# config/3: aplicação :meu_app, chave :porta, valor 4000
+config :meu_app, :porta, 4000
+
+# config/2 com uma lista de palavras-chave de opções
+config :meu_app,
+  nome: "Loja do Zé",
+  itens_por_pagina: 20
+```
+
+Como o `config.exs` roda no momento da compilação, ele é o lugar certo para valores que **não
+mudam** entre execuções: nomes, limites, listas fixas, opções de bibliotecas. Para reagir ao
+ambiente, você pode usar `Mix.env/0` aqui (lembre: aqui o Mix existe):
+
+```elixir
+# config/config.exs
+import Config
+
+config :meu_app,
+  pool_size: if(config_env() == :prod, do: 20, else: 5)
+```
+
+:::note
+Dentro de arquivos de config, a forma idiomática de descobrir o ambiente é `config_env/0`
+(importada junto com `import Config`), e não `Mix.env/0`. As duas devolvem o mesmo átomo no
+`config.exs`, mas `config_env/0` também funciona no `runtime.exs`, onde o Mix já não existe.
+:::
+
+### Configuração por ambiente com `import_config`
+
+Um padrão muito comum é ter um arquivo por ambiente — `dev.exs`, `test.exs`, `prod.exs` — e
+puxá-los no final do `config.exs` conforme o ambiente atual:
+
+```elixir
+# config/config.exs
+import Config
+
+config :meu_app,
+  itens_por_pagina: 20
+
+# Puxa o arquivo do ambiente atual: dev.exs, test.exs ou prod.exs
+import_config "#{config_env()}.exs"
+```
+
+```elixir
+# config/dev.exs
+import Config
+
+config :meu_app, :log_level, :debug
+```
+
+```elixir
+# config/test.exs
+import Config
+
+config :meu_app, :log_level, :warning
+config :meu_app, :banco, "meu_app_test"
+```
+
+Assim, cada ambiente sobrescreve só o que precisa, sem repetir o resto. O `import_config`
+**mescla** as configurações: o que vem depois vence sobre as chaves iguais.
+
+## 📖 `config/runtime.exs`: configuração ao iniciar o sistema
+
+Aqui está a peça que faz diferença em produção. O `config/config.exs` é avaliado na
+**compilação** — ou seja, os valores ficam "congelados" dentro do binário compilado. Isso é
+um problema para duas coisas:
+
+1. **Segredos** (senhas, tokens): se eles estivessem no `config.exs`, ficariam embutidos no
+   código compilado e, pior, provavelmente commitados no Git.
+2. **Valores que só se conhecem no servidor**: a URL do banco de produção, a porta que o
+   sistema operacional forneceu — coisas que mudam de máquina para máquina.
+
+A solução é o `config/runtime.exs`. Ele é avaliado **toda vez que o sistema inicia**, já no
+servidor, **depois** da compilação. É o lugar certo para ler **variáveis de ambiente**:
+
+```elixir
+# config/runtime.exs
+import Config
+
+# Só configuramos o banco de produção em :prod
+if config_env() == :prod do
+  database_url =
+    System.get_env("DATABASE_URL") ||
+      raise """
+      A variável de ambiente DATABASE_URL não foi definida.
+      Exemplo: ecto://USUARIO:SENHA@HOST/BANCO
+      """
+
+  config :meu_app, MeuApp.Repo,
+    url: database_url,
+    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10")
+
+  config :meu_app, :secret_key, System.fetch_env!("SECRET_KEY")
+end
+```
+
+Repare na lógica: o valor real **só existe na hora de iniciar**, lido do ambiente do
+servidor. Nada de segredo no código, nada de segredo no repositório.
+
+:::tip[Vindo de POO]
+Se você vem de Spring (Java), conhece `application.properties` / `application.yml` e os
+**profiles** (`application-dev.properties`, `application-prod.properties`). Em .NET é o
+`appsettings.json` com `appsettings.Development.json` e o ambiente `ASPNETCORE_ENVIRONMENT`.
+
+O mapa mental é quase direto:
+
+- **profiles / ambientes** ↔ `:dev`, `:test`, `:prod` (`MIX_ENV`).
+- **`appsettings.json` base** ↔ `config/config.exs`.
+- **`appsettings.{Ambiente}.json`** ↔ `config/dev.exs`, `test.exs`, `prod.exs` via `import_config`.
+- **substituição por variáveis de ambiente em produção** ↔ `config/runtime.exs` lendo `System.get_env/2`.
+
+A diferença de fundo: o `config.exs` é avaliado em **tempo de compilação** (código Elixir de
+verdade rodando, não só leitura de chave/valor), enquanto o `runtime.exs` roda **na
+inicialização**. Pense no `runtime.exs` como o "perfil de produção que lê variáveis de
+ambiente" — é exatamente onde os segredos entram.
+:::
+
+## 📖 Lendo a configuração no seu código: `Application.get_env/3`
+
+Toda essa configuração vai parar em um "armazém" por aplicação. Dentro do seu código, você lê
+de lá com `Application.get_env/3`:
+
+```elixir
+defmodule MeuApp.Paginacao do
+  def itens_por_pagina do
+    # Application.get_env(app, chave, valor_padrao)
+    Application.get_env(:meu_app, :itens_por_pagina, 10)
+  end
+end
+```
+
+O **terceiro argumento é o valor padrão**, usado quando a chave não foi configurada. É uma
+boa prática sempre fornecer um padrão sensato para o seu código não quebrar se alguém
+esquecer de configurar.
+
+Quando você usou `config/3` com um valor que é uma lista de palavras-chave (como fizemos com `MeuApp.Repo`),
+`get_env` devolve essa lista de palavras-chave e você pega o que quer com `Keyword.get/3`:
+
+```elixir
+config = Application.get_env(:meu_app, MeuApp.Repo, [])
+Keyword.get(config, :pool_size, 10) # => 10 (ou o valor configurado)
+```
+
+### Por que evitar `Application.put_env/3` em runtime
+
+Existe a função simétrica `Application.put_env/3`, que **escreve** uma configuração em tempo
+de execução. Evite usá-la no fluxo normal da sua aplicação. Dois motivos:
+
+- A configuração de aplicação é um **estado global mutável** compartilhado por todos os
+  processos. Mexer nele em runtime cria dependências escondidas e dificulta testes (um teste
+  pode "vazar" estado para outro).
+- Configuração deveria ser **definida em um só lugar** (os arquivos de config) e **lida** pelo
+  resto do código. Espalhar `put_env` pelo código transforma "configuração" em algo que muda
+  de forma imprevisível.
+
+Se um valor precisa mudar durante a execução, ele provavelmente não é "configuração" — é
+**estado**, e o lugar dele é dentro de um processo (um `Agent`, um `GenServer`) ou passado
+como argumento. O `put_env` tem usos legítimos (sobretudo em testes, com cuidado), mas como
+regra: **configure nos arquivos, leia com `get_env`**.
+
+## 📖 Variáveis de ambiente: `System.get_env/2` e `System.fetch_env!/1`
+
+Variáveis de ambiente são a ponte entre o seu sistema e o mundo externo (o servidor, o
+orquestrador, o `.env` local). Há duas formas principais de lê-las:
+
+```elixir
+# get_env/1 -> devolve a string ou nil se não existir
+System.get_env("PORT")             # => "4000" ou nil
+
+# get_env/2 -> com valor padrão quando não existe
+System.get_env("PORT", "4000")    # => "4000"
+
+# fetch_env!/1 -> devolve a string OU explode se não existir
+System.fetch_env!("SECRET_KEY")    # => "abc123..." ou levanta erro
+```
+
+A escolha entre `get_env` e `fetch_env!` comunica a sua intenção:
+
+- Use **`get_env/2`** (com padrão) quando a variável é **opcional** e há um valor razoável caso
+  ela falte.
+- Use **`fetch_env!/1`** quando a variável é **obrigatória** — você prefere que o sistema
+  **falhe ao iniciar**, com uma mensagem clara, a subir sem um segredo essencial.
+
+Lembre que variáveis de ambiente são **sempre strings**. Se você precisa de um número, faça a
+conversão explícita:
+
+```elixir
+porta = String.to_integer(System.get_env("PORT", "4000"))
+```
+
+## 🧪 Experimente no IEx
+
+Crie um projeto novo e brinque com a configuração. No terminal:
+
+```bash
+mix new config_demo
+cd config_demo
+```
+
+Adicione uma configuração simples em `config/config.exs` (crie a pasta/arquivo se não
+existir):
+
+```elixir
+# config/config.exs
+import Config
+
+config :config_demo,
+  saudacao: "Olá do config!",
+  itens_por_pagina: 20
+```
+
+:::note
+**Dois lembretes do fluxo de config.** Primeiro: o `mix new` **não** cria a pasta `config/`,
+então provavelmente você vai precisar criá-la na mão (`mkdir config`) antes de salvar o
+arquivo. O Mix carrega `config/config.exs` por convenção, mas só se o arquivo **existir** nesse
+caminho. Segundo: como o `config.exs` é avaliado em **tempo de compilação**, ao editá-lo com o
+IEx aberto você precisa **recompilar** para o novo valor valer — rode `recompile()` no próprio
+IEx, ou saia e reabra com `iex -S mix`. Sem isso, o `Application.get_env/2` ainda devolve o
+valor antigo.
+:::
+
+Agora abra o IEx **dentro do projeto** com `iex -S mix` e experimente:
+
+```elixir
+# 1. Em qual ambiente estamos?
+iex> Mix.env()
+:dev
+
+# 2. Lendo a configuração que definimos
+iex> Application.get_env(:config_demo, :saudacao)
+"Olá do config!"
+
+iex> Application.get_env(:config_demo, :itens_por_pagina)
+20
+
+# 3. Chave inexistente devolve o padrão (3º argumento)
+iex> Application.get_env(:config_demo, :inexistente, :padrao)
+:padrao
+
+# 4. Sem padrão, chave inexistente devolve nil
+iex> Application.get_env(:config_demo, :inexistente)
+nil
+
+# 5. Variáveis de ambiente (estas são strings!)
+iex> System.get_env("HOME")
+"/Users/voce"
+
+iex> System.get_env("NAO_EXISTE_ESSA_VAR")
+nil
+
+iex> System.get_env("NAO_EXISTE_ESSA_VAR", "valor padrao")
+"valor padrao"
+
+# 6. fetch_env! explode quando a variável é obrigatória e falta
+iex> System.fetch_env!("NAO_EXISTE_ESSA_VAR")
+** (System.EnvError) could not fetch environment variable "NAO_EXISTE_ESSA_VAR" because it is not set
+```
+
+Para ver uma variável que **você** definiu, saia do IEx, exporte-a e reabra:
+
+```bash
+SECRET_KEY=abc123 iex -S mix
+```
+
+```elixir
+iex> System.fetch_env!("SECRET_KEY")
+"abc123"
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Colocar segredo em `config/config.exs` (tempo de compilação).** Este é o erro mais grave.
+
+```elixir
+# config/config.exs  ❌ NÃO FAÇA ISSO
+config :meu_app, :secret_key, "minha-senha-super-secreta"
+```
+
+O valor fica **embutido no binário compilado** e quase sempre acaba **commitado no Git**, de
+onde nunca mais sai do histórico. Segredos devem ser lidos de **variáveis de ambiente** no
+`config/runtime.exs`:
+
+```elixir
+# config/runtime.exs  ✅
+config :meu_app, :secret_key, System.fetch_env!("SECRET_KEY")
+```
+:::
+
+Outros tropeços frequentes:
+
+- **Esperar que `config.exs` reaja a mudanças em runtime.** Os valores do `config.exs` são
+  fixados na **compilação**. Se você mudar o arquivo, precisa **recompilar** (`mix compile`).
+  Para algo que muda por máquina/execução, use o `runtime.exs`.
+- **Chamar `Mix.env/0` no código da aplicação.** Funciona no `iex -S mix`, mas **quebra em um
+  release de produção**, onde o Mix não existe. Use `config_env/0` nos arquivos de config, ou
+  leia uma configuração no código.
+- **Esquecer que variáveis de ambiente são strings.** `System.get_env("PORT")` devolve
+  `"4000"`, não `4000`. Converta com `String.to_integer/1` quando precisar de número.
+- **Usar a config errada por ambiente.** Rodar uma tarefa de migração sem `MIX_ENV=prod`
+  aplica em `:dev` por engano. Em produção, **sempre** seja explícito: `MIX_ENV=prod mix ...`.
+- **Confiar em `Application.put_env/3` para "config dinâmica".** Isso vira estado global
+  imprevisível e atrapalha os testes. Prefira ler com `get_env` e, se for estado mesmo,
+  guarde em um processo.
+
+## ✏️ Exercícios
+
+Para os exercícios que mexem em arquivos, crie um projeto com `mix new config_lab` e trabalhe
+dentro dele. Teste no IEx (`iex -S mix`) antes de abrir a solução.
+
+**1. 🟢** Em `config/config.exs`, configure a aplicação `:config_lab` com a chave
+`:nome_do_app` valendo `"Laboratório"`. Depois leia esse valor no IEx com
+`Application.get_env/2` e confirme que devolve `"Laboratório"`.
+
+**2. 🟢** Ainda no IEx, leia a chave `:idioma` da aplicação `:config_lab` — que **não** foi
+configurada — usando `Application.get_env/3` com o valor padrão `"pt-BR"`. Confirme que o
+retorno é `"pt-BR"`.
+
+**3. 🟡** Escreva uma função `MeuApp.Config.porta/0` que leia a variável de ambiente `"PORT"`
+com `System.get_env/2`, usando `"4000"` como padrão, e devolva o resultado **como inteiro**.
+Mostre o que a função retorna quando `PORT` não está definida e quando está definida como
+`"8080"`.
+
+**4. 🟡** No `config/runtime.exs`, escreva um trecho que, **apenas em `:prod`**, leia a
+variável obrigatória `"API_TOKEN"` com `System.fetch_env!/1` e a coloque em
+`config :config_lab, :api_token, ...`. Explique, em uma frase, por que `fetch_env!` é melhor
+que `get_env` aqui.
+
+**5. 🔴** Crie os arquivos `config/dev.exs` e `config/prod.exs`. Em cada um, configure
+`config :config_lab, :log_level` com `:debug` (dev) e `:info` (prod). No `config/config.exs`,
+use `import_config "#{config_env()}.exs"` para carregar o arquivo do ambiente atual. Depois,
+sem rodar, **preveja** o valor de `Application.get_env(:config_lab, :log_level)` quando o app
+é compilado com `MIX_ENV=dev` e com `MIX_ENV=prod`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+# config/config.exs
+import Config
+
+config :config_lab, :nome_do_app, "Laboratório"
+```
+
+```elixir
+# no IEx (iex -S mix)
+Application.get_env(:config_lab, :nome_do_app) # => "Laboratório"
+```
+
+**2.**
+
+```elixir
+Application.get_env(:config_lab, :idioma, "pt-BR") # => "pt-BR"
+```
+
+Como `:idioma` nunca foi configurada, o `get_env/3` cai no terceiro argumento (o padrão).
+
+**3.**
+
+```elixir
+defmodule MeuApp.Config do
+  def porta do
+    "PORT"
+    |> System.get_env("4000")
+    |> String.to_integer()
+  end
+end
+
+# Sem PORT definida:
+MeuApp.Config.porta() # => 4000
+
+# Com PORT=8080 (ex.: PORT=8080 iex -S mix):
+MeuApp.Config.porta() # => 8080
+```
+
+Lembre que `System.get_env` devolve uma **string**; por isso o `String.to_integer/1` no fim.
+
+**4.**
+
+```elixir
+# config/runtime.exs
+import Config
+
+if config_env() == :prod do
+  config :config_lab, :api_token, System.fetch_env!("API_TOKEN")
+end
+```
+
+`fetch_env!/1` é melhor aqui porque o token é **obrigatório**: se ele faltar, queremos que o
+sistema **falhe ao iniciar** com uma mensagem clara, em vez de subir com `nil` e quebrar de
+forma confusa mais tarde.
+
+**5.**
+
+```elixir
+# config/dev.exs
+import Config
+config :config_lab, :log_level, :debug
+```
+
+```elixir
+# config/prod.exs
+import Config
+config :config_lab, :log_level, :info
+```
+
+```elixir
+# config/config.exs
+import Config
+
+import_config "#{config_env()}.exs"
+```
+
+Previsão:
+
+```elixir
+# Compilado com MIX_ENV=dev
+Application.get_env(:config_lab, :log_level) # => :debug
+
+# Compilado com MIX_ENV=prod
+Application.get_env(:config_lab, :log_level) # => :info
+```
+
+O `import_config "#{config_env()}.exs"` monta o nome do arquivo a partir do ambiente atual:
+em `:dev` ele puxa `dev.exs` (`:debug`); em `:prod`, `prod.exs` (`:info`).
+
+</details>
+
+## 📎 Resumo
+
+- O Mix tem três **ambientes**: `:dev` (padrão), `:test` (`mix test`) e `:prod`, controlados
+  pela variável `MIX_ENV`. O ambiente atual é `Mix.env/0` — **válido só durante compilação e
+  tarefas Mix**.
+- **`config/config.exs`** é avaliado em **tempo de compilação**: bom para valores fixos. Use
+  `config_env/0` e `import_config` para variar por ambiente.
+- **`config/runtime.exs`** é avaliado **ao iniciar o sistema**: o lugar certo para **segredos**
+  e valores que dependem do servidor, lidos de variáveis de ambiente.
+- Leia configuração com **`Application.get_env/3`** (sempre com um padrão sensato). **Evite**
+  `Application.put_env/3` em runtime — config é estado global; se algo muda, é estado, não config.
+- Leia variáveis de ambiente com **`System.get_env/2`** (opcional, com padrão) ou
+  **`System.fetch_env!/1`** (obrigatória, falha cedo se faltar). Elas são **sempre strings**.
+- Regra de ouro: **segredos nunca no código nem no Git** — sempre via variáveis de ambiente no
+  `runtime.exs`.
+
+## ➡️ Próximos passos
+
+Com a aplicação configurada e seus segredos seguros, falta deixar o código **bem documentado**
+para você e para quem mais for usá-lo. Na próxima lição vamos gerar documentação navegável
+diretamente do código com o ExDoc.
+
+👉 [Documentação com ExDoc](./documentacao-exdoc)

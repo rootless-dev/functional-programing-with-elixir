@@ -1,0 +1,489 @@
+---
+sidebar_position: 5
+title: "Phoenix LiveDashboard"
+description: "Um painel em tempo real, embutido, para inspecionar métricas, processos e o sistema."
+---
+
+# Phoenix LiveDashboard
+
+Até agora você emitiu logs, definiu métricas com `Telemetry.Metrics` e exportou tudo para o
+Prometheus. Montar Prometheus e Grafana, porém, dá trabalho — e nem sempre você precisa de
+toda essa infraestrutura só para dar uma olhada rápida no que está acontecendo. O
+**Phoenix.LiveDashboard** resolve exatamente esse problema: é um painel completo, em **tempo
+real**, que já vem **embutido** na sua aplicação Phoenix. Sem banco de dados extra, sem
+serviço externo, sem agente. Você abre uma rota no navegador e enxerga processos, memória,
+requisições, queries do Ecto e as suas próprias métricas — tudo atualizado ao vivo.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Phoenix.LiveDashboard** e por que ele é a forma mais rápida de "ver" a sua app.
+- Como **adicioná-lo ao router** com `live_dashboard`, e como ele **já vem** em projetos novos.
+- Como **conectar as suas `Telemetry.Metrics`** para que apareçam na aba **Metrics**.
+- As **abas** mais úteis no dia a dia: **Home**, **Metrics**, **Processes**, **Ports** e **ETS**.
+- Por que **nunca** deixar o dashboard exposto sem **autenticação** — e como protegê-lo.
+
+## 📖 O que é o LiveDashboard
+
+O `Phoenix.LiveDashboard` é, ele próprio, uma aplicação **LiveView**. É por isso que ele
+consegue mostrar gráficos e tabelas que se atualizam sozinhas, em tempo real, sem você
+recarregar a página: o LiveView mantém uma conexão aberta com o servidor e empurra as
+mudanças para o navegador conforme elas acontecem.
+
+Ele lê informações que a **BEAM** (a máquina virtual do Elixir/Erlang) já expõe de graça —
+lista de processos, uso de memória, tabelas ETS, portas abertas — e as combina com os
+eventos de `:telemetry` que o Phoenix, o Ecto e o seu código emitem. Ou seja: ele não
+**adiciona** instrumentação, ele **visualiza** a que já existe. Quase todo o trabalho pesado
+de medição já foi feito por você nas lições anteriores; o dashboard só dá uma cara a isso.
+
+:::tip[Vindo de POO]
+Se você usou **Spring Boot**, o LiveDashboard é o primo do **Spring Boot Actuator** somado ao
+**Spring Boot Admin**: endpoints que expõem _health_, métricas, _beans_, _thread dumps_ e uso
+de memória, com um console web por cima. No mundo .NET, o paralelo é o **dotnet-counters** ou
+os _dashboards_ do **Application Insights** embutido.
+
+Duas diferenças valem a pena destacar. Primeira: o LiveDashboard mostra **processos da BEAM**
+— e há centenas de milhares deles, leves, isolados, cada um com sua própria _mailbox_ —, algo
+que não tem equivalente direto numa _thread dump_ da JVM. Segunda: como o Actuator, ele é
+**poderoso demais para ficar exposto** — você consegue ver estado interno, derrubar processos
+e inspecionar memória. Proteger o acesso é obrigatório, e voltaremos a isso.
+:::
+
+## 📖 Setup: ele já vem no projeto
+
+Se você gerou o projeto com um `mix phx.new` recente, **boa notícia**: o LiveDashboard já
+está instalado e configurado. A dependência já está no `mix.exs`:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:phoenix, "~> 1.8"},
+    {:phoenix_live_dashboard, "~> 0.8"},
+    {:telemetry_metrics, "~> 1.0"},
+    {:telemetry_poller, "~> 1.0"}
+    # ... demais dependências
+  ]
+end
+```
+
+A dependência `telemetry_poller` merece atenção: é ela que coleta, em intervalos regulares,
+**medidas do próprio sistema** (uso de memória, número de processos, _run queue_ do
+escalonador) e as publica como eventos `:telemetry`. Sem ela, a aba **Metrics** não teria os
+gráficos de saúde da VM.
+
+Se o seu projeto é mais antigo e **não** tem a dependência, adicione-a e rode `mix deps.get`:
+
+```bash
+mix deps.get
+```
+
+## 📖 Adicionando a rota no router
+
+O coração da configuração é uma única macro no seu router: `live_dashboard`. Em um projeto
+novo do Phoenix, ela já vem dentro de um bloco que só roda em **desenvolvimento**:
+
+```elixir
+# lib/meu_app_web/router.ex
+defmodule MeuAppWeb.Router do
+  use MeuAppWeb, :router
+
+  import Phoenix.LiveDashboard.Router
+
+  pipeline :browser do
+    plug :accepts, ["html"]
+    plug :fetch_session
+    plug :fetch_live_flash
+    plug :put_root_layout, html: {MeuAppWeb.Layouts, :root}
+    plug :protect_from_forgery
+    plug :put_secure_browser_headers
+  end
+
+  # Bloco que o phx.new já gera: só ativo fora de produção.
+  if Application.compile_env(:meu_app, :dev_routes) do
+    scope "/dev" do
+      pipe_through :browser
+
+      live_dashboard "/dashboard", metrics: MeuAppWeb.Telemetry
+    end
+  end
+end
+```
+
+Dois pontos importantes desse trecho:
+
+- **`import Phoenix.LiveDashboard.Router`** traz a macro `live_dashboard` para o router.
+- **`live_dashboard "/dashboard", metrics: MeuAppWeb.Telemetry`** monta o painel na rota
+  `/dev/dashboard` e diz a ele **onde** estão as suas métricas — o módulo `MeuAppWeb.Telemetry`,
+  que você criou na lição de Telemetry. É essa opção `metrics:` que faz a aba **Metrics**
+  funcionar.
+
+O `Application.compile_env(:meu_app, :dev_routes)` é uma **trava de segurança** gerada pelo
+próprio Phoenix: em `config/dev.exs` o valor é `true`, e em produção ele simplesmente não
+existe, então o bloco inteiro some do código compilado. É a forma mais simples de garantir
+que o dashboard **não vaze** sem querer. Já já discutimos o que fazer quando você de fato
+**quer** o dashboard em produção.
+
+Com isso, suba o servidor e acesse a rota:
+
+```bash
+mix phx.server
+# Abra http://localhost:4000/dev/dashboard
+```
+
+## 📖 Conectando as suas Telemetry.Metrics
+
+A aba **Metrics** não inventa métricas: ela renderiza, em gráficos ao vivo, exatamente as
+métricas que você declarou no seu módulo de Telemetry. Aquele mesmo módulo que alimenta o
+Prometheus alimenta também o dashboard — você define **uma vez** e os dois consomem. Eis um
+módulo `Telemetry` típico:
+
+```elixir
+# lib/meu_app_web/telemetry.ex
+defmodule MeuAppWeb.Telemetry do
+  use Supervisor
+  import Telemetry.Metrics
+
+  def start_link(arg) do
+    Supervisor.start_link(__MODULE__, arg, name: __MODULE__)
+  end
+
+  @impl true
+  def init(_arg) do
+    children = [
+      # Coleta medidas do sistema a cada 10s e publica como eventos :telemetry.
+      {:telemetry_poller, measurements: periodic_measurements(), period: 10_000}
+    ]
+
+    Supervisor.init(children, strategy: :one_for_one)
+  end
+
+  # É ESTA função que o LiveDashboard lê via `metrics: MeuAppWeb.Telemetry`.
+  def metrics do
+    [
+      # Métricas do endpoint Phoenix
+      summary("phoenix.endpoint.stop.duration",
+        unit: {:native, :millisecond}
+      ),
+      summary("phoenix.router_dispatch.stop.duration",
+        tags: [:route],
+        unit: {:native, :millisecond}
+      ),
+
+      # Métricas do Ecto (queries no banco)
+      summary("meu_app.repo.query.total_time",
+        unit: {:native, :millisecond},
+        description: "Tempo total da query (fila + execução + decode)"
+      ),
+
+      # Métricas da VM (vêm do telemetry_poller)
+      summary("vm.memory.total", unit: {:byte, :kilobyte}),
+      summary("vm.total_run_queue_lengths.total"),
+      summary("vm.total_run_queue_lengths.cpu"),
+
+      # Uma métrica de negócio sua
+      counter("meu_app.pedidos.criados.count",
+        tags: [:categoria]
+      )
+    ]
+  end
+
+  defp periodic_measurements do
+    [
+      # Exemplo: medir algo do seu domínio periodicamente.
+      # {MeuApp.Pedidos, :measure_fila, []}
+    ]
+  end
+end
+```
+
+Repare que a função pública chama-se **`metrics/0`**. O LiveDashboard chama essa função no
+módulo que você passou em `metrics:` e desenha um gráfico para cada item da lista. Não há nada
+de especial a fazer além de garantir que `metrics: MeuAppWeb.Telemetry` esteja no router. Toda
+métrica nova que você adicionar a essa lista aparece automaticamente no painel — e, de quebra,
+no Prometheus, se você o configurou na lição anterior.
+
+:::note
+Os gráficos da aba **Metrics** são calculados **a partir do momento em que você abre a
+página** e vivem só na memória do navegador. O LiveDashboard **não armazena histórico** — ele
+é um osciloscópio, não um gravador. Para guardar séries temporais e olhar para o passado
+("como estava a latência ontem às 3h?"), é para isso que servem o **Prometheus** e o
+**Grafana** da lição anterior. As duas ferramentas são complementares, não concorrentes.
+:::
+
+## 📖 As abas mais úteis
+
+O LiveDashboard tem várias abas. Vale conhecer as que você de fato vai usar.
+
+### Home
+
+A visão geral do **nó** (a instância da BEAM): versão do Elixir e do Erlang/OTP, tempo de
+_uptime_, uso de memória detalhado (processos, atoms, binários, ETS), número de processos e
+de portas em uso, e estatísticas do escalonador. É o primeiro lugar para responder "esse nó
+está saudável?".
+
+### Metrics
+
+Os gráficos ao vivo das suas `Telemetry.Metrics`, como vimos acima. Latência das rotas, tempo
+de query, contadores de negócio, saúde da VM — cada métrica vira um gráfico que pulsa em tempo
+real. É a aba que mais conversa com o trabalho que você fez nas lições anteriores.
+
+### Processes
+
+A lista de **todos** os processos vivos na BEAM, com PID, nome registrado, uso de memória, e —
+o campo de ouro para depurar — o tamanho da **_message queue_** (a caixa de mensagens). Um
+processo com a _mailbox_ crescendo sem parar é o sintoma clássico de um _GenServer_
+sobrecarregado, que recebe mensagens mais rápido do que consegue processar. Você consegue
+ordenar por qualquer coluna e clicar num processo para ver seu estado, _links_ e _stacktrace_.
+
+### Ports
+
+As **portas** abertas — o mecanismo da BEAM para falar com o mundo externo: sockets de rede,
+arquivos, processos do sistema operacional. Útil para investigar vazamento de conexões ou
+descobrir o que está segurando um recurso externo.
+
+### ETS
+
+As tabelas **ETS** (_Erlang Term Storage_) — as estruturas de armazenamento em memória que
+muitas bibliotecas usam por baixo dos panos (caches, o registro de processos, o próprio
+ecossistema Phoenix). Você vê o nome, o dono, o número de linhas e a memória de cada tabela —
+ótimo para caçar um cache que cresceu demais e está comendo memória.
+
+Há ainda abas para **Applications** (a árvore de aplicações OTP rodando), **Ecto Stats** (se
+você habilitar) e **Request Logger**, que mostra os logs das requisições ao vivo direto no
+painel.
+
+## 📖 Protegendo o acesso em produção
+
+Aqui está a parte que **não** é opcional. O LiveDashboard expõe o estado interno do seu
+sistema: você consegue ler memória, inspecionar o estado de processos e até **matar
+processos**. Deixá-lo acessível publicamente é entregar as chaves da sua aplicação. A trava
+`if Application.compile_env(...)` que vimos resolve o caso de desenvolvimento, mas e quando
+você **quer** o dashboard em produção?
+
+A forma idiomática é colocar um **plug de autenticação** no `pipe_through` da rota. O exemplo
+mais simples, para um time pequeno, é _Basic Auth_ com `Plug.BasicAuth`:
+
+```elixir
+# lib/meu_app_web/router.ex
+defmodule MeuAppWeb.Router do
+  use MeuAppWeb, :router
+
+  import Phoenix.LiveDashboard.Router
+
+  pipeline :admins_only do
+    plug :basic_auth
+  end
+
+  defp basic_auth(conn, _opts) do
+    username = System.fetch_env!("DASHBOARD_USER")
+    password = System.fetch_env!("DASHBOARD_PASSWORD")
+    Plug.BasicAuth.basic_auth(conn, username: username, password: password)
+  end
+
+  scope "/admin" do
+    pipe_through [:browser, :admins_only]
+
+    live_dashboard "/dashboard", metrics: MeuAppWeb.Telemetry
+  end
+end
+```
+
+Pontos a observar:
+
+- A senha **nunca** fica no código: ela vem de uma **variável de ambiente** lida em tempo de
+  execução com `System.fetch_env!/1`. (O `fetch_env!` explode na inicialização se a variável
+  faltar — melhor falhar cedo do que subir um dashboard com senha em branco.)
+- O `pipe_through [:browser, :admins_only]` aplica a autenticação **antes** de chegar ao
+  dashboard.
+- Para times maiores, troque o _Basic Auth_ pelo seu sistema de login real: um plug que
+  verifica a sessão e exige que o usuário tenha papel de administrador. O LiveDashboard ainda
+  oferece a opção `on_mount`, que roda um _hook_ de LiveView para checar a sessão também na
+  conexão WebSocket — porque proteger só o GET inicial não basta para um LiveView.
+
+A regra de ouro: **se a rota do dashboard responde sem pedir credenciais, ela está exposta**.
+Teste isso explicitamente antes de cada deploy.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Deixar o dashboard exposto sem autenticação é uma falha de segurança grave.** Qualquer pessoa
+que acerte a URL pode ler o estado da sua aplicação, ver dados sensíveis que passam pelos
+processos e até **derrubar processos** pelo painel. Nunca publique uma rota `live_dashboard`
+sem um plug de autenticação na frente — e, se for só para desenvolvimento, mantenha-a dentro
+do bloco `if Application.compile_env(:meu_app, :dev_routes)`.
+:::
+
+Outros tropeços frequentes:
+
+- **A aba Metrics aparece vazia.** Quase sempre é porque você esqueceu de passar
+  `metrics: MeuAppWeb.Telemetry` no `live_dashboard`, ou porque o módulo de Telemetry não tem
+  uma função `metrics/0`. Sem a opção `metrics:`, o painel sobe, mas a aba fica sem gráficos.
+- **Os gráficos da VM não aparecem.** Falta o `telemetry_poller` rodando como filho do seu
+  supervisor de Telemetry. Sem o _poller_, ninguém publica os eventos `vm.memory` e companhia,
+  então não há o que plotar.
+- **Esperar histórico no painel.** O LiveDashboard só mostra dados **a partir do momento em
+  que você abre a página**; ele não guarda o passado. Para histórico e alertas, use Prometheus
+  e Grafana.
+- **Esquecer o `import Phoenix.LiveDashboard.Router`.** Sem ele, a macro `live_dashboard` não
+  existe e a compilação falha com `undefined function live_dashboard/2`.
+- **Proteger só a rota HTTP e esquecer o WebSocket.** Como o dashboard é um LiveView, um
+  atacante pode tentar a conexão _live_ mesmo sem passar pelo GET. Para autenticação de
+  verdade em produção, use um _hook_ `on_mount` além do plug.
+
+## ✏️ Exercícios
+
+Estes exercícios assumem um projeto Phoenix rodando localmente. Tente cada um **antes** de
+abrir a solução.
+
+**1. 🟢** No seu router, adicione (ou confirme) a macro que monta o LiveDashboard na rota
+`/dev/dashboard`, lendo as métricas do módulo `MeuAppWeb.Telemetry`. Lembre-se do `import`
+necessário. Suba o servidor e confirme que a aba **Processes** lista os processos vivos.
+
+**2. 🟢** Na função `metrics/0` do seu módulo de Telemetry, acrescente uma métrica `summary`
+para `"phoenix.endpoint.stop.duration"` medindo a duração em **milissegundos**. Recarregue o
+dashboard e confirme que ela aparece como um gráfico na aba **Metrics**.
+
+**3. 🟡** Reescreva a rota do dashboard para exigir **autenticação Basic**, lendo usuário e
+senha de variáveis de ambiente (`DASHBOARD_USER` e `DASHBOARD_PASSWORD`). Garanta que a
+aplicação **falhe na inicialização** se as variáveis não existirem.
+
+**4. 🟡** Adicione à lista `metrics/0` um **contador** chamado
+`"meu_app.pedidos.criados.count"` com a tag `:categoria`. Em outro ponto do código, emita o
+evento `:telemetry` correspondente. Descreva onde, no dashboard, esse contador vai aparecer e
+o que a tag `:categoria` muda na visualização.
+
+**5. 🔴** Explique por que o `if Application.compile_env(:meu_app, :dev_routes)` é uma proteção
+**de tempo de compilação**, e por que isso é mais seguro do que uma checagem em tempo de
+execução como `if Mix.env() == :dev`. (Dica: pense no que sobra no _release_ de produção em
+cada caso.)
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+# lib/meu_app_web/router.ex
+import Phoenix.LiveDashboard.Router
+
+if Application.compile_env(:meu_app, :dev_routes) do
+  scope "/dev" do
+    pipe_through :browser
+
+    live_dashboard "/dashboard", metrics: MeuAppWeb.Telemetry
+  end
+end
+```
+
+Após `mix phx.server`, acesse `http://localhost:4000/dev/dashboard` e clique na aba
+**Processes**: você verá a tabela com PID, nome, memória e tamanho da _message queue_ de cada
+processo vivo.
+
+**2.**
+
+```elixir
+# dentro de metrics/0, em lib/meu_app_web/telemetry.ex
+def metrics do
+  [
+    summary("phoenix.endpoint.stop.duration",
+      unit: {:native, :millisecond}
+    )
+    # ... outras métricas
+  ]
+end
+```
+
+Ao recarregar `/dev/dashboard` e abrir **Metrics**, surge um gráfico ao vivo da duração das
+requisições. Faça algumas requisições ao servidor para ver o gráfico se mover.
+
+**3.**
+
+```elixir
+# lib/meu_app_web/router.ex
+pipeline :admins_only do
+  plug :basic_auth
+end
+
+defp basic_auth(conn, _opts) do
+  username = System.fetch_env!("DASHBOARD_USER")
+  password = System.fetch_env!("DASHBOARD_PASSWORD")
+  Plug.BasicAuth.basic_auth(conn, username: username, password: password)
+end
+
+scope "/admin" do
+  pipe_through [:browser, :admins_only]
+
+  live_dashboard "/dashboard", metrics: MeuAppWeb.Telemetry
+end
+```
+
+O `System.fetch_env!/1` levanta uma exceção se a variável não existir, então a aplicação não
+sobe sem as credenciais — exatamente o comportamento que queremos. Para rodar localmente:
+
+```bash
+DASHBOARD_USER=admin DASHBOARD_PASSWORD=segredo mix phx.server
+```
+
+**4.**
+
+```elixir
+# em metrics/0
+counter("meu_app.pedidos.criados.count", tags: [:categoria])
+```
+
+```elixir
+# no código que cria um pedido
+:telemetry.execute(
+  [:meu_app, :pedidos, :criados],
+  %{count: 1},
+  %{categoria: pedido.categoria}
+)
+```
+
+O contador aparece na aba **Metrics**, num gráfico que sobe a cada pedido criado. A tag
+`:categoria` faz o dashboard **separar** o contador por valor de categoria — você vê uma série
+por categoria (ex.: `eletronicos`, `livros`), em vez de um único total agregado.
+
+**5.**
+
+O `Application.compile_env/2` é avaliado **quando o código é compilado**. Como em produção a
+chave `:dev_routes` não está definida (ela só existe em `config/dev.exs`), o `if` inteiro é
+avaliado como falso **em tempo de compilação** e o bloco com `live_dashboard` **nem entra no
+código compilado** do _release_. A rota literalmente não existe no binário de produção — não
+há o que expor.
+
+Já `if Mix.env() == :dev` é frágil por dois motivos. Primeiro, o módulo `Mix` normalmente nem
+está disponível num _release_ de produção (ele é uma ferramenta de _build_), então a chamada
+pode falhar. Segundo, mesmo que estivesse, a checagem seria **de tempo de execução**: o código
+do dashboard continuaria **presente** no binário, protegido apenas por um `if` que alguém
+poderia, em tese, contornar com uma configuração errada. Compilar a rota para fora é mais
+seguro do que confiar num `if` em runtime: o que não existe não pode ser atacado.
+
+</details>
+
+## 📌 Resumo
+
+- O **Phoenix.LiveDashboard** é um painel em **tempo real**, feito em **LiveView** e
+  **embutido** na sua app, que mostra processos, memória, métricas e queries **sem**
+  infraestrutura externa.
+- Em projetos novos ele **já vem instalado**; basta a rota `live_dashboard` no router, com
+  `import Phoenix.LiveDashboard.Router`.
+- A opção **`metrics: MeuAppWeb.Telemetry`** conecta as suas `Telemetry.Metrics` à aba
+  **Metrics** — o mesmo módulo que alimenta o Prometheus alimenta o dashboard.
+- O `telemetry_poller` é quem publica as **métricas da VM** (memória, processos, escalonador).
+- Abas úteis: **Home** (saúde do nó), **Metrics** (seus gráficos), **Processes** (com a
+  _message queue_), **Ports** e **ETS**.
+- O painel é um **osciloscópio, não um gravador**: não guarda histórico — para isso, Prometheus
+  e Grafana.
+- **Nunca** exponha o dashboard sem autenticação: ele revela estado interno e permite derrubar
+  processos. Use o bloco `dev_routes` em desenvolvimento e um plug de auth (com `on_mount` para
+  o WebSocket) em produção.
+
+## ➡️ Próximos passos
+
+O LiveDashboard te dá uma visão poderosa de **um nó** em tempo real. Mas quando uma requisição
+atravessa **vários serviços**, você precisa segui-la de ponta a ponta — e é aí que entram os
+**traces**. Na próxima lição, vamos instrumentar a aplicação com o padrão aberto e neutro de
+tracing distribuído.
+
+👉 [Tracing com OpenTelemetry](./tracing-opentelemetry)

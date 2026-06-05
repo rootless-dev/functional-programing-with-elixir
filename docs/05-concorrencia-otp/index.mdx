@@ -1,0 +1,135 @@
+---
+sidebar_position: 1
+title: "Concorrência & OTP"
+description: "Visão geral: processos, mensagens, Task, Agent, GenServer, Supervisor e a filosofia deixe quebrar."
+---
+
+# Concorrência & OTP
+
+Chegamos ao que faz o Elixir ser **Elixir**. Tudo o que vimos até aqui — pattern matching,
+funções, imutabilidade, o módulo `Enum`, structs, protocols — existe em outras linguagens
+funcionais. O que torna o Elixir especial é o que está embaixo dele: a **BEAM**, a máquina
+virtual do Erlang, construída desde os anos 80 para sistemas que **não podem parar** —
+centrais telefônicas que precisavam ficar no ar por anos a fio.
+
+Este módulo é sobre esse diferencial: como o Elixir executa **muita coisa ao mesmo tempo**,
+de forma **isolada** e **tolerante a falhas**. É aqui que mora a fama da linguagem de
+aguentar milhões de conexões simultâneas e de "se curar sozinha" quando algo dá errado.
+
+## 🎯 O que você vai aprender
+
+- Como o Elixir faz **concorrência** com **processos leves** — não threads do sistema
+  operacional — e por que dá para ter centenas de milhares deles ao mesmo tempo.
+- Por que esses processos são **totalmente isolados** e só conversam por **troca de
+  mensagens**, nunca por memória compartilhada.
+- Como guardar **estado** em um mundo imutável, usando processos como "caixas" vivas de dados.
+- As abstrações da **OTP** que você vai usar no dia a dia: `Task`, `Agent`, `GenServer`,
+  `Supervisor` e `Application`.
+- A filosofia **"deixe quebrar"** (_let it crash_): em vez de blindar cada função contra todo
+  erro, deixamos o processo falhar e um **supervisor** o reinicia em um estado limpo.
+
+## 📖 Concorrência por processos, não por threads
+
+Em muitas linguagens, fazer duas coisas ao mesmo tempo significa criar **threads** que
+compartilham a mesma memória. Isso traz consigo um zoológico de problemas: _locks_, condições
+de corrida, _deadlocks_, dados corrompidos quando duas threads escrevem no mesmo lugar.
+
+No Elixir, a unidade de concorrência é o **processo da BEAM**. Não confunda com processo do
+sistema operacional: um processo da BEAM é **leve** (alguns kilobytes), criado em
+microssegundos, e a VM gerencia **milhares ou milhões** deles distribuídos pelos núcleos da
+sua máquina. Cada processo tem a **sua própria memória** e roda de forma **independente** dos
+outros.
+
+Como nada é compartilhado, os problemas clássicos de concorrência simplesmente **não
+existem** aqui. Não há memória comum para corromper. Se dois processos precisam coordenar, eles
+**trocam mensagens** — um envia, o outro recebe na sua caixa postal e processa no seu ritmo.
+
+## 📖 Isolamento e troca de mensagens
+
+O isolamento é o coração de tudo. Cada processo é uma ilha: ele tem seu estado, executa seu
+código e **não consegue tocar** na memória de ninguém. A única forma de interagir é mandar uma
+mensagem, que é sempre **copiada** para o destinatário — quem recebe nunca compartilha uma
+referência viva com quem enviou.
+
+Esse desenho tem uma consequência poderosa: se um processo **quebra**, ele quebra **sozinho**.
+O estrago fica contido dentro daquela ilha. Os outros processos continuam rodando como se nada
+tivesse acontecido, porque não havia nada compartilhado para ser arrastado junto. É exatamente
+isso que permite a próxima ideia.
+
+## 📖 Tolerância a falhas: a filosofia "deixe quebrar"
+
+Em POO, costumamos cercar tudo com `try/catch` para que **nada** dê errado. O Elixir propõe o
+contrário: como cada processo é isolado e barato, deixe que ele **quebre** quando encontrar um
+estado inesperado — e tenha um **supervisor** observando, pronto para **reiniciá-lo** num estado
+limpo e conhecido.
+
+Essa é a filosofia **_let it crash_**. Em vez de espalhar tratamento defensivo por todo o
+código para cobrir cenários que talvez nunca aconteçam, você concentra a recuperação em um
+único lugar: a árvore de **supervisão**. O resultado é um código de "caminho feliz" mais limpo
+**e** um sistema que se recupera sozinho.
+
+:::tip[Vindo de POO]
+Em sistemas orientados a objetos, "robustez" quase sempre significa **prevenir** falhas:
+validar tudo, capturar toda exceção, nunca deixar nada explodir. O Elixir aposta na
+**recuperação** em vez da prevenção total. Um processo que falha é normal e esperado — o
+supervisor simplesmente o recria. É a diferença entre tentar construir um motor que **nunca**
+falha e construir um carro com um bom **estepe** e a troca rápida. Você vai sentir essa mudança
+de mentalidade ao longo do módulo.
+:::
+
+## 📖 OTP: as ferramentas prontas
+
+Criar processos e trocar mensagens "na unha" funciona, mas você não vai fazer isso o tempo
+todo — assim como você não escreve o seu próprio laço de eventos HTTP toda vez que precisa de
+um servidor web. A **OTP** (_Open Telecom Platform_) é o conjunto de bibliotecas e padrões que
+empacotam as melhores práticas de concorrência e supervisão em abstrações reutilizáveis.
+
+Você vai conhecer, nesta ordem, as peças mais importantes:
+
+- **`Task`** — para rodar um trabalho em paralelo e, se quiser, esperar pelo resultado.
+- **`Agent`** — uma forma simples de guardar **estado** dentro de um processo.
+- **`GenServer`** — o servidor genérico, a peça central da OTP, que combina estado e troca de
+  mensagens num padrão bem definido.
+- **`Supervisor`** — o processo que vigia outros e os reinicia quando falham.
+- **`Application`** — a embalagem que dá a partida na sua árvore de processos quando o sistema
+  sobe.
+
+## 🗺️ Roteiro do módulo
+
+Vamos do átomo (um processo cru) até um sistema completo, em ordem crescente de abstração. Cada
+lição se apoia na anterior:
+
+- [Processos](./processos) — `spawn`, `send`, `receive` e o modelo de atores na prática.
+- [Estado com processos](./estado-com-processos) — como um processo guarda estado num mundo
+  imutável, usando recursão e a caixa de mensagens.
+- [Task](./task) — paralelismo descomplicado para trabalhos que rodam e devolvem um resultado.
+- [Agent](./agent) — estado compartilhado de forma simples, sem escrever um servidor inteiro.
+- [GenServer](./genserver) — o servidor genérico da OTP, coração da maioria dos sistemas Elixir.
+- [Supervisor](./supervisor) — árvores de supervisão e a filosofia "deixe quebrar" em ação.
+- [Registry & DynamicSupervisor](./registry-dynamic-supervisor) — nomear e supervisionar
+  processos criados dinamicamente, em quantidade variável.
+- [Application](./application) — empacotar tudo numa aplicação OTP que sobe sozinha.
+- [ETS e `:persistent_term`](./ets) — tabelas em memória compartilhadas e rápidas para leitura
+  concorrente, a base de caches e do Registry.
+- [Depuração de processos](./depuracao) — inspecionar e depurar código e processos vivos:
+  `IO.inspect`, `dbg`, `IEx.pry`, `:observer` e `:sys`.
+- [Mini-projeto](./mini-projeto) — juntar as peças num sistema concorrente e tolerante a falhas.
+
+## 📎 Resumo
+
+- A concorrência do Elixir é feita de **processos leves e isolados** da BEAM — não threads
+  com memória compartilhada.
+- Processos só interagem por **troca de mensagens**, o que elimina por construção os problemas
+  clássicos de concorrência.
+- O isolamento permite a filosofia **"deixe quebrar"**: um processo falha sozinho e um
+  **supervisor** o reinicia em estado limpo.
+- A **OTP** oferece abstrações prontas — `Task`, `Agent`, `GenServer`, `Supervisor`,
+  `Application` — para você não reinventar concorrência e supervisão.
+
+## ➡️ Próximos passos
+
+Vamos começar pelo fundamento de tudo: o **processo**. Você vai criar o seu primeiro com
+`spawn`, mandar e receber mensagens, e entender na prática por que dizemos que "tudo, em
+Elixir, é um processo".
+
+👉 [Processos](./processos)

@@ -1,0 +1,383 @@
+---
+sidebar_position: 5
+title: "Agent: estado simples"
+description: "Um processo de estado pronto para uso, quando você só precisa guardar e atualizar um valor."
+---
+
+# Agent: estado simples
+
+Você já viu que processos guardam estado mantendo um valor entre recebimentos de mensagens.
+Escrever isso na mão (`spawn`, `send`, `receive`, _loop_ recursivo) é educativo, mas
+repetitivo. Para o caso mais comum — "eu só quero um lugar seguro para **guardar** e
+**atualizar** um valor" — o Elixir já traz uma abstração pronta: o **`Agent`**.
+
+## 🎯 O que você vai aprender
+
+- O que é um **`Agent`** e quando ele é a ferramenta certa.
+- Como criar um com `Agent.start_link/2`, passando uma **função** que devolve o estado inicial.
+- Como **ler** o estado com `Agent.get/2` e **atualizar** com `Agent.update/2`.
+- Como ler e atualizar **de uma vez** com `Agent.get_and_update/2`.
+- As **limitações** do `Agent` — e quando partir para um `GenServer`.
+
+## 📖 O que é um `Agent`
+
+Um `Agent` é um **processo** cuja única responsabilidade é segurar um pedaço de **estado**.
+Você não escreve o _loop_ de mensagens: o `Agent` já faz isso por você. Tudo que você
+fornece são **funções** que dizem o que fazer com o estado — ler, transformar, ou as duas
+coisas.
+
+O estado começa com uma função que devolve o **valor inicial**:
+
+```elixir
+{:ok, contador} = Agent.start_link(fn -> 0 end)
+# `contador` agora é o PID do processo que guarda o número 0.
+```
+
+Repare em dois detalhes importantes:
+
+1. O argumento é uma **função** (`fn -> 0 end`), não o valor `0` direto. O `Agent` executa
+   essa função **dentro do próprio processo** para montar o estado inicial.
+2. `start_link` devolve `{:ok, pid}` — o mesmo formato `{:ok, _}` que você já conhece. O
+   `pid` é a "alça" pela qual você fala com o processo.
+
+## 📖 Lendo o estado: `Agent.get/2`
+
+Para **ler** o estado, você passa uma função que recebe o estado atual e devolve **o que
+você quer ver** dele:
+
+```elixir
+Agent.get(contador, fn estado -> estado end)  # => 0
+```
+
+A função pode extrair só uma parte. Se o estado fosse um mapa, você poderia pedir apenas uma
+chave:
+
+```elixir
+{:ok, cache} = Agent.start_link(fn -> %{pi: 3.14, e: 2.71} end)
+Agent.get(cache, fn mapa -> Map.get(mapa, :pi) end)  # => 3.14
+```
+
+A função **não** altera nada — ela só **observa** o estado e devolve um valor para quem
+chamou.
+
+## 📖 Atualizando o estado: `Agent.update/2`
+
+Para **mudar** o estado, use `Agent.update/2`. A função recebe o estado atual e devolve o
+**novo** estado:
+
+```elixir
+Agent.update(contador, fn n -> n + 1 end)
+Agent.update(contador, fn n -> n + 1 end)
+
+Agent.get(contador, fn n -> n end)  # => 2
+```
+
+Como Elixir é imutável, você nunca "modifica" o número 0 no lugar. A função recebe o valor
+antigo e **devolve um novo** valor; o `Agent` passa a guardar esse novo valor. O ganho é que
+**toda** essa troca acontece dentro de um único processo, uma mensagem de cada vez — então
+dois `update` nunca se atropelam.
+
+`Agent.update/2` devolve apenas `:ok` (não o novo estado). Se você quiser o valor, leia
+depois com `get`, ou use `get_and_update` (a seguir).
+
+## 📖 Ler e atualizar de uma vez: `Agent.get_and_update/2`
+
+Às vezes você quer **pegar** o valor atual **e** já deixar um valor novo no lugar, sem abrir
+brecha entre as duas operações. É o caso clássico de um "tire uma senha": você quer o número
+da sua senha **e** quer que o próximo cliente receba o seguinte.
+
+A função do `get_and_update/2` devolve uma **tupla** de dois elementos: `{valor_a_retornar,
+novo_estado}`.
+
+```elixir
+# estado atual de `contador` é 2
+anterior = Agent.get_and_update(contador, fn n -> {n, n + 10} end)
+
+anterior                              # => 2  (o valor que estava lá)
+Agent.get(contador, fn n -> n end)    # => 12 (o novo estado)
+```
+
+A função recebeu `2`, devolveu `{2, 12}`: o `2` voltou para quem chamou e o `12` virou o novo
+estado — tudo numa **única** mensagem, sem ninguém se meter no meio.
+
+:::tip[Vindo de POO]
+Pense num objeto com um campo privado e métodos `get`/`set` _synchronized_:
+
+```java
+class Contador {
+    private int n = 0;
+    public synchronized int get() { return n; }
+    public synchronized void inc() { n++; }
+}
+```
+
+O `synchronized` serializa o acesso para que duas _threads_ não corrompam `n`. O `Agent` te
+dá **a mesma garantia**, mas por um caminho diferente: o estado vive **dentro de um
+processo**, e o processo trata **uma mensagem por vez**. Não há _lock_, não há _race
+condition_ — o isolamento dos processos faz o trabalho.
+
+A diferença mental: em vez de "um objeto compartilhado que vários _threads_ tocam com
+cuidado", pense em "um processo dono do valor, ao qual você **manda funções** para ler ou
+transformar". O valor nunca é tocado por dois lugares ao mesmo tempo.
+:::
+
+## 📖 Empacotando num módulo nomeado
+
+Espalhar PIDs pelo código fica frágil. O padrão idiomático é dar um **nome** ao `Agent` e
+esconder as chamadas atrás de funções com nomes claros. Isso também é a porta de entrada
+para o `use Agent`, que prepara o módulo para viver sob uma árvore de supervisão (assunto da
+próxima lição).
+
+```elixir
+defmodule Contador do
+  use Agent
+
+  def start_link(_opts) do
+    Agent.start_link(fn -> 0 end, name: __MODULE__)
+  end
+
+  def valor do
+    Agent.get(__MODULE__, fn n -> n end)
+  end
+
+  def incrementa do
+    Agent.update(__MODULE__, fn n -> n + 1 end)
+  end
+end
+```
+
+Como demos o nome `__MODULE__` (o próprio módulo, `Contador`), não precisamos mais carregar
+o PID: usamos o **nome** em toda chamada. Quem usa o contador vê uma API limpa, sem saber que
+por baixo existe um processo:
+
+```elixir
+{:ok, _pid} = Contador.start_link([])
+Contador.incrementa()
+Contador.incrementa()
+Contador.incrementa()
+Contador.valor()  # => 3
+```
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite linha por linha:
+
+```elixir
+# 1. Cria o Agent com estado inicial 0
+iex> {:ok, contador} = Agent.start_link(fn -> 0 end)
+{:ok, #PID<0.97.0>}
+
+# 2. Lê o estado
+iex> Agent.get(contador, fn n -> n end)
+0
+
+# 3. Atualiza duas vezes (update devolve :ok)
+iex> Agent.update(contador, fn n -> n + 1 end)
+:ok
+iex> Agent.update(contador, fn n -> n + 1 end)
+:ok
+iex> Agent.get(contador, fn n -> n end)
+2
+
+# 4. Ler e atualizar de uma vez
+iex> Agent.get_and_update(contador, fn n -> {n, n + 10} end)
+2
+iex> Agent.get(contador, fn n -> n end)
+12
+
+# 5. Um cache simples com um mapa
+iex> {:ok, cache} = Agent.start_link(fn -> %{} end)
+{:ok, #PID<0.98.0>}
+iex> Agent.update(cache, fn m -> Map.put(m, :pi, 3.14) end)
+:ok
+iex> Agent.get(cache, fn m -> Map.get(m, :pi) end)
+3.14
+iex> Agent.get(cache, fn m -> Map.get(m, :ausente, :nao_tem) end)
+:nao_tem
+```
+
+A função abreviada `& &1` (o "atalho de captura") é equivalente a `fn n -> n end`, então
+você verá muito `Agent.get(contador, & &1)` por aí — é só "me devolva o estado inteiro".
+
+## ⚠️ Erros comuns
+
+:::warning
+**Colocar lógica pesada dentro da função do `Agent`.** As funções de `get`/`update` rodam
+**dentro do processo do `Agent`**, que atende **uma mensagem por vez**. Se você fizer algo
+demorado ali — uma chamada de rede, um cálculo pesado, um `Process.sleep` — o `Agent` fica
+**travado** e **todos** os outros que tentam ler ou escrever ficam esperando na fila. Pior:
+`get`/`update` têm _timeout_ padrão de 5 segundos, então chamadas que demoram demais estouram
+com:
+
+```elixir
+Agent.get(contador, fn n ->
+  Process.sleep(10_000)  # trabalho pesado dentro do Agent: NÃO faça isso
+  n
+end)
+# ** (exit) exited in: GenServer.call(...)
+#     ** (EXIT) time out
+```
+
+A regra de ouro: a função do `Agent` deve apenas **ler ou transformar o estado**, e nada
+mais. Faça o trabalho pesado **fora** (em quem chamou) e mande para o `Agent` só o resultado
+já pronto.
+:::
+
+Outros tropeços frequentes:
+
+- **Passar o valor em vez da função.** `Agent.start_link(0)` está errado — o argumento é uma
+  **função** que devolve o estado: `Agent.start_link(fn -> 0 end)`.
+- **Esquecer que `update/2` devolve `:ok`.** Ele **não** devolve o novo estado. Para ver o
+  valor, leia com `get` depois, ou use `get_and_update`.
+- **Devolver a tupla errada no `get_and_update`.** A função precisa devolver `{retorno,
+  novo_estado}`. Se você devolver só o novo estado, ou trocar a ordem, o resultado vem
+  diferente do que você espera.
+- **Tratar o `Agent` como variável global mágica.** Ele é um **processo**: se morrer, o
+  estado vai junto. Por isso, em produção, ele costuma viver sob um **supervisor** — que você
+  verá em breve.
+
+## ✏️ Exercícios
+
+Tente cada um no IEx ou em um arquivo `.exs` **antes** de abrir a solução.
+
+**1. 🟢** Crie um `Agent` que guarda a lista vazia `[]`. Adicione os números `1`, `2` e `3`
+(um por vez, com `update`, colocando cada um na **frente** da lista) e depois leia o estado.
+Que lista você espera ver?
+
+**2. 🟢** Crie um `Agent` que guarda um mapa vazio (`%{}`) funcionando como um placar.
+Escreva duas operações: uma que registra `Map.put(mapa, :time_a, 0)` e outra que **lê** o
+valor de `:time_a`. Confirme que a leitura devolve `0`.
+
+**3. 🟡** Escreva um módulo `Pilha` (uma _stack_) usando `use Agent`, com estado inicial `[]`
+e nome `__MODULE__`. Ele deve ter:
+- `push/1` que coloca um elemento no topo;
+- `pop/0` que **remove e devolve** o elemento do topo (use `get_and_update`), devolvendo
+  `nil` quando estiver vazia.
+
+Teste empilhando `1`, `2`, `3` e dando dois `pop`.
+
+**4. 🟡** Usando o módulo `Contador` mostrado na lição, explique (e teste) por que disparar
+`incrementa/0` de **vários** lugares ao mesmo tempo nunca "perde" uma contagem — diferente do
+que aconteceria com uma variável compartilhada sem proteção.
+
+**5. 🔴** Imagine um cache que, ao buscar uma chave **ausente**, deveria calcular o valor
+(digamos, uma operação cara) e guardá-lo. Por que é uma **má ideia** fazer esse cálculo caro
+**dentro** de `Agent.get_and_update/2`? Descreva o problema e proponha uma estratégia melhor
+(em palavras, sem necessariamente codar).
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+{:ok, lista} = Agent.start_link(fn -> [] end)
+Agent.update(lista, fn l -> [1 | l] end)
+Agent.update(lista, fn l -> [2 | l] end)
+Agent.update(lista, fn l -> [3 | l] end)
+Agent.get(lista, fn l -> l end)  # => [3, 2, 1]
+```
+
+Como cada `update` coloca o novo elemento na **frente** (`[x | l]`), o último a entrar (`3`)
+fica no começo. A lista sai em ordem inversa à de inserção.
+
+**2.**
+
+```elixir
+{:ok, placar} = Agent.start_link(fn -> %{} end)
+Agent.update(placar, fn m -> Map.put(m, :time_a, 0) end)
+Agent.get(placar, fn m -> Map.get(m, :time_a) end)  # => 0
+```
+
+**3.**
+
+```elixir
+defmodule Pilha do
+  use Agent
+
+  def start_link(_opts) do
+    Agent.start_link(fn -> [] end, name: __MODULE__)
+  end
+
+  def push(valor) do
+    Agent.update(__MODULE__, fn pilha -> [valor | pilha] end)
+  end
+
+  def pop do
+    Agent.get_and_update(__MODULE__, fn
+      [topo | resto] -> {topo, resto}
+      [] -> {nil, []}
+    end)
+  end
+end
+
+{:ok, _} = Pilha.start_link([])
+Pilha.push(1)
+Pilha.push(2)
+Pilha.push(3)
+Pilha.pop()  # => 3
+Pilha.pop()  # => 2
+```
+
+Repare no pattern matching dentro da função do `get_and_update`: a cláusula `[topo | resto]`
+trata a pilha não vazia (devolve o topo e guarda o resto) e a cláusula `[]` trata a pilha
+vazia (devolve `nil` e mantém `[]`).
+
+**4.**
+
+```elixir
+defmodule Contador do
+  use Agent
+  def start_link(_), do: Agent.start_link(fn -> 0 end, name: __MODULE__)
+  def valor, do: Agent.get(__MODULE__, fn n -> n end)
+  def incrementa, do: Agent.update(__MODULE__, fn n -> n + 1 end)
+end
+
+{:ok, _} = Contador.start_link([])
+
+# dispara 1000 incrementos concorrentes
+1..1000
+|> Enum.map(fn _ -> Task.async(fn -> Contador.incrementa() end) end)
+|> Enum.each(&Task.await/1)
+
+Contador.valor()  # => 1000
+```
+
+Nenhuma contagem se perde porque **todos** os `update` viram mensagens enfileiradas para o
+**mesmo** processo, que as processa **uma de cada vez**. Não há dois `n + 1` lendo o mesmo
+`n` simultaneamente. Com uma variável compartilhada sem proteção, dois acessos poderiam ler o
+mesmo valor antigo e gravar o mesmo resultado, "comendo" um incremento.
+
+**5.** Fazer o cálculo caro **dentro** do `get_and_update` significa rodá-lo **dentro do
+processo do `Agent`**, que atende uma mensagem por vez. Durante todo o cálculo, o `Agent`
+fica **bloqueado**: qualquer outra leitura ou escrita espera na fila, e chamadas podem
+estourar o _timeout_ de 5 segundos. Uma estratégia melhor: faça o cálculo **fora** do
+`Agent` (em quem chamou ou numa `Task`) e use o `Agent` apenas para **guardar** o resultado
+já pronto — por exemplo, consulte com `get`; se a chave faltar, calcule fora e só então
+`update` para gravar. Assim o processo do estado nunca fica preso fazendo trabalho pesado.
+
+</details>
+
+## 📎 Resumo
+
+- Um **`Agent`** é um processo pronto para **guardar e atualizar** estado, sem você escrever
+  o _loop_ de mensagens.
+- `Agent.start_link/2` recebe uma **função** que devolve o **estado inicial** e retorna
+  `{:ok, pid}`.
+- `Agent.get/2` **lê** (a função observa o estado e devolve um valor); `Agent.update/2`
+  **troca** o estado (a função devolve o novo valor e o retorno é `:ok`).
+- `Agent.get_and_update/2` faz as duas coisas numa só mensagem: a função devolve `{retorno,
+  novo_estado}`.
+- O acesso é **serializado** — uma mensagem por vez — então não há _race conditions_, sem
+  precisar de _locks_.
+- Mantenha as funções do `Agent` **leves**: trabalho pesado lá dentro **bloqueia** o processo
+  e pode estourar o _timeout_.
+
+## ➡️ Próximos passos
+
+O `Agent` é ótimo quando você só precisa de um valor compartilhado. Mas, assim que a lógica
+fica mais rica — vários tipos de mensagem, tratar eventos assíncronos, reagir a coisas com
+`handle_info` —, você quer o irmão mais completo dele: o **`GenServer`**, o coração da maioria
+dos serviços OTP.
+
+👉 [GenServer](./genserver)

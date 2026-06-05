@@ -1,0 +1,500 @@
+---
+sidebar_position: 11
+title: "Depuração de processos"
+description: "Inspecionar e depurar código e processos vivos: IO.inspect com label, dbg/2, IEx.pry, :observer, :sys.get_state e Process.info."
+---
+
+# Depuração de processos
+
+Mais cedo ou mais tarde algo não vai funcionar como você esperava: um pipeline devolve o valor
+errado, um GenServer guarda um estado estranho, um processo "trava" sem dar erro. Vindo de POO,
+seu reflexo é abrir o **debugger**, colocar um **breakpoint** e olhar as variáveis. Em Elixir
+existem ferramentas equivalentes — e algumas a mais, porque aqui você também precisa olhar
+**dentro de processos vivos**, espiar mailboxes e árvores de supervisão.
+
+Esta lição reúne o kit de depuração que você vai usar no dia a dia: do `IO.inspect` humilde até
+o `:observer` gráfico, passando por pausar a execução com `IEx.pry`.
+
+## 🎯 O que você vai aprender
+
+- Inspecionar valores no meio de um pipeline com **`IO.inspect/2`** e a opção `:label`.
+- Depurar pipelines passo a passo com **`dbg/2`**.
+- **Pausar** a execução e inspecionar no console com **`IEx.pry`** (e `iex -S mix`).
+- Abrir a GUI de processos, memória e supervisão com **`:observer.start()`**.
+- Espiar um GenServer vivo com **`:sys.get_state/1`** e **`:sys.trace/2`**.
+- Olhar mailbox, memória e mais com **`Process.info/1`**.
+
+## 📖 `IO.inspect/2`: a impressão que não atrapalha o pipeline
+
+A ferramenta mais simples e mais usada. `IO.inspect/2` imprime o valor que recebe **e o
+devolve inalterado** — por isso ela pode entrar **no meio de um pipeline** sem quebrá-lo:
+
+```elixir
+[1, 2, 3, 4]
+|> Enum.map(&(&1 * 2))
+|> IO.inspect(label: "depois do map")
+|> Enum.filter(&(&1 > 4))
+|> IO.inspect(label: "depois do filter")
+|> Enum.sum()
+# depois do map: [2, 4, 6, 8]
+# depois do filter: [6, 8]
+# => 14
+```
+
+A opção **`label:`** prefixa a saída com um texto, essencial quando você tem vários
+`IO.inspect` e precisa saber **qual** é qual. Como `IO.inspect/2` é transparente (retorna o que
+recebeu), o resultado final do pipeline **não muda** — você só ganhou uma janela para o valor
+que passou ali.
+
+Duas opções que ajudam muito:
+
+```elixir
+# mostra structs/maps grandes sem cortar e sem limitar profundidade
+IO.inspect(dado, label: "estado", limit: :infinity, structs: false)
+```
+
+:::tip[Vindo de POO]
+`IO.inspect` é o equivalente honesto do `System.out.println` / `console.log` que você
+espalhava para depurar — mas com uma vantagem: como ele **devolve o valor**, você o encaixa no
+meio de uma expressão sem precisar quebrá-la numa variável temporária só para imprimir. É
+"print debugging" que não atrapalha o fluxo.
+:::
+
+## 📖 `dbg/2`: o pipeline inteiro de uma vez
+
+Repetir `IO.inspect` em cada etapa cansa. O **`dbg/2`** (Elixir 1.14+) faz isso por você: posto
+no fim de um pipeline, ele imprime **cada etapa** com o código e o resultado, além do arquivo e
+da linha.
+
+```elixir
+[1, 2, 3, 4]
+|> Enum.map(&(&1 * 2))
+|> Enum.filter(&(&1 > 4))
+|> Enum.sum()
+|> dbg()
+```
+
+A saída mostra, etapa por etapa, a expressão e o valor que ela produziu:
+
+```text
+[exemplo.exs:5: (file)]
+[1, 2, 3, 4] #=> [1, 2, 3, 4]
+|> Enum.map(&(&1 * 2)) #=> [2, 4, 6, 8]
+|> Enum.filter(&(&1 > 4)) #=> [6, 8]
+|> Enum.sum() #=> 14
+```
+
+É o jeito mais rápido de entender **onde** um pipeline começou a divergir do que você esperava,
+sem instrumentar cada linha. Como `IO.inspect`, o `dbg/2` **devolve o valor final**, então você
+pode deixá-lo encaixado enquanto investiga e removê-lo depois.
+
+:::note
+Dentro do IEx, `dbg/2` é ainda mais poderoso: ele pode entrar num **modo interativo** que
+percorre o pipeline passo a passo. E você pode trocar o comportamento padrão do `dbg` com a
+opção de projeto, mas para começar basta saber que `|> dbg()` no fim de um pipeline já mostra
+tudo.
+:::
+
+## 📖 `IEx.pry`: pausar e inspecionar (o "breakpoint")
+
+`IO.inspect` e `dbg` imprimem e seguem. Às vezes você quer **parar** ali e olhar tudo com
+calma — o equivalente ao **breakpoint** do seu debugger. Para isso existe o **`IEx.pry`**.
+
+Você marca o ponto de parada com `require IEx` e `IEx.pry()`:
+
+```elixir
+defmodule Calculo do
+  require IEx
+
+  def media(lista) do
+    soma = Enum.sum(lista)
+    n = length(lista)
+
+    IEx.pry()   # a execução PARA aqui e abre um prompt com as variáveis no escopo
+
+    soma / n
+  end
+end
+```
+
+O detalhe que pega todo mundo: **`IEx.pry` só funciona se houver um IEx rodando**. Por isso
+você precisa iniciar o sistema com **`iex -S mix`** (não `mix run`), para que exista um console
+onde a execução possa pausar:
+
+```bash
+iex -S mix
+```
+
+Quando o fluxo chega no `IEx.pry()`, o IEx **congela** naquele ponto e te dá um prompt onde
+você pode inspecionar as variáveis locais (`soma`, `n`, `lista`), avaliar expressões, e então
+continuar com `continue` ou abortar com `respawn`/`Ctrl+C`.
+
+:::warning
+Se você ver a mensagem `Cannot pry ... no IEx session`, é porque o código rodou **sem** um IEx
+(por exemplo, via `mix run`, `mix test` sem `--trace`, ou num processo separado). Rode com
+`iex -S mix` (ou `iex -S mix test`) para que o `pry` tenha onde pausar.
+:::
+
+## 📖 `:observer`: a GUI de processos, memória e supervisão
+
+Quando o problema é "tem alguma coisa estranha acontecendo no sistema" e você nem sabe onde
+olhar, abra o **`:observer`** — uma interface gráfica que mostra, ao vivo, **todos os
+processos**, uso de memória e CPU, e — o mais útil para nós — a **árvore de supervisão**
+inteira, em formato visual.
+
+```elixir
+# no IEx (precisa de um ambiente com interface gráfica disponível)
+iex> :observer.start()
+:ok
+```
+
+Com ele aberto você consegue, entre outras coisas:
+
+- Ver a **árvore de supervisão** desenhada (aba _Applications_): quem supervisiona quem, e o
+  que cai/reinicia quando você mata um processo.
+- Listar processos ordenados por **memória** ou **tamanho do mailbox** (aba _Processes_) — ótimo
+  para caçar um processo que está acumulando mensagens (o vazamento de mailbox da lição de
+  Processos).
+- Clicar num processo e ver seu **estado**, _links_, _monitors_ e a função que ele está
+  rodando.
+
+É a ferramenta perfeita para **enxergar** os conceitos que você estudou: suba a app com
+`iex -S mix`, abra o `:observer`, mate um filho na mão (`Process.exit(pid, :kill)`) e **veja** o
+supervisor repô-lo na árvore.
+
+:::note
+O `:observer` precisa do módulo `:wx` (interface gráfica), que pode não estar disponível em
+servidores "headless" ou em algumas instalações mínimas. Nesses casos, use as alternativas em
+texto desta lição (`:sys.get_state`, `Process.info`) ou ferramentas remotas. Para o estudo
+local, no seu computador, ele costuma funcionar direto.
+:::
+
+## 📖 `:sys`: espiando um GenServer vivo
+
+Você nem sempre precisa de uma GUI. O módulo Erlang **`:sys`** permite inspecionar **qualquer**
+processo OTP (GenServer, Supervisor, Agent) sem alterar o código dele.
+
+O mais útil é o **`:sys.get_state/1`**: ele devolve o **estado interno** atual de um GenServer —
+sem precisar de um `handle_call` que exponha esse estado.
+
+```elixir
+{:ok, _} = Contador.start_link(0)
+Contador.incrementar()
+Contador.incrementar()
+
+:sys.get_state(Contador)
+# => 2   (o estado interno, espiado de fora)
+```
+
+E o **`:sys.trace/2`** liga um **rastreamento** que imprime, no console, **cada mensagem** que o
+processo recebe e cada transição de estado — como um "log automático" temporário:
+
+```elixir
+:sys.trace(Contador, true)   # liga o trace
+
+Contador.incrementar()
+# *DBG* Contador got cast :incrementar
+# *DBG* Contador new state 3
+
+:sys.trace(Contador, false)  # desliga
+```
+
+Outros ajudantes do `:sys` que valem conhecer: `:sys.get_status/1` (estado + metadados do
+processo OTP) e `:sys.statistics(pid, true)` (liga a coleta de estatísticas, como número de
+mensagens processadas).
+
+:::tip[Vindo de POO]
+`:sys.get_state/1` é como abrir o **inspetor de objetos** do debugger e ler os campos privados
+de uma instância **enquanto o programa roda** — só que sem pausar a execução e sem o objeto
+precisar expor um _getter_. E `:sys.trace/2` é parecido com ligar um log de método em tempo de
+execução, via AOP, mas embutido na plataforma e sem recompilar nada.
+:::
+
+## 📖 `Process.info/1`: o raio-x de um processo
+
+Para qualquer processo (não só OTP), **`Process.info/1`** devolve uma lista com dezenas de
+informações úteis para depurar — mailbox, memória, função atual, _links_:
+
+```elixir
+pid = Process.whereis(Contador)
+
+Process.info(pid, :message_queue_len)
+# => {:message_queue_len, 0}   (quantas mensagens estão esperando no mailbox)
+
+Process.info(pid, :memory)
+# => {:memory, 2808}           (bytes ocupados pelo processo)
+
+Process.info(pid, :current_function)
+# => {:current_function, {:gen_server, :loop, 7}}
+```
+
+O **`:message_queue_len`** é o que você olha quando suspeita de **mailbox crescendo** (aquele
+vazamento por mensagens não casadas que vimos em Processos): se esse número só sobe, há
+mensagens chegando mais rápido do que o processo consegue (ou consegue casar e) consumir.
+`Process.info(pid)` sem o segundo argumento devolve **tudo** de uma vez — útil para um
+panorama rápido.
+
+## 🧪 Experimente no IEx
+
+Salve este `Contador` em `contador.exs` e abra com `iex contador.exs`:
+
+```elixir
+defmodule Contador do
+  use GenServer
+  def start_link(i), do: GenServer.start_link(__MODULE__, i, name: __MODULE__)
+  def incrementar, do: GenServer.cast(__MODULE__, :inc)
+  @impl true
+  def init(i), do: {:ok, i}
+  @impl true
+  def handle_cast(:inc, n), do: {:noreply, n + 1}
+end
+```
+
+Agora, no prompt:
+
+```elixir
+# 1. IO.inspect transparente no meio de uma expressão
+iex> [1, 2, 3] |> IO.inspect(label: "antes") |> Enum.sum()
+antes: [1, 2, 3]
+6
+
+# 2. dbg mostra o pipeline inteiro
+iex> [1, 2, 3] |> Enum.map(&(&1 * 10)) |> Enum.sum() |> dbg()
+# (imprime cada etapa com seu resultado)
+60
+
+# 3. Sobe o GenServer e mexe no estado
+iex> Contador.start_link(0)
+{:ok, #PID<0.120.0>}
+iex> Contador.incrementar()
+:ok
+iex> Contador.incrementar()
+:ok
+
+# 4. Espia o estado interno SEM um getter
+iex> :sys.get_state(Contador)
+2
+
+# 5. Liga o trace e veja as mensagens
+iex> :sys.trace(Contador, true)
+:ok
+iex> Contador.incrementar()
+:ok
+# *DBG* Contador got cast :inc
+# *DBG* Contador new state 3
+iex> :sys.trace(Contador, false)
+:ok
+
+# 6. Raio-x do processo: mailbox e memória
+iex> pid = Process.whereis(Contador)
+#PID<0.120.0>
+iex> Process.info(pid, :message_queue_len)
+{:message_queue_len, 0}
+
+# 7. (opcional) abrir a GUI, se houver interface gráfica
+iex> :observer.start()
+:ok
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Usar `IEx.pry` sem um IEx rodando.** O `pry` precisa de um console interativo para pausar.
+Se você rodar o código com `mix run`, `elixir arquivo.exs` ou um `mix test` comum, verá
+`Cannot pry ... no IEx session running`. A correção é iniciar com **`iex -S mix`** (ou
+`iex -S mix test`). E não esqueça do `require IEx` no topo do módulo antes de chamar
+`IEx.pry()`.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `label:` em vários `IO.inspect`.** Sem rótulo, várias saídas viram um borrão
+  indistinguível no terminal. Sempre nomeie: `IO.inspect(x, label: "passo 2")`.
+- **Achar que `IO.inspect` muda o valor.** Ele **devolve o que recebeu**, sem alterar nada. Se
+  o resultado do pipeline mudou ao adicionar um `IO.inspect`, o problema está em outro lugar.
+- **Deixar `dbg`/`IEx.pry`/`IO.inspect` no código de produção.** São ferramentas de
+  investigação: remova-as (ou troque por `Logger`) antes de commitar. Um `IEx.pry` esquecido
+  **trava** a execução esperando alguém que não existe.
+- **Tentar `:observer` num servidor sem interface gráfica.** Ele depende do `:wx`. Em ambiente
+  _headless_, caia para `:sys.get_state`, `Process.info` ou ferramentas de observabilidade
+  remota.
+- **Confundir `:sys.get_state/1` com a API do processo.** `:sys.get_state` é uma ferramenta de
+  **depuração** que fura o encapsulamento de propósito. **Não** o use na lógica do seu
+  programa — para isso, exponha um `handle_call` próprio. Em produção, ele é só para investigar.
+
+## ✏️ Exercícios
+
+Tente cada um no IEx ou em um arquivo `.exs` **antes** de abrir a solução.
+
+**1. 🟢** Pegue o pipeline `Enum.to_list(1..5) |> Enum.map(&(&1 * &1)) |> Enum.filter(&(&1 >
+10)) |> Enum.sum()` e insira **dois** `IO.inspect` com `label:` — um depois do `map` e um
+depois do `filter` — para inspecionar os valores intermediários **sem** alterar o resultado
+final.
+
+**2. 🟢** Reescreva o mesmo pipeline do exercício 1 usando um único **`dbg()`** no fim, em vez
+dos `IO.inspect`. Compare: o que o `dbg` mostra que os `IO.inspect` não mostravam?
+
+**3. 🟡** Dado o `Contador` GenServer desta lição, inicie-o, mande três `incrementar` e use
+**`:sys.get_state/1`** para confirmar que o estado interno é `3` — **sem** adicionar nenhum
+callback de leitura ao módulo.
+
+**4. 🟡** Crie um GenServer que **propositalmente** não trata uma mensagem `:lixo` enviada com
+`send/2` (sem cláusula `handle_info` para ela — deixe o catch-all de lado de propósito). Mande
+várias mensagens `:lixo` e use **`Process.info(pid, :message_queue_len)`** para mostrar que o
+mailbox **cresceu**. Explique o que isso indica.
+
+**5. 🔴** Você suspeita que um GenServer está recebendo mensagens inesperadas, mas não sabe
+quais. Sem alterar o código do módulo, **ligue o rastreamento** com `:sys.trace/2`, envie
+algumas mensagens (um `cast` e um `send` cru) e observe o que aparece no console. Depois
+**desligue** o trace. Descreva o que cada linha do trace te disse.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+1..5
+|> Enum.to_list()
+|> Enum.map(&(&1 * &1))
+|> IO.inspect(label: "depois do map")
+|> Enum.filter(&(&1 > 10))
+|> IO.inspect(label: "depois do filter")
+|> Enum.sum()
+# depois do map: [1, 4, 9, 16, 25]
+# depois do filter: [16, 25]
+# => 41
+```
+
+Como `IO.inspect/2` devolve o valor que recebe, ele entra no meio do pipeline sem mudar o
+resultado (`41`).
+
+**2.**
+
+```elixir
+1..5
+|> Enum.to_list()
+|> Enum.map(&(&1 * &1))
+|> Enum.filter(&(&1 > 10))
+|> Enum.sum()
+|> dbg()
+```
+
+O `dbg()` mostra **cada etapa com o código que a gerou** (`|> Enum.map(...) #=> [...]`), além do
+arquivo e da linha — não só o valor, mas a **expressão** que o produziu. Os `IO.inspect`
+mostravam só os valores, e apenas onde você os colocou; o `dbg` cobre o pipeline inteiro
+automaticamente.
+
+**3.**
+
+```elixir
+defmodule Contador do
+  use GenServer
+  def start_link(i), do: GenServer.start_link(__MODULE__, i, name: __MODULE__)
+  def incrementar, do: GenServer.cast(__MODULE__, :inc)
+  @impl true
+  def init(i), do: {:ok, i}
+  @impl true
+  def handle_cast(:inc, n), do: {:noreply, n + 1}
+end
+
+{:ok, _} = Contador.start_link(0)
+Contador.incrementar()
+Contador.incrementar()
+Contador.incrementar()
+
+:sys.get_state(Contador)   # => 3
+```
+
+`:sys.get_state/1` lê o estado interno **de fora**, sem o módulo precisar de um `handle_call`
+que o exponha.
+
+**4.**
+
+```elixir
+defmodule SemCatchAll do
+  use GenServer
+  def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+  @impl true
+  def init(s), do: {:ok, s}
+  @impl true
+  def handle_call(:ping, _from, s), do: {:reply, :pong, s}
+  # repare: NÃO há handle_info para :lixo
+end
+
+{:ok, pid} = SemCatchAll.start_link(nil)
+
+# manda mensagens cruas que nenhuma cláusula trata
+for _ <- 1..5, do: send(pid, :lixo)
+
+Process.info(pid, :message_queue_len)
+# => {:message_queue_len, 5}
+```
+
+O mailbox cresceu para `5` porque as mensagens `:lixo` **não casam** com nenhum callback e
+ficam acumuladas na fila. (Na prática, o `handle_info` padrão de um GenServer **descarta** e
+loga mensagens não tratadas, então o número pode voltar a zero — o ponto do exercício é
+**enxergar** o tamanho do mailbox com `Process.info`, a ferramenta certa para caçar acúmulo de
+mensagens. Para garantir o acúmulo, você poderia bloquear o processo, mas a função de
+inspeção é a mesma.)
+
+**5.**
+
+```elixir
+defmodule Eco do
+  use GenServer
+  def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+  @impl true
+  def init(s), do: {:ok, s}
+  @impl true
+  def handle_cast(msg, s) do
+    IO.inspect(msg, label: "cast")
+    {:noreply, s}
+  end
+  @impl true
+  def handle_info(msg, s) do
+    IO.inspect(msg, label: "info")
+    {:noreply, s}
+  end
+end
+
+{:ok, _} = Eco.start_link(nil)
+
+:sys.trace(Eco, true)               # liga o rastreamento
+
+GenServer.cast(Eco, :ola)           # um cast
+send(Process.whereis(Eco), :cru)    # uma mensagem crua (vai para handle_info)
+
+:sys.trace(Eco, false)              # desliga
+```
+
+No console, o trace imprime linhas como `*DBG* Eco got cast :ola` (a mensagem recebida) e
+`*DBG* Eco new state nil` (o estado após o callback). Cada par te diz **qual mensagem chegou** e
+**em que estado o processo ficou** depois de tratá-la — sem você ter posto um único `IO.inspect`
+no fluxo. É o jeito de descobrir, ao vivo, o que um processo está realmente recebendo.
+
+</details>
+
+## 📎 Resumo
+
+- **`IO.inspect/2`** imprime e **devolve o valor** — encaixa no meio de pipelines; use `label:`
+  para distinguir várias saídas.
+- **`dbg/2`** mostra **cada etapa** de um pipeline com código e resultado; ótimo para achar
+  onde o valor divergiu.
+- **`IEx.pry`** (com `require IEx`) **pausa** a execução para você inspecionar variáveis — só
+  funciona sob **`iex -S mix`**.
+- **`:observer.start()`** abre a GUI de **processos, memória e árvore de supervisão**; perfeito
+  para ver supervisão e mailboxes ao vivo (precisa de interface gráfica).
+- **`:sys.get_state/1`** lê o **estado interno** de um GenServer de fora; **`:sys.trace/2`**
+  imprime cada mensagem e transição. São ferramentas de **depuração**, não de lógica.
+- **`Process.info/1`** dá o raio-x de um processo: **`:message_queue_len`** (mailbox),
+  **`:memory`**, função atual — use para caçar acúmulo de mensagens e consumo de memória.
+
+## ➡️ Próximos passos
+
+Agora você tem o kit completo: criar processos, supervisioná-los, empacotá-los numa Application,
+guardar dados rápidos em ETS e **depurar** tudo isso quando algo dá errado. Está na hora de
+juntar as peças num sistema de verdade, concorrente e tolerante a falhas — e quebrá-lo de
+propósito para ver a supervisão em ação.
+
+👉 [Mini-projeto: KV store tolerante a falhas](./mini-projeto)

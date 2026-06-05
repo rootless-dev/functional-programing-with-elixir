@@ -1,0 +1,653 @@
+---
+sidebar_position: 6
+title: "GenServer"
+description: "O cavalo de batalha do OTP: um servidor com estado, callbacks e uma API cliente limpa."
+---
+
+# GenServer
+
+Você já viu que processos podem guardar estado em um _loop_ recursivo e responder a
+mensagens. Escrever isso na mão toda vez seria repetitivo e cheio de detalhes para errar.
+O **GenServer** (de _generic server_) é a abstração do OTP que cuida de toda essa
+infraestrutura por você: o _loop_ de recebimento, o tratamento de mensagens, o
+encadeamento do estado. Você só preenche **o que** o servidor faz; o **como** já está
+pronto, testado e usado em produção há décadas. É, de longe, a peça mais usada do OTP.
+
+## 🎯 O que você vai aprender
+
+- O que é um **GenServer** e por que ele é a abstração central do OTP.
+- A separação entre a **API cliente** (funções públicas) e os **callbacks do servidor**.
+- Os callbacks essenciais: `init/1`, `handle_call/3`, `handle_cast/2` e `handle_info/2`.
+- A diferença entre `call` (**síncrono**, espera resposta) e `cast` (**assíncrono**, não
+  espera).
+- Como iniciar e **nomear** o processo com `start_link` e `name: __MODULE__`.
+- Boas práticas modernas: `handle_continue/2` (inicialização pesada fora do `init`) e a
+  **resposta adiada** com `GenServer.reply/2`.
+
+## 📖 A ideia: estado isolado atrás de mensagens
+
+Um GenServer é um **processo** que guarda um **estado** e responde a mensagens. Quem está
+de fora **nunca** toca no estado diretamente: manda uma mensagem, o servidor processa
+**uma de cada vez** e devolve (ou não) uma resposta. Como o estado vive dentro de um
+único processo e as mensagens são tratadas em sequência, **não existe** acesso
+concorrente ao estado — e, portanto, não existe a classe de bugs de _data race_ que
+assombra código com memória compartilhada.
+
+O truque de organização é dividir o módulo em **duas metades**:
+
+- A **API cliente**: funções públicas comuns (`incrementar`, `valor`, ...) que **quem
+  chama** usa. Por baixo, elas mandam mensagens com `GenServer.call` ou `GenServer.cast`.
+- Os **callbacks do servidor**: funções (`init`, `handle_call`, `handle_cast`, ...) que o
+  GenServer chama **dentro** do processo para tratar cada mensagem.
+
+O cliente roda no **processo de quem chamou**; os callbacks rodam no **processo do
+servidor**. Essa fronteira é o conceito mais importante da lição.
+
+## 📖 Um exemplo completo: um contador
+
+Vamos construir um contador com três operações: ler o valor, incrementar e resetar. Leia
+o módulo inteiro e depois destrinchamos cada parte.
+
+```elixir
+defmodule Contador do
+  use GenServer
+
+  # ---------- API cliente ----------
+  # (roda no processo de quem chama)
+
+  def start_link(inicial \\ 0) do
+    GenServer.start_link(__MODULE__, inicial, name: __MODULE__)
+  end
+
+  def valor do
+    GenServer.call(__MODULE__, :valor)
+  end
+
+  def incrementar(passo \\ 1) do
+    GenServer.cast(__MODULE__, {:incrementar, passo})
+  end
+
+  def resetar do
+    GenServer.cast(__MODULE__, :resetar)
+  end
+
+  # ---------- callbacks do servidor ----------
+  # (rodam DENTRO do processo do GenServer)
+
+  @impl true
+  def init(inicial) do
+    {:ok, inicial}
+  end
+
+  @impl true
+  def handle_call(:valor, _from, estado) do
+    {:reply, estado, estado}
+  end
+
+  @impl true
+  def handle_cast({:incrementar, passo}, estado) do
+    {:noreply, estado + passo}
+  end
+
+  @impl true
+  def handle_cast(:resetar, _estado) do
+    {:noreply, 0}
+  end
+end
+```
+
+Vamos parte por parte.
+
+### `use GenServer`
+
+A linha `use GenServer` injeta no seu módulo todo o comportamento padrão de um servidor
+genérico: o _loop_ de recebimento, valores padrão para callbacks que você não definiu e a
+ligação com a árvore de supervisão. Você passa a só **sobrescrever** o que interessa.
+
+### `start_link/1` e `init/1`: nascendo com estado
+
+`start_link` é a função da API que **inicia** o processo. Ela chama
+`GenServer.start_link/3` passando três coisas: o módulo (`__MODULE__`), o **argumento
+inicial** e opções — aqui, `name: __MODULE__`.
+
+`GenServer.start_link` cria o processo e, **dentro** dele, chama o seu callback `init/1`
+com aquele argumento inicial. O que `init/1` devolver no `{:ok, estado}` vira o **estado
+inicial** do servidor. Aqui o estado inicial é simplesmente o número `inicial`.
+
+O `name: __MODULE__` **registra** o processo sob o nome do módulo (`Contador`). Assim, em
+vez de carregar o _pid_ para todo lado, a API pode se referir ao servidor pelo nome — é
+por isso que `valor/0` e companhia chamam `GenServer.call(__MODULE__, ...)`.
+
+:::note[init/1 e start_link podem fazer mais do que `{:ok, estado}`]
+Até aqui o `init/1` sempre devolveu `{:ok, estado}`, mas ele tem um leque maior de retornos —
+e conhecê-los ajuda a entender erros que você vai encontrar:
+
+- `{:ok, estado}` — sucesso, com o estado inicial (o caso comum).
+- `{:ok, estado, timeout}` — idem, mas dispara um `:timeout` em `handle_info/2` se o servidor
+  ficar `timeout` ms ocioso.
+- `{:ok, estado, :hibernate}` — idem, mas hiberna para economizar memória.
+- `{:ok, estado, {:continue, termo}}` — sucesso, e logo após o `init` roda `handle_continue/2`
+  (veja a seção a seguir).
+- `{:stop, motivo}` — **aborta** a inicialização. O `start_link` falha e devolve
+  `{:error, motivo}`.
+- `:ignore` — diz "não suba este processo"; o `start_link` devolve `:ignore` em vez de
+  `{:ok, pid}`.
+
+Do lado de quem inicia, `GenServer.start_link/3` por sua vez pode devolver `{:ok, pid}`,
+`:ignore`, `{:error, {:already_started, pid}}` (já existe alguém com aquele `name:` — você verá
+isso na lição de Registry) ou `{:error, motivo}` (o `init` falhou). Por isso, em código de
+verdade, costumamos casar o retorno: `{:ok, pid} = ...` quando esperamos sucesso, ou um `case`
+quando precisamos tratar o `{:error, {:already_started, pid}}`.
+:::
+
+### `valor/0` e `handle_call/3`: o caminho **síncrono**
+
+`valor/0` precisa de uma **resposta** — afinal, queremos o número de volta. Para isso ela
+usa `GenServer.call`, que é **síncrono**: ela manda a mensagem `:valor` e **fica
+bloqueada esperando** o servidor responder.
+
+Do lado do servidor, `handle_call/3` recebe três argumentos: a mensagem (`:valor`), o
+`from` (quem perguntou — quase sempre ignorado com `_from`) e o **estado atual**. Ela
+devolve uma tupla de três elementos:
+
+```elixir
+{:reply, estado, estado}
+#  │        │       └── novo estado do servidor
+#  │        └────────── resposta enviada de volta a quem chamou
+#  └─────────────────── "responda agora"
+```
+
+Como ler o valor não muda nada, a resposta **e** o novo estado são o mesmo número.
+
+### `incrementar/1` e `handle_cast/2`: o caminho **assíncrono**
+
+`incrementar/1` **não** precisa de resposta — só queremos disparar a mudança e seguir em
+frente. Para isso ela usa `GenServer.cast`, que é **assíncrono**: ela manda a mensagem
+`{:incrementar, passo}` e **retorna na hora** (`:ok`), sem esperar o servidor processar.
+
+Do lado do servidor, `handle_cast/2` recebe a mensagem e o estado, e devolve uma tupla de
+**dois** elementos — repare que não há resposta para ninguém:
+
+```elixir
+{:noreply, estado + passo}
+#  │          └── novo estado
+#  └───────────── "não há resposta a enviar"
+```
+
+O `resetar/0` segue o mesmo molde, ignorando o estado antigo e voltando para `0`.
+
+:::tip[Vindo de POO]
+Um GenServer é a coisa mais parecida com um **objeto com estado** que você vai encontrar
+em Elixir: ele tem dados internos (o estado) e métodos (a API cliente) que operam sobre
+eles. Mas há duas diferenças cruciais.
+
+Primeiro, o estado é **realmente isolado**: ninguém de fora consegue uma referência para
+mutá-lo direto, como faria com um campo público em Java. Toda mudança passa por uma
+mensagem.
+
+Segundo, as chamadas são **serializadas**: o GenServer processa **uma mensagem por vez**,
+em fila. Mesmo que mil processos chamem `incrementar/1` ao mesmo tempo, o servidor as
+atende em sequência. Você ganha _thread safety_ **de graça**, sem `synchronized`, sem
+`lock`, sem `mutex`. É a concorrência sem as dores de cabeça da memória compartilhada.
+:::
+
+## 📖 `handle_info/2`: mensagens fora do `call`/`cast`
+
+`handle_call` trata mensagens de `GenServer.call`; `handle_cast` trata as de
+`GenServer.cast`. Mas um processo pode receber mensagens **comuns**, enviadas com `send`
+ou por timers do próprio sistema — que não passam por nenhum dos dois. Essas caem em
+`handle_info/2`.
+
+O caso mais comum é o **trabalho periódico** com `Process.send_after/3`, que agenda uma
+mensagem para o futuro:
+
+```elixir
+defmodule Relogio do
+  use GenServer
+
+  def start_link(_opts \\ []) do
+    GenServer.start_link(__MODULE__, 0, name: __MODULE__)
+  end
+
+  def ticks do
+    GenServer.call(__MODULE__, :ticks)
+  end
+
+  @impl true
+  def init(estado) do
+    Process.send_after(self(), :tick, 100)  # agenda o 1º tick em 100ms
+    {:ok, estado}
+  end
+
+  @impl true
+  def handle_info(:tick, contador) do
+    Process.send_after(self(), :tick, 100)  # reagenda o próximo
+    {:noreply, contador + 1}
+  end
+
+  @impl true
+  def handle_call(:ticks, _from, contador) do
+    {:reply, contador, contador}
+  end
+end
+```
+
+A mensagem `:tick` não vem de um `call` nem de um `cast` — vem de um timer. Por isso ela é
+tratada em `handle_info/2`, que conta mais um e reagenda o próximo. É assim que se faz um
+_loop_ periódico dentro de um GenServer.
+
+## 📖 `handle_continue/2`: trabalho pesado fora do `init`
+
+O `init/1` roda **dentro** do `start_link` — quem chamou `start_link` fica **bloqueado** até o
+`init` retornar. Se você fizer algo demorado ali (carregar um arquivo grande, consultar um
+banco, aquecer um cache), você **atrasa a partida** do processo e, numa árvore de supervisão,
+prende o **Supervisor inteiro** esperando aquele filho subir.
+
+A forma idiomática (desde o Elixir 1.7) de adiar esse trabalho é o **`handle_continue/2`**.
+O `init` retorna rápido com `{:ok, estado, {:continue, termo}}`; logo depois de o processo
+estar de pé, o GenServer chama `handle_continue(termo, estado)` — onde o trabalho pesado roda
+**sem segurar** o `start_link`, e **antes** de qualquer outra mensagem ser atendida.
+
+```elixir
+defmodule Cache do
+  use GenServer
+
+  def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+  def buscar(chave), do: GenServer.call(__MODULE__, {:buscar, chave})
+
+  @impl true
+  def init(_arg) do
+    # volta IMEDIATAMENTE; o start_link não espera o carregamento pesado
+    {:ok, %{}, {:continue, :carregar}}
+  end
+
+  @impl true
+  def handle_continue(:carregar, _estado) do
+    dados = carregar_do_banco()   # trabalho pesado, agora fora do init
+    {:noreply, dados}
+  end
+
+  @impl true
+  def handle_call({:buscar, chave}, _from, dados) do
+    {:reply, Map.get(dados, chave), dados}
+  end
+
+  defp carregar_do_banco, do: %{exemplo: 42}  # simulação
+end
+```
+
+Como o `handle_continue` roda **antes** de qualquer `call`/`cast` da fila, quando o primeiro
+`buscar/1` chegar o cache já estará carregado — você ganha a inicialização assíncrona **sem**
+abrir uma janela em que o estado ainda está vazio.
+
+## 📖 Resposta adiada: `{:noreply, ...}` + `GenServer.reply/2`
+
+Vimos nos erros comuns que **não** se deve bloquear um `handle_call` com trabalho lento, porque
+o servidor atende uma mensagem por vez. Mas e se a **resposta** depende desse trabalho lento?
+A saída é **não responder na hora**: guarde o `from` (o segundo argumento do `handle_call`),
+devolva `{:noreply, estado}` para **liberar** o servidor, faça o trabalho em outro processo e,
+quando o resultado chegar, responda com **`GenServer.reply(from, resultado)`**.
+
+```elixir
+defmodule Lento do
+  use GenServer
+
+  def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+  def calcular(n), do: GenServer.call(__MODULE__, {:calcular, n})
+
+  @impl true
+  def init(_), do: {:ok, nil}
+
+  @impl true
+  def handle_call({:calcular, n}, from, estado) do
+    # NÃO calcula aqui: delega a um Task e adia a resposta
+    Task.start(fn ->
+      resultado = trabalho_pesado(n)
+      GenServer.reply(from, resultado)   # responde a quem chamou, mais tarde
+    end)
+
+    {:noreply, estado}   # libera o servidor para a próxima mensagem
+  end
+
+  defp trabalho_pesado(n) do
+    Process.sleep(1_000)
+    n * n
+  end
+end
+```
+
+Para **quem chamou**, `Lento.calcular(9)` continua sendo um `call` síncrono: ele bloqueia até
+o `GenServer.reply/2` chegar e recebe `81`. A diferença é que o **servidor** não ficou preso
+nesse 1 segundo — durante o cálculo, ele já podia atender outros clientes. É assim que se
+mantém um GenServer **responsivo** mesmo com operações lentas.
+
+## 📖 O ciclo de vida, em resumo
+
+Juntando as peças, o fluxo de um GenServer é:
+
+1. Alguém chama `start_link` → o processo nasce → o GenServer chama **`init/1`** → o
+   `{:ok, estado}` define o estado inicial.
+2. Mensagens chegam e são tratadas **uma por vez**:
+   - de `GenServer.call` → **`handle_call/3`** (responde com `{:reply, resp, estado}`);
+   - de `GenServer.cast` → **`handle_cast/2`** (segue com `{:noreply, estado}`);
+   - mensagens cruas (`send`, timers) → **`handle_info/2`**.
+3. Cada callback devolve o **novo estado**, que é passado para o tratamento da **próxima**
+   mensagem.
+
+O estado nunca é variável global nem campo mutável: ele **flui** de um callback para o
+seguinte, como argumento. Puro estilo funcional, escondido atrás de uma fachada
+conveniente.
+
+## 🧪 Experimente no IEx
+
+Salve o módulo `Contador` (lá de cima) em um arquivo `contador.exs` e abra o IEx
+carregando-o com `iex contador.exs`. Depois experimente, linha por linha:
+
+```elixir
+# 1. Inicia o servidor com estado inicial 5 (e o nomeia como Contador)
+iex> Contador.start_link(5)
+{:ok, #PID<0.121.0>}
+
+# 2. call: síncrono, devolve o valor de verdade
+iex> Contador.valor()
+5
+
+# 3. cast: assíncrono, devolve :ok na hora (não o novo valor!)
+iex> Contador.incrementar()
+:ok
+
+# 4. Confirmando que o estado mudou de fato
+iex> Contador.valor()
+6
+
+# 5. Incrementando com um passo maior
+iex> Contador.incrementar(10)
+:ok
+iex> Contador.valor()
+16
+
+# 6. Resetando
+iex> Contador.resetar()
+:ok
+iex> Contador.valor()
+0
+```
+
+Repare na pegadinha do passo 3: `incrementar/1` usa `cast`, então ela **sempre** devolve
+`:ok`, **nunca** o novo número. Para ler o valor, você precisa de um `call` separado
+(`valor/0`). Confundir esses dois retornos é um dos enganos mais comuns no começo.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Colocar lógica pesada dentro de um `handle_call` bloqueia o servidor inteiro.** Como o
+GenServer processa **uma mensagem por vez**, enquanto um callback não retorna, **todas** as
+outras chamadas ficam na fila esperando. Se um `handle_call` faz um `Process.sleep`, uma
+consulta HTTP lenta ou um cálculo demorado, todo mundo trava junto.
+
+```elixir
+iex> GenServer.call(Lento, :trava, 500)
+** (exit) exited in: GenServer.call(Lento, :trava, 500)
+    ** (EXIT) time out
+```
+
+Por padrão, `GenServer.call` espera **5 segundos** por uma resposta; se o servidor estiver
+ocupado demais e estourar esse prazo, quem chamou recebe um `exit` de _timeout_. A solução
+é **não fazer trabalho demorado dentro do callback**: delegue a tarefa a um `Task` separado, ou
+devolva `{:noreply, ...}` e responda depois com `GenServer.reply/2` (veja a seção "Resposta
+adiada" acima). E, para trabalho pesado de **inicialização**, use `handle_continue/2` em vez
+de carregar tudo no `init`.
+:::
+
+Outros tropeços frequentes:
+
+- **Confundir `call` com `cast`.** Use `call` quando precisa de **resposta** ou quer
+  garantir que a operação **terminou** antes de prosseguir. Use `cast` para "dispare e
+  esqueça". Um `cast` sempre devolve `:ok` na hora, mesmo que o servidor ainda nem tenha
+  processado a mensagem — não confie nele para saber se algo deu certo.
+- **Tentar acessar o estado de fora.** Não existe `Contador.estado` mágico. O estado vive
+  dentro do processo; a **única** forma de lê-lo é mandar uma mensagem (um `call`) que o
+  devolva.
+- **Esquecer de devolver o estado.** Todo `handle_*` precisa devolver a tupla certa
+  (`{:reply, resp, estado}`, `{:noreply, estado}`, ...). Se você esquece o estado ou
+  devolve algo torto, o GenServer trava com erro de retorno inválido.
+- **Iniciar o servidor duas vezes com o mesmo nome.** Como `name: __MODULE__` registra um
+  nome único, um segundo `start_link` devolve `{:error, {:already_started, pid}}`.
+
+## ✏️ Exercícios
+
+Em cada exercício, escreva o módulo completo em um arquivo `.exs`, carregue com `iex
+arquivo.exs` e teste **antes** de abrir a solução.
+
+**1. 🟢** Implemente um GenServer `Pilha` (uma stack). A API deve ter `push/1` (assíncrono,
+empilha um valor), `pop/0` (síncrono, remove e devolve o topo) e `ver/0` (síncrono, devolve
+a lista inteira). Decida qual operação é `call` e qual é `cast`. Quando a pilha estiver
+vazia, `pop/0` deve devolver `:vazia`.
+
+**2. 🟢** A partir do `Contador` da lição, adicione uma operação `decrementar/1` (assíncrona)
+que subtrai `passo` do estado. Teste incrementando 10 e decrementando 3, e confirme que o
+valor final é 7.
+
+**3. 🟡** Crie um GenServer `Termometro` que recebe leituras de temperatura e calcula a média.
+A API tem `registrar/1` (assíncrono, registra uma leitura) e `media/0` (síncrono, devolve a
+média de todas as leituras). Use um **mapa** como estado, com as leituras acumuladas. Teste
+registrando 20, 30 e 40, e confirme que a média é `30.0`.
+
+**4. 🟡** Pegue o `KV` (um _key-value store_) abaixo e complete-o: `put/2` deve ser
+assíncrono e `get/1` síncrono. Para uma chave inexistente, `get/1` deve devolver `nil`.
+
+```elixir
+defmodule KV do
+  use GenServer
+  def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, %{}, name: __MODULE__)
+  # ... complete put/2, get/1, init/1, handle_call/3 e handle_cast/2
+end
+```
+
+**5. 🔴** Estenda o `Relogio` (da seção de `handle_info`) para que ele possa ser **pausado** e
+**retomado**. Adicione `pausar/0` e `retomar/0` (assíncronos) que ligam/desligam a contagem.
+Dica: guarde no estado um mapa com `contador` e um booleano `ativo?`; em `handle_info(:tick,
+...)` só incremente e reagende se estiver ativo.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Pilha do
+  use GenServer
+
+  def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
+  def push(valor), do: GenServer.cast(__MODULE__, {:push, valor})
+  def pop, do: GenServer.call(__MODULE__, :pop)
+  def ver, do: GenServer.call(__MODULE__, :ver)
+
+  @impl true
+  def init(estado), do: {:ok, estado}
+
+  @impl true
+  def handle_cast({:push, valor}, pilha), do: {:noreply, [valor | pilha]}
+
+  @impl true
+  def handle_call(:pop, _from, []), do: {:reply, :vazia, []}
+  def handle_call(:pop, _from, [topo | resto]), do: {:reply, topo, resto}
+  def handle_call(:ver, _from, pilha), do: {:reply, pilha, pilha}
+end
+
+# Pilha.start_link()
+# Pilha.push(1); Pilha.push(2); Pilha.push(3)
+# Pilha.ver()  # => [3, 2, 1]
+# Pilha.pop()  # => 3
+# Pilha.ver()  # => [2, 1]
+```
+
+`push` é `cast` (não precisa de resposta); `pop` e `ver` são `call` (devolvem dados). Note
+o uso de pattern matching em `handle_call/3`: uma cláusula para a lista vazia, outra para
+`[topo | resto]`.
+
+**2.**
+
+```elixir
+def decrementar(passo \\ 1) do
+  GenServer.cast(__MODULE__, {:decrementar, passo})
+end
+
+@impl true
+def handle_cast({:decrementar, passo}, estado) do
+  {:noreply, estado - passo}
+end
+
+# Contador.start_link(0)
+# Contador.incrementar(10); Contador.decrementar(3)
+# Contador.valor()  # => 7
+```
+
+**3.**
+
+```elixir
+defmodule Termometro do
+  use GenServer
+
+  def start_link(_opts \\ []) do
+    GenServer.start_link(__MODULE__, %{leituras: [], media: 0.0}, name: __MODULE__)
+  end
+
+  def registrar(temp), do: GenServer.cast(__MODULE__, {:registrar, temp})
+  def media, do: GenServer.call(__MODULE__, :media)
+
+  @impl true
+  def init(estado), do: {:ok, estado}
+
+  @impl true
+  def handle_cast({:registrar, temp}, %{leituras: leituras}) do
+    novas = [temp | leituras]
+    media = Enum.sum(novas) / length(novas)
+    {:noreply, %{leituras: novas, media: media}}
+  end
+
+  @impl true
+  def handle_call(:media, _from, estado), do: {:reply, estado.media, estado}
+end
+
+# Termometro.start_link()
+# Termometro.registrar(20); Termometro.registrar(30); Termometro.registrar(40)
+# Termometro.media()  # => 30.0
+```
+
+**4.**
+
+```elixir
+defmodule KV do
+  use GenServer
+
+  def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, %{}, name: __MODULE__)
+  def put(chave, valor), do: GenServer.cast(__MODULE__, {:put, chave, valor})
+  def get(chave), do: GenServer.call(__MODULE__, {:get, chave})
+
+  @impl true
+  def init(estado), do: {:ok, estado}
+
+  @impl true
+  def handle_call({:get, chave}, _from, estado) do
+    {:reply, Map.get(estado, chave), estado}
+  end
+
+  @impl true
+  def handle_cast({:put, chave, valor}, estado) do
+    {:noreply, Map.put(estado, chave, valor)}
+  end
+end
+
+# KV.start_link()
+# KV.put(:nome, "Ana")
+# KV.get(:nome)   # => "Ana"
+# KV.get(:idade)  # => nil
+```
+
+`Map.get/2` já devolve `nil` para chaves ausentes, então não precisamos tratar esse caso à
+mão.
+
+**5.**
+
+```elixir
+defmodule Relogio do
+  use GenServer
+
+  def start_link(_opts \\ []) do
+    GenServer.start_link(__MODULE__, %{contador: 0, ativo?: true}, name: __MODULE__)
+  end
+
+  def ticks, do: GenServer.call(__MODULE__, :ticks)
+  def pausar, do: GenServer.cast(__MODULE__, :pausar)
+  def retomar, do: GenServer.cast(__MODULE__, :retomar)
+
+  @impl true
+  def init(estado) do
+    Process.send_after(self(), :tick, 100)
+    {:ok, estado}
+  end
+
+  @impl true
+  def handle_info(:tick, %{ativo?: true, contador: c} = estado) do
+    Process.send_after(self(), :tick, 100)
+    {:noreply, %{estado | contador: c + 1}}
+  end
+
+  def handle_info(:tick, %{ativo?: false} = estado) do
+    Process.send_after(self(), :tick, 100)  # continua o timer, mas não conta
+    {:noreply, estado}
+  end
+
+  @impl true
+  def handle_cast(:pausar, estado), do: {:noreply, %{estado | ativo?: false}}
+  def handle_cast(:retomar, estado), do: {:noreply, %{estado | ativo?: true}}
+
+  @impl true
+  def handle_call(:ticks, _from, estado), do: {:reply, estado.contador, estado}
+end
+
+# Relogio.start_link()
+# Process.sleep(250); Relogio.ticks()  # => ~2
+# Relogio.pausar(); Process.sleep(250); Relogio.ticks()  # => continua ~2
+# Relogio.retomar(); Process.sleep(250); Relogio.ticks() # => volta a subir
+```
+
+Duas cláusulas de `handle_info(:tick, ...)` usam pattern matching no campo `ativo?` para
+decidir se incrementam. O timer continua agendando em ambos os casos; só a contagem é que
+para enquanto pausado.
+
+</details>
+
+## 📎 Resumo
+
+- Um **GenServer** é um processo que guarda um **estado** e responde a mensagens **uma de
+  cada vez** — o cavalo de batalha do OTP.
+- O módulo se divide em **API cliente** (funções públicas, rodam no processo de quem chama)
+  e **callbacks do servidor** (rodam dentro do processo do GenServer).
+- `init/1` define o **estado inicial**; cada callback devolve o **novo estado**, que flui
+  para a próxima mensagem.
+- **`handle_call/3`** trata chamadas **síncronas** (`{:reply, resposta, estado}`);
+  **`handle_cast/2`** trata mensagens **assíncronas** (`{:noreply, estado}`);
+  **`handle_info/2`** trata mensagens cruas (`send`, timers).
+- `call` **espera** resposta; `cast` **dispara e esquece** (sempre devolve `:ok` na hora).
+- `init/1` pode devolver mais que `{:ok, estado}`: também `{:stop, motivo}`, `:ignore` ou
+  `{:ok, estado, {:continue, termo}}`; `start_link` pode devolver `{:error, motivo}` ou
+  `{:error, {:already_started, pid}}`.
+- **`handle_continue/2`** roda trabalho pesado de inicialização **fora do `init`**, sem
+  segurar o `start_link`.
+- Para uma resposta que depende de trabalho lento, guarde o `from`, devolva `{:noreply, estado}`
+  e responda depois com **`GenServer.reply(from, resultado)`** — o servidor não fica bloqueado.
+- `start_link` inicia o processo e `name: __MODULE__` o **registra** pelo nome do módulo.
+- O estado é **isolado** e as chamadas **serializadas**: você ganha _thread safety_ sem
+  locks — mas **nunca** bloqueie um callback com trabalho pesado, ou o servidor inteiro
+  trava.
+
+## ➡️ Próximos passos
+
+Um GenServer sozinho ainda pode **falhar** — e quando ele morre, leva o estado junto. O que
+mantém os sistemas Elixir de pé é colocar esses servidores sob a vigilância de um
+processo que os **reinicia** automaticamente quando algo dá errado. Essa é a peça que
+realiza a famosa filosofia _"let it crash"_.
+
+👉 [Supervisor](./supervisor)

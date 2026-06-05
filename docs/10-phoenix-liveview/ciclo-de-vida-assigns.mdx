@@ -1,0 +1,452 @@
+---
+sidebar_position: 3
+title: "Ciclo de vida e assigns"
+description: "mount, assigns e render: como o estado do LiveView vive e gera a interface."
+---
+
+# Ciclo de vida e assigns
+
+No primeiro contato com o LiveView, o `mount` parecia só "o lugar onde a tela começa".
+Agora vamos abrir essa caixa preta. Um LiveView tem um **ciclo de vida** bem definido, e
+todo o seu estado mora em um lugar só — os **assigns**. Quando esse estado muda, a tela se
+re-renderiza sozinha. Entender esse trio — `mount`, `assign` e `render` — é entender como
+uma página inteira "respira".
+
+## 🎯 O que você vai aprender
+
+- As três peças do ciclo: **`mount/3`** (preparar o estado), **`assign`** (guardar estado) e
+  **`render/1`** (gerar a interface a partir dele).
+- Por que o `mount/3` roda **duas vezes** e como `connected?/1` distingue as duas fases.
+- Onde o estado realmente vive: o **`socket.assigns`**.
+- Como uma mudança em um assign vira uma **re-renderização** e um **diff** enviado ao
+  navegador.
+- O que são **`temporary_assigns`** e quando usá-los para não segurar dados na memória.
+
+## 📖 As três peças do ciclo
+
+Um LiveView, no fundo, é um **processo** no servidor que segue sempre o mesmo roteiro:
+
+1. **`mount/3`** roda primeiro. É onde você **prepara o estado inicial** da tela.
+2. **`render/1`** recebe esse estado (os _assigns_) e devolve o **HEEx** — a descrição da
+   interface.
+3. A partir daí, sempre que o estado **muda**, o LiveView chama `render/1` de novo, compara
+   o resultado com o anterior e manda só o que mudou.
+
+O esqueleto mínimo de um LiveView deixa o ciclo bem visível:
+
+```elixir
+defmodule MeuAppWeb.ContadorLive do
+  use MeuAppWeb, :live_view
+
+  # 1. Prepara o estado inicial e o guarda no socket.
+  def mount(_params, _session, socket) do
+    {:ok, assign(socket, contador: 0)}
+  end
+
+  # 2. Recebe os assigns e descreve a interface a partir deles.
+  def render(assigns) do
+    ~H"""
+    <p>Valor atual: {@contador}</p>
+    """
+  end
+end
+```
+
+Repare que `render/1` **não recebe nenhum argumento solto** — ele recebe `assigns`, um mapa
+com todo o estado da tela, e dentro do `~H` acessa cada valor com `@nome` (que é só açúcar
+para `assigns.nome`). O `mount/3` colocou `contador: 0` ali dentro; o `render/1` lê.
+
+:::tip[Vindo de POO]
+Se você pensa em React, a analogia quase encaixa: o `mount/3` lembra o `constructor`/
+`useState` inicial (onde você define o estado inicial) e o `render/1` lembra o método
+`render`/o corpo do componente que devolve a marcação a partir do estado. Mas há uma
+diferença que muda tudo: no React, o estado vive **no navegador**, no JavaScript do
+cliente. Aqui, o estado vive **no servidor**, dentro de um processo Elixir. A tela do
+usuário é só um reflexo desse estado remoto.
+:::
+
+## 📖 `mount/3` roda **duas** vezes
+
+Esta é a parte que mais surpreende quem está começando — e a que mais causa bugs se
+ignorada. Em produção, o `mount/3` de um LiveView é chamado **duas vezes** numa única visita:
+
+1. **Na requisição HTTP inicial.** Quando o usuário abre a URL, o Phoenix processa um
+   request HTTP normal, chama o `mount/3`, renderiza o HTML **completo** e o envia. Isso é o
+   que faz a tela aparecer rápido e o que os buscadores enxergam. Esse processo é
+   efêmero — termina assim que a resposta vai embora.
+2. **Ao conectar o WebSocket.** Logo depois, o JavaScript do LiveView (que já vem pronto)
+   abre a conexão WebSocket persistente. Para iniciar a tela "viva", o `mount/3` é chamado
+   **de novo**, agora dentro do processo de longa duração que vai segurar o estado e tratar
+   os eventos dali em diante.
+
+Por que isso importa? Porque **todo código no `mount/3` roda nas duas fases**. Se você fizer
+algo caro lá — uma consulta pesada ao banco, uma chamada a uma API externa, abrir uma
+inscrição em um tópico — isso vai acontecer **duas vezes**, e parte do esforço da primeira
+vez é jogado fora (o processo HTTP morre logo em seguida).
+
+### `connected?/1`: "já estou na conexão viva?"
+
+A função `connected?/1` responde exatamente isso. Ela devolve `false` durante a primeira
+fase (HTTP) e `true` quando o `mount/3` está rodando dentro da conexão WebSocket. Use-a para
+**adiar o trabalho caro** até a fase em que ele realmente vale a pena:
+
+```elixir
+def mount(_params, _session, socket) do
+  socket =
+    if connected?(socket) do
+      # Só na conexão viva: trabalho que não precisa rodar na carga HTTP.
+      Phoenix.PubSub.subscribe(MeuApp.PubSub, "pedidos")
+      assign(socket, pedidos: Pedidos.listar())
+    else
+      # Na carga HTTP inicial: um estado leve, só para o primeiro HTML sair rápido.
+      assign(socket, pedidos: [])
+    end
+
+  {:ok, socket}
+end
+```
+
+Na fase HTTP, entregamos uma tela mínima (uma lista vazia) e nos inscrevemos em **nada**. Na
+fase conectada, aí sim buscamos os dados de verdade e abrimos a inscrição no PubSub. O
+usuário vê o HTML quase instantâneo e, milissegundos depois, a versão completa chega pelo
+WebSocket.
+
+:::note
+Nem todo trabalho precisa ser adiado. Se a consulta é barata e você quer o HTML inicial já
+com os dados (bom para SEO, por exemplo), pode buscá-los direto. A regra prática é: o que for
+**caro** ou **só fizer sentido na conexão viva** (como inscrições em PubSub) vai dentro do
+`if connected?(socket)`.
+:::
+
+## 📖 Segurança no `mount`: autorizar antes, confiar em nada da URL
+
+O `mount/3` é a **porta de entrada** da tela — e, por isso, o lugar certo para garantir
+**quem** pode estar ali e **a quê** essa pessoa tem acesso. Duas regras valem para qualquer
+LiveView que mostre dados de verdade.
+
+**1. Exija e autorize o usuário ANTES do `mount`.** Não espalhe `if usuario == nil` por dentro
+de cada `mount`. O Phoenix oferece o **`on_mount`** (um _hook_ que roda antes do seu `mount/3`)
+agrupado por **`live_session`** no router. Assim, um grupo inteiro de rotas vivas exige usuário
+autenticado de forma centralizada — e a verificação acontece **antes** do seu código rodar:
+
+```elixir
+# lib/meu_app_web/router.ex
+live_session :autenticado, on_mount: {MeuAppWeb.UserAuth, :require_authenticated_user} do
+  live "/produtos", ProdutoLive.Index, :index
+  live "/produtos/:id", ProdutoLive.Show, :show
+end
+```
+
+O `mix phx.gen.auth` já gera esse `on_mount` para você. O _hook_ devolve `{:cont, socket}` (pode
+seguir) ou `{:halt, redirect(...)}` (barra e redireciona ao login) — e seu `mount/3` só executa
+no caso autorizado, podendo contar com `socket.assigns.current_user` já preenchido.
+
+**2. Trate os params da URL como entrada NÃO confiável.** Um `%{"id" => id}` que chega no
+`mount/3` ou no `handle_params/3` é só texto que **veio do navegador** — o usuário pode digitar
+qualquer id na barra de endereços. Carregar o recurso "por id" sem checar **dono** é uma falha
+clássica (o famoso _IDOR_: trocar o id na URL e ver o dado de outra pessoa). A correção é
+**autorizar o acesso ao recurso**, não apenas buscá-lo:
+
+```elixir
+def mount(%{"id" => id}, _session, socket) do
+  # ❌ Carrega por id e confia: qualquer um vê qualquer produto.
+  # produto = Catalogo.get_produto!(id)
+
+  # ✅ Escopado pelo dono: só acha o que pertence ao usuário atual.
+  produto = Catalogo.get_produto!(socket.assigns.current_user, id)
+  {:ok, assign(socket, produto: produto)}
+end
+```
+
+Repare no padrão: a busca recebe o `current_user` e filtra por ele no banco (um `where` por
+`user_id`). Se o id não for do usuário, a consulta **não encontra** e levanta — exatamente o que
+você quer. Autenticar ("quem é você") é o `on_mount`; autorizar ("você pode ver **este**
+recurso") é escopar a query pelo dono.
+
+:::warning
+**A validação no cliente não conta.** Esconder um link ou um botão no HEEx **não** protege nada
+— a rota continua acessível direto pela URL e pelo WebSocket. Toda decisão de acesso precisa
+acontecer no **servidor**: `on_mount`/`live_session` para o usuário, e query escopada pelo dono
+para o recurso. O HEEx só reflete a decisão; ele nunca a toma.
+:::
+
+## 📖 Onde o estado vive: `socket.assigns`
+
+O `socket` é a estrutura que o LiveView passa de função em função carregando **tudo** sobre
+a sessão daquela tela. O estado que você controla fica em um campo dele: `socket.assigns`,
+um mapa comum.
+
+Você **não** mexe nesse mapa na mão. Em vez disso, usa as funções `assign/2` e `assign/3`,
+que devolvem um **novo** socket com o assign atualizado — fiel ao espírito imutável do
+Elixir:
+
+```elixir
+# assign/3: uma chave de cada vez.
+socket = assign(socket, :contador, 10)
+
+# assign/2: várias chaves de uma vez, via mapa ou keyword list.
+socket = assign(socket, contador: 10, nome: "Ana", carregando: false)
+```
+
+Para **derivar** um valor a partir do que já está no socket, há `update/3`, que recebe o
+valor atual e devolve o novo — evitando que você leia e escreva manualmente:
+
+```elixir
+# Some 1 ao contador atual, seja ele qual for.
+socket = update(socket, :contador, fn atual -> atual + 1 end)
+# Forma curta com captura:
+socket = update(socket, :contador, &(&1 + 1))
+```
+
+O ponto central: **o estado da tela é o `socket.assigns`**. Não há variáveis globais, nem um
+"objeto componente" com campos mutáveis. Há um mapa imutável que viaja com o socket, e cada
+`assign` produz a próxima versão dele.
+
+:::tip[Vindo de POO]
+Em React, você tem `state` (interno, que o componente gerencia) e `props` (que vêm de fora,
+do componente pai). No LiveView, **ambos** acabam virando assigns no mesmo `socket.assigns` —
+não existe a distinção rígida entre os dois. E onde o React te obriga a chamar `setState`/o
+_setter_ do `useState` para mudar o estado (mutação local), aqui você nunca muta: cada
+`assign` devolve um socket **novo**, e é esse novo socket que você retorna das suas funções.
+É a diferença entre `this.state.x = 5` (proibido em React, impossível aqui) e produzir um
+novo estado a cada passo.
+:::
+
+## 📖 `render/1` e a re-renderização por diff
+
+O `render/1` é uma **função pura do estado**: dado o mesmo `assigns`, ele sempre produz o
+mesmo HEEx. Ele descreve **como a tela deveria ser** para aquele estado — não dá comandos do
+tipo "mude esse texto", apenas declara o resultado.
+
+```elixir
+def render(assigns) do
+  ~H"""
+  <section>
+    <h1>{@titulo}</h1>
+    <p>Você tem {@nao_lidas} mensagens não lidas.</p>
+  </section>
+  """
+end
+```
+
+Quando um assign muda, o LiveView **não** redesenha a tela inteira nem recarrega a página.
+Ele faz o seguinte:
+
+1. Chama `render/1` de novo com o novo `assigns`.
+2. Compara o resultado com a renderização anterior.
+3. Envia pelo WebSocket **apenas o diff** — os pedacinhos de texto que de fato mudaram.
+4. O JavaScript do LiveView aplica esse diff no DOM, no lugar certo.
+
+Por isso o HEEx separa as **partes estáticas** (o HTML que nunca muda) das **partes
+dinâmicas** (os `{@...}`). Só as dinâmicas entram no diff. Se `@nao_lidas` passa de 3 para 4,
+o que viaja pela rede é praticamente só o número `4` — não a `<section>` inteira.
+
+A consequência prática para você é libertadora: **você nunca manipula o DOM**. Você só muda
+assigns e descreve a interface; o LiveView cuida de fazer a tela alcançar esse novo estado da
+forma mais enxuta possível.
+
+## 📖 `temporary_assigns`: estado que não precisa morar na memória
+
+Como cada LiveView é um processo de longa duração, **tudo que está nos assigns ocupa
+memória** enquanto a tela estiver aberta. Na maioria dos casos, ótimo. Mas às vezes você tem
+um dado grande que serve **só para renderizar uma vez** e não precisa ser guardado — uma
+lista enorme de logs, por exemplo, que você só anexa e nunca relê no servidor.
+
+Para isso existem os **`temporary_assigns`**. Você declara, no retorno do `mount/3`, que
+certo assign deve **voltar ao valor padrão logo após cada renderização**:
+
+```elixir
+def mount(_params, _session, socket) do
+  socket = assign(socket, mensagens: carregar_mensagens())
+  # Depois de renderizar, :mensagens volta a ser [] no servidor.
+  {:ok, socket, temporary_assigns: [mensagens: []]}
+end
+```
+
+O LiveView usa o valor para renderizar, manda o diff e então **descarta** o conteúdo,
+deixando só `[]` na memória do processo. A tela do usuário continua mostrando tudo (o DOM já
+recebeu o HTML), mas o servidor não está mais segurando aquela lista gigante.
+
+:::note
+`temporary_assigns` é uma otimização de **memória** para casos específicos de "renderiza e
+esquece". Para coleções grandes que precisam mudar com o tempo (inserir, atualizar, remover
+itens), a ferramenta moderna são os **streams**, que veremos mais à frente no módulo. Comece
+sem `temporary_assigns`; adote-os só quando a memória do processo for um problema real.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Fazer trabalho pesado direto no `mount/3`, sem `connected?/1`.** Lembre que o `mount/3`
+roda **duas vezes** (HTTP e WebSocket). Uma consulta cara ou uma chamada a API externa
+escrita assim:
+
+```elixir
+def mount(_params, _session, socket) do
+  # ❌ Roda nas DUAS fases — o esforço da fase HTTP é jogado fora.
+  dados = RelatorioPesado.gerar()
+  {:ok, assign(socket, dados: dados)}
+end
+```
+
+vai executar duas vezes a cada visita. Proteja o trabalho caro com `if connected?(socket)`,
+entregando um estado leve na fase HTTP.
+:::
+
+Outros tropeços frequentes:
+
+- **Usar no `render/1` um assign que nunca foi definido.** Acessar `@total` sem ter feito
+  `assign(socket, :total, ...)` em algum momento gera erro de _key not found_ ao renderizar.
+  Garanta que **todo** assign usado no HEEx seja inicializado já no `mount/3`.
+- **Definir um assign e esquecer de usá-lo.** O contrário do anterior: você faz
+  `assign(socket, :rascunho, ...)`, mas nunca o referencia no `render/1`. Isso não quebra,
+  mas ocupa memória do processo à toa. Se um assign não aparece na tela nem é lido em lugar
+  nenhum, provavelmente ele não deveria estar lá.
+- **Tentar "mutar" o socket.** Escrever algo como `socket.assigns.contador = 1` não existe em
+  Elixir. Use sempre `assign/2,3` ou `update/3`, que devolvem um **novo** socket — e não
+  esqueça de **retornar** esse novo socket da sua função.
+- **Esquecer o `~H` (ou `~p` nas rotas).** Um template precisa do sigil `~H` para virar HEEx
+  de verdade; uma string comum não será compilada como template nem participará dos diffs.
+
+## ✏️ Exercícios
+
+Estes exercícios são para **raciocinar sobre o ciclo de vida** — você pode resolvê-los no
+papel e, se tiver um projeto Phoenix à mão (`mix phx.new meu_app` e depois `mix deps.get`),
+testar de verdade criando um LiveView e uma rota `live "/contador", ContadorLive`.
+
+**1. 🟢** Escreva o `mount/3` de um LiveView chamado `RelogioLive` que inicializa um assign
+`:agora` com `DateTime.utc_now()`. Em seguida, escreva um `render/1` que mostre esse valor
+dentro de um `<p>`.
+
+**2. 🟢** Você tem um LiveView com `assign(socket, :itens, [])`. Escreva uma linha que use
+`update/3` para **adicionar** o item `"novo"` à frente da lista de `:itens`, sem ler o valor
+atual manualmente.
+
+**3. 🟡** Explique, em uma ou duas frases, por que o código abaixo faz uma chamada à API
+externa **duas vezes** por visita e reescreva o `mount/3` para que a chamada aconteça
+**apenas** na conexão viva.
+
+```elixir
+def mount(_params, _session, socket) do
+  cotacao = ApiExterna.cotacao_do_dolar()
+  {:ok, assign(socket, cotacao: cotacao)}
+end
+```
+
+**4. 🟡** Um LiveView exibe uma lista enorme de notificações que só é renderizada e nunca
+mais relida no servidor. Escreva o retorno do `mount/3` usando `temporary_assigns` para que o
+assign `:notificacoes` não fique ocupando memória depois de renderizado. Explique em uma
+frase o que acontece com o conteúdo após a renderização.
+
+**5. 🔴** Considere o fluxo abaixo (pseudo-ciclo de um LiveView com um único assign
+`:contador`). Diga **quantas vezes** `render/1` é chamado e **qual diff** (aproximado) viaja
+pela rede em cada re-renderização. O HEEx é
+`<p>Total: {@contador}</p>`.
+
+```text
+mount      -> assign(:contador, 0)
+evento A   -> update(:contador, &(&1 + 1))   # vira 1
+evento B   -> update(:contador, &(&1 + 1))   # vira 2
+evento C   -> assign(:contador, 2)           # continua 2
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule MeuAppWeb.RelogioLive do
+  use MeuAppWeb, :live_view
+
+  def mount(_params, _session, socket) do
+    {:ok, assign(socket, agora: DateTime.utc_now())}
+  end
+
+  def render(assigns) do
+    ~H"""
+    <p>Agora é: {@agora}</p>
+    """
+  end
+end
+```
+
+**2.**
+
+```elixir
+socket = update(socket, :itens, fn itens -> ["novo" | itens] end)
+# ou, na forma curta:
+socket = update(socket, :itens, &["novo" | &1])
+```
+
+O `update/3` recebe a lista atual e devolve a nova, sem você precisar lê-la antes.
+
+**3.**
+
+A chamada acontece duas vezes porque `mount/3` roda na **fase HTTP** e de novo na **fase
+WebSocket**, e o código está fora de qualquer proteção. Para rodar só na conexão viva:
+
+```elixir
+def mount(_params, _session, socket) do
+  socket =
+    if connected?(socket) do
+      assign(socket, cotacao: ApiExterna.cotacao_do_dolar())
+    else
+      assign(socket, cotacao: nil)
+    end
+
+  {:ok, socket}
+end
+```
+
+Na fase HTTP entregamos `nil` (uma tela leve); na conexão viva buscamos a cotação de verdade.
+
+**4.**
+
+```elixir
+def mount(_params, _session, socket) do
+  socket = assign(socket, notificacoes: carregar_notificacoes())
+  {:ok, socket, temporary_assigns: [notificacoes: []]}
+end
+```
+
+Após a renderização, o assign `:notificacoes` volta a ser `[]` no servidor: o conteúdo é
+usado para gerar o diff e então **descartado** da memória do processo, enquanto o DOM do
+usuário continua exibindo a lista.
+
+**5.**
+
+`render/1` é chamado **4 vezes** no total: uma vez no `mount` (renderização inicial) e uma
+vez após cada um dos três eventos. Os diffs:
+
+- Após o evento A (`0 -> 1`): viaja o valor `1` (só a parte dinâmica `{@contador}`).
+- Após o evento B (`1 -> 2`): viaja o valor `2`.
+- Após o evento C (`2 -> 2`): o valor **não mudou**, então o diff é **vazio** — nada
+  relevante trafega, porque o LiveView só envia o que de fato mudou.
+
+A parte estática (`<p>Total: ... </p>`) **nunca** entra nos diffs; só a expressão dinâmica.
+
+</details>
+
+## 📎 Resumo
+
+- O ciclo de vida de um LiveView é **`mount/3`** (prepara o estado) → **`render/1`** (gera o
+  HEEx a partir do estado) → **re-renderização** sempre que um assign muda.
+- O **`mount/3` roda duas vezes**: na requisição **HTTP** inicial (HTML completo, rápido) e
+  ao conectar o **WebSocket** (processo de longa duração). Use **`connected?/1`** para adiar o
+  trabalho caro para a fase conectada.
+- O estado da tela vive em **`socket.assigns`**, um mapa imutável. Você o atualiza com
+  **`assign/2,3`** e **`update/3`**, que sempre devolvem um **novo** socket.
+- `render/1` é uma **função pura do estado**: quando um assign muda, o LiveView re-renderiza
+  e envia apenas o **diff** — só as partes dinâmicas, nunca a tela inteira.
+- **`temporary_assigns`** zera um assign após a renderização, poupando memória em dados de
+  "renderiza e esquece".
+
+## ➡️ Próximos passos
+
+Já sabemos onde o estado mora e como ele vira tela. Falta a outra metade da história: como o
+usuário **provoca** mudanças nesse estado. Cliques, teclas e envios de formulário viram
+**eventos** que o servidor trata para atualizar os assigns — e é exatamente isso que veremos
+a seguir.
+
+👉 [Eventos](./eventos)

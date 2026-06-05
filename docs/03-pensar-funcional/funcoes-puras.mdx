@@ -1,0 +1,405 @@
+---
+sidebar_position: 2
+title: "Funções puras"
+description: "Pureza, efeitos colaterais e transparência referencial: por que funções puras facilitam tudo."
+---
+
+# Funções puras
+
+Você já ouviu o termo "função pura" de passagem. Agora vamos levá-lo a sério, porque ele é o
+alicerce do estilo funcional. Quando você entende **o que** torna uma função pura — e por que
+isso importa tanto —, decisões de design que pareciam arbitrárias passam a ter um motivo claro.
+
+## 🎯 O que você vai aprender
+
+- O que define uma **função pura**: mesma entrada → mesma saída, sem **efeitos colaterais**.
+- O que é **transparência referencial** e por que ela facilita raciocinar sobre o código.
+- Como distinguir, na prática, uma função **pura** de uma **impura**.
+- A estratégia de **empurrar os efeitos para as bordas** e manter o **miolo** puro.
+- Por que pureza melhora **testabilidade**, **previsibilidade** e **composição**.
+
+## 📖 As duas regras de uma função pura
+
+Uma função é **pura** quando obedece a duas regras simples:
+
+1. **Determinismo**: para os **mesmos argumentos**, ela devolve **sempre o mesmo resultado**.
+2. **Sem efeitos colaterais**: ela **não muda nada fora dela** — não escreve em disco, não
+   imprime na tela, não acessa banco ou rede, não altera nenhum estado externo.
+
+Em outras palavras: uma função pura **só olha para os argumentos que recebe** e **só produz
+o valor de retorno**. Nada entra "pelas costas", nada sai além do retorno.
+
+```elixir
+# Pura: o resultado depende exclusivamente de `a` e `b`.
+soma = fn a, b -> a + b end
+
+soma.(2, 3) # => 5
+soma.(2, 3) # => 5  (sempre 5, não importa quantas vezes você chame)
+```
+
+```elixir
+# Pura: depende só de `preco` e `taxa`, e não toca em nada externo.
+preco_com_desconto = fn preco, taxa -> preco * (1 - taxa) end
+
+preco_com_desconto.(100, 0.1) # => 90.0
+```
+
+Repare que essas funções são "fechadas em si mesmas": dê os mesmos números e o resultado
+nunca varia. Isso parece óbvio demais para merecer um nome — mas é justamente o que muitas
+funções do mundo real **não** fazem.
+
+## 📖 O que é um efeito colateral
+
+Um **efeito colateral** é qualquer coisa que uma função faz **além** de calcular e devolver
+um valor. Alguns exemplos:
+
+- Imprimir na tela (`IO.puts`).
+- Ler ou gravar um arquivo.
+- Consultar ou escrever em um banco de dados.
+- Fazer uma chamada de rede.
+- Ler a **hora atual** ou gerar um número **aleatório**.
+
+Veja uma função impura. Ela não devolve um valor "calculado" a partir dos argumentos — ela
+**faz algo acontecer no mundo**:
+
+```elixir
+# Impura: o efeito é imprimir na tela. O retorno (:ok) é quase irrelevante.
+cumprimentar = fn nome -> IO.puts("Olá, #{nome}!") end
+
+cumprimentar.("Ana")
+# Olá, Ana!      <- isto apareceu na tela (efeito colateral)
+# :ok            <- e o retorno foi apenas :ok
+```
+
+E uma função impura por **depender de algo externo** — aqui, a hora atual:
+
+```elixir
+# Impura: chamadas em momentos diferentes devolvem resultados diferentes.
+que_horas = fn -> DateTime.utc_now() end
+
+que_horas.() # => ~U[2026-06-04 13:00:01.123Z]
+que_horas.() # => ~U[2026-06-04 13:00:02.456Z]  (resultado diferente!)
+```
+
+Chamada com **os mesmos argumentos** (nenhum, neste caso), ela devolve **valores diferentes**.
+Isso quebra a regra do determinismo: a função é impura.
+
+:::tip[Vindo de POO]
+Em POO, o caso clássico de impureza é o **método que muda o estado interno** do objeto:
+`conta.sacar(50)` altera `this.saldo` e não devolve nada útil. O "resultado" do método é um
+**efeito escondido** — você precisa inspecionar o objeto depois para saber o que mudou.
+
+Pior ainda são os efeitos **invisíveis na assinatura**: um método `calcularTotal()` que, "de
+brinde", grava um log, incrementa um contador estático ou consulta o relógio. Olhando só o
+nome, você jura que é um cálculo puro — mas ele esconde dependências do mundo. No estilo
+funcional, fazemos o oposto: tudo que a função precisa **entra como argumento**, e tudo que
+ela produz **sai como retorno**. Nada escondido.
+:::
+
+## 📖 Transparência referencial: trocar a chamada pelo resultado
+
+Há um teste elegante para saber se uma expressão é pura: a **transparência referencial**.
+
+> Uma expressão é **referencialmente transparente** quando você pode **substituí-la pelo seu
+> resultado** sem mudar o comportamento do programa.
+
+Como `soma.(2, 3)` é pura e sempre vale `5`, qualquer lugar onde aparece `soma.(2, 3)` pode
+ser trocado pelo literal `5`:
+
+```elixir
+soma = fn a, b -> a + b end
+
+resultado = soma.(soma.(1, 2), 3)
+# Posso substituir mentalmente, de dentro para fora:
+#   soma.(soma.(1, 2), 3)
+#   soma.(3, 3)
+#   6
+resultado # => 6
+```
+
+Esse raciocínio "de substituição" é o mesmo que você usa em matemática, e é exatamente o que
+**não** funciona com código impuro. Trocar `que_horas.()` pelo valor `~U[2026-06-04 13:00:01Z]`
+mudaria o programa, porque a próxima chamada daria outra hora. Onde há efeito colateral, a
+substituição quebra — e raciocinar fica mais difícil.
+
+## 📖 Empurre os efeitos para as bordas
+
+"Mas espera — meu programa **precisa** imprimir na tela, salvar no banco, ler do teclado!"
+Claro. Nenhum programa útil é 100% puro: efeitos são o ponto inteiro de existir um software.
+
+A estratégia funcional não é **eliminar** os efeitos, e sim **isolá-los**. A imagem mental é
+uma cebola: um **miolo** grande, puro, cercado por uma **casca** fina onde moram os efeitos.
+
+```text
+   ┌─────────────────────────────┐
+   │  BORDAS (impuras):          │
+   │  ler input, IO, banco, rede │
+   │   ┌───────────────────────┐ │
+   │   │  MIOLO (puro):        │ │
+   │   │  regras de negócio,   │ │
+   │   │  cálculos, decisões   │ │
+   │   └───────────────────────┘ │
+   └─────────────────────────────┘
+```
+
+Em vez de uma função que **lê a hora e decide** a saudação (impura, porque depende do relógio):
+
+```elixir
+# Impura: mistura "ler a hora" (efeito) com "decidir a saudação" (regra).
+saudar = fn ->
+  hora = DateTime.utc_now().hour   # efeito: depende do relógio
+  cond do
+    hora < 12 -> "Bom dia"
+    hora < 18 -> "Boa tarde"
+    true -> "Boa noite"
+  end
+end
+```
+
+Separe as duas responsabilidades. O **cálculo** vira puro (recebe a hora como argumento) e o
+**efeito** de ler o relógio fica na borda, onde é fácil de ver:
+
+```elixir
+# Pura: recebe a hora pronta e só decide. Mesma hora -> mesma saudação.
+saudacao_para = fn hora ->
+  cond do
+    hora < 12 -> "Bom dia"
+    hora < 18 -> "Boa tarde"
+    true -> "Boa noite"
+  end
+end
+
+saudacao_para.(9)  # => "Bom dia"
+saudacao_para.(14) # => "Boa tarde"
+saudacao_para.(21) # => "Boa noite"
+
+# Na borda do sistema, o efeito de ler o relógio acontece UMA vez:
+hora_atual = DateTime.utc_now().hour
+saudacao_para.(hora_atual)
+```
+
+Agora a regra de negócio (qual saudação para qual hora) é trivial de testar: você passa `9`,
+`14`, `21` e confere a saída — sem precisar "viajar no tempo" para testar a madrugada.
+
+## 📖 Por que isso facilita tudo
+
+Pureza não é purismo acadêmico; ela paga três dividendos bem concretos:
+
+- **Testabilidade**: para testar uma função pura, você só precisa de **entradas e saídas**.
+  Nada de preparar um banco, simular o relógio ou capturar o que foi impresso. Dê os
+  argumentos, compare o retorno. Pronto.
+- **Previsibilidade**: como o resultado depende **só** dos argumentos, você entende a função
+  lendo a assinatura dela. Não há "ação à distância" — nenhum estado escondido para te
+  surpreender.
+- **Composição**: o retorno de uma função pura é só um valor, então ele vira naturalmente a
+  **entrada** da próxima. É isso que faz o pipe `|>` funcionar tão bem e que torna possível
+  encadear transformações sem medo.
+
+```elixir
+# Funções puras compõem com facilidade: a saída de uma alimenta a outra.
+liquido = fn bruto -> bruto - bruto * 0.1 end  # tira 10%
+com_taxa = fn valor -> liquido.(valor) + 5 end # depois soma a taxa fixa
+
+com_taxa.(100) # => 95.0
+```
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite, linha por linha, observando os resultados:
+
+```elixir
+# 1. Uma função pura sempre devolve o mesmo para os mesmos argumentos
+iex> dobro = fn x -> x * 2 end
+#Function<...>
+iex> dobro.(10)
+20
+iex> dobro.(10)
+20
+
+# 2. Transparência referencial: a chamada equivale ao resultado
+iex> soma = fn a, b -> a + b end
+#Function<...>
+iex> soma.(soma.(1, 2), 3)
+6
+
+# 3. Uma função IMPURA: o retorno é :ok, mas o "trabalho" é o efeito na tela
+iex> imprimir = fn texto -> IO.puts(texto) end
+#Function<...>
+iex> imprimir.("efeito colateral")
+efeito colateral
+:ok
+
+# 4. Uma função IMPURA por depender de algo externo (o relógio)
+iex> agora = fn -> DateTime.utc_now() end
+#Function<...>
+iex> agora.()
+~U[2026-06-04 13:05:10.001Z]
+iex> agora.()
+~U[2026-06-04 13:05:11.987Z]
+# Mesma chamada, resultados diferentes => impura.
+
+# 5. A versão pura recebe a hora como argumento
+iex> celsius_para_fahrenheit = fn c -> c * 9 / 5 + 32 end
+#Function<...>
+iex> celsius_para_fahrenheit.(30)
+86.0
+iex> celsius_para_fahrenheit.(0)
+32.0
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Achar que "não modificar os argumentos" basta para ser pura.** Em Elixir os dados já são
+  imutáveis, então **nenhuma** função modifica os argumentos. Pureza exige mais: também **não
+  depender** de nada externo (relógio, aleatório, variável global) **e não causar** efeitos.
+- **Uma função que parece pura mas lê estado externo.** O caso mais traiçoeiro: a função usa
+  `DateTime.utc_now()`, `:rand.uniform()`, ou consulta uma configuração global lá dentro.
+  Pela assinatura ela parece um cálculo limpo, mas o resultado muda "sozinho". Conserto: passe
+  o valor variável **como argumento** e leia-o na borda do sistema.
+- **Esconder um efeito no meio de um cálculo.** Soltar um `IO.puts` "só para depurar" dentro
+  de uma função de regra de negócio a torna impura. Para depurar sem sujar a pureza, use
+  `IO.inspect`, que **imprime e devolve o próprio valor** — mas lembre de removê-lo depois.
+- **Tentar deixar o programa inteiro puro.** Impossível e indesejável: efeitos são o objetivo
+  final. A meta é **concentrá-los nas bordas**, não bani-los.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Escreva uma função pura `aplica_desconto` que receba um `preco` e um `percentual`
+(de 0 a 100) e devolva o preço com o desconto aplicado. Confirme que
+`aplica_desconto.(200, 25)` devolve `150.0`.
+
+**2. 🟢** Classifique cada função abaixo como **pura** ou **impura** e justifique em uma frase:
+- `fn a, b -> a * b end`
+- `fn nome -> IO.puts(nome) end`
+- `fn -> :rand.uniform(6) end`
+- `fn lista -> Enum.sum(lista) end`
+
+**3. 🟡** A função abaixo é **impura** porque lê o relógio lá dentro. Reescreva-a como uma
+função **pura** `saudacao_para/1` que recebe a `hora` (0–23) como argumento e devolve
+`"Bom dia"` (antes de 12), `"Boa tarde"` (12 a 17) ou `"Boa noite"` (18 em diante).
+
+```elixir
+# Versão impura (NÃO use assim na sua resposta):
+saudar = fn ->
+  hora = DateTime.utc_now().hour
+  if hora < 12, do: "Bom dia", else: "Boa noite"
+end
+```
+
+**4. 🟡** Escreva uma função pura `maior_de_idade?/1` que receba uma `idade` e devolva `true`
+se for 18 ou mais, e `false` caso contrário. Teste com `20` e `15`.
+
+**5. 🔴** A função `total_com_imposto` abaixo mistura efeito e cálculo. Identifique **qual
+linha** é o efeito colateral e reescreva separando: deixe uma função **pura** que calcula o
+total com imposto e mostre, em um comentário, **onde** o efeito (a impressão) deveria ficar.
+
+```elixir
+total_com_imposto = fn valor, aliquota ->
+  total = valor + valor * aliquota
+  IO.puts("Total calculado: #{total}")
+  total
+end
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+aplica_desconto = fn preco, percentual ->
+  preco - preco * (percentual / 100)
+end
+
+aplica_desconto.(200, 25) # => 150.0
+```
+
+Depende só de `preco` e `percentual`, não toca em nada externo: pura.
+
+**2.**
+
+- `fn a, b -> a * b end` → **pura**: o resultado depende só de `a` e `b`.
+- `fn nome -> IO.puts(nome) end` → **impura**: imprime na tela (efeito colateral).
+- `fn -> :rand.uniform(6) end` → **impura**: cada chamada pode devolver um valor diferente
+  (não determinística).
+- `fn lista -> Enum.sum(lista) end` → **pura**: a mesma lista sempre produz a mesma soma e
+  nada externo é alterado.
+
+**3.**
+
+```elixir
+saudacao_para = fn hora ->
+  cond do
+    hora < 12 -> "Bom dia"
+    hora < 18 -> "Boa tarde"
+    true -> "Boa noite"
+  end
+end
+
+saudacao_para.(9)  # => "Bom dia"
+saudacao_para.(14) # => "Boa tarde"
+saudacao_para.(21) # => "Boa noite"
+
+# Na borda, lemos o relógio uma vez e passamos o valor:
+# saudacao_para.(DateTime.utc_now().hour)
+```
+
+A hora deixou de ser lida **dentro** da função e passou a **entrar como argumento** — agora a
+função é determinística e fácil de testar.
+
+**4.**
+
+```elixir
+maior_de_idade? = fn idade -> idade >= 18 end
+
+maior_de_idade?.(20) # => true
+maior_de_idade?.(15) # => false
+```
+
+**5.**
+
+A linha do efeito colateral é `IO.puts("Total calculado: #{total}")` — ela imprime na tela.
+Separando cálculo de efeito:
+
+```elixir
+# Função PURA: só calcula e devolve.
+total_com_imposto = fn valor, aliquota ->
+  valor + valor * aliquota
+end
+
+total_com_imposto.(200, 0.05) # => 210.0
+
+# Na BORDA do sistema, quem chama é que decide imprimir:
+# total = total_com_imposto.(200, 0.05)
+# IO.puts("Total calculado: #{total}")
+```
+
+Agora o cálculo é testável sem capturar saída de tela, e o efeito vive na borda, explícito
+para quem lê.
+
+</details>
+
+## 📌 Resumo
+
+- Uma **função pura** segue duas regras: **mesma entrada → mesma saída** (determinismo) e
+  **nenhum efeito colateral**.
+- **Efeito colateral** é tudo além de calcular e devolver: IO, banco, rede, ler o relógio,
+  gerar aleatórios, alterar estado externo.
+- **Transparência referencial**: uma expressão pura pode ser **trocada pelo seu resultado**
+  sem mudar o programa — é o que permite raciocinar "por substituição".
+- A estratégia é **empurrar os efeitos para as bordas** e manter o **miolo** puro: regras e
+  cálculos no centro, IO na casca.
+- Pureza compra **testabilidade**, **previsibilidade** e **composição** — os três pilares do
+  código funcional confiável.
+
+## ➡️ Próximos passos
+
+Agora que sabemos manter o cálculo puro, falta uma peça para fazer laços **sem** mutar
+variáveis: a **recursão**. Ela é como o estilo funcional repete trabalho mantendo tudo
+imutável e previsível.
+
+👉 [Recursão](./recursao)

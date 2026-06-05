@@ -1,0 +1,127 @@
+---
+sidebar_position: 1
+title: "Projeto final: TaskFlow"
+description: "O capstone do curso: um gerenciador de projetos e tarefas que integra tudo o que você aprendeu."
+---
+
+# Projeto final: TaskFlow
+
+Chegamos ao fim da jornada. Ao longo do curso você aprendeu pattern matching, processos,
+OTP, Ecto, Phoenix, LiveView, GraphQL, jobs assíncronos, telemetria e deploy — cada um no
+seu módulo, com calma, um conceito de cada vez. Agora vem a parte mais gostosa: **costurar
+tudo isso num único aplicativo de verdade, de ponta a ponta**.
+
+Esse aplicativo é o **TaskFlow**: um gerenciador de **projetos** e **tarefas** colaborativo,
+em tempo real. Você já o conhece — ele apareceu como mini-projeto no
+[módulo de fundamentos de Phoenix](/docs/phoenix-fundamentos), quando montamos o esqueleto
+web (contexto `Projects`, uma API REST e algumas páginas HTML). Aqui ele cresce até virar um
+sistema completo, do tipo que você poderia colocar no ar e usar com um time.
+
+## 🎯 O que vamos construir
+
+O TaskFlow permite que um usuário crie **projetos**, adicione **tarefas** a cada projeto
+(com status `:todo`, `:doing`, `:done`), comente nessas tarefas e acompanhe tudo num
+**quadro em tempo real**, onde várias pessoas trabalham juntas e veem as mudanças umas das
+outras na hora. Por baixo do capô, ele expõe **três portas de entrada** para os mesmos
+dados — uma API REST, uma API GraphQL e uma interface LiveView — e tem **jobs assíncronos**
+cuidando de notificações e lembretes de prazo, além de **observabilidade** para você
+enxergar o sistema rodando.
+
+Costurando tudo isso, o mapa de alto nível fica assim:
+
+```
+                         ┌──────────────────────────────┐
+   Navegador (LiveView)  │                              │
+   Cliente REST ─────────►   TaskFlowWeb (camada web)    │
+   Cliente GraphQL ──────►   Endpoint • Router • Channel │
+                         │                              │
+                         └───────────────┬──────────────┘
+                                         │
+                         ┌───────────────▼──────────────┐
+                         │   TaskFlow (domínio)          │
+                         │   Accounts • Projects         │
+                         │   Workers • PubSub            │
+                         └───────────────┬──────────────┘
+                                         │
+                         ┌───────────────▼──────────────┐
+                         │   TaskFlow.Repo  →  Postgres  │
+                         └──────────────────────────────┘
+```
+
+Repare que existe **um só domínio** no centro (`TaskFlow`, com os contextos `Accounts` e
+`Projects`) e **várias fachadas** ao redor dele. REST, GraphQL e LiveView não duplicam regra
+de negócio: todos conversam com as **mesmas funções** dos contextos. Essa é a ideia que vai
+guiar o módulo inteiro.
+
+## 📖 Este módulo não ensina conceitos novos
+
+Aqui vai a regra do jogo deste módulo: **nada de teoria nova**. Todo conceito que você vai
+usar no TaskFlow já foi ensinado antes, com profundidade, no seu módulo. O trabalho agora é
+**integração**: encaixar as peças, ver como elas conversam num app real e lidar com as
+costuras que só aparecem quando tudo está junto.
+
+Por isso, cada capítulo deste módulo tem um compromisso: ele **constrói uma fatia** do
+TaskFlow com código real e coerente, e **aponta de volta** para o módulo que ensinou aquele
+assunto. Quando bater a dúvida "como mesmo funcionava um changeset?" ou "por que o LiveView
+re-renderiza?", o link estará ali para você revisar a fundo. O capítulo em si fica focado em
+**montar a peça**, não em re-explicar o conceito do zero.
+
+:::tip[Vindo de POO]
+Em projetos orientados a objetos, o "capstone" costuma ser o momento de juntar serviços,
+repositórios, controllers e DTOs num só sistema e descobrir que as camadas, isoladas,
+faziam sentido, mas a **integração** revela acoplamentos escondidos. A sensação aqui é
+parecida — só que a cola entre as camadas é mais simples do que você está acostumado: são
+**funções puras transformando dados** e **processos trocando mensagens**, não um grafo de
+objetos com estado e injeção de dependência. Você vai sentir como o app inteiro pode ser
+descrito como dados fluindo por funções.
+:::
+
+## 📖 O roteiro do TaskFlow
+
+Os capítulos a seguir formam uma trilha: cada um adiciona uma camada ao app, na ordem em que
+você a construiria de verdade. Você pode segui-los em sequência, do começo ao fim, ou pular
+direto para a fatia que mais te interessa.
+
+1. **[Visão e arquitetura](./visao-e-arquitetura)** — a planta do TaskFlow: domínio,
+   contextos, fachadas e o fluxo de dados entre elas.
+2. **[Setup do projeto](./setup-do-projeto)** — criar o app `task_flow`, dependências e a
+   estrutura base com `mix phx.new`.
+3. **[Autenticação](./autenticacao)** — `mix phx.gen.auth`, o contexto `Accounts`, o schema
+   `User` e o login em `/users/log-in`.
+4. **[Domínio e contextos](./dominio-e-contextos)** — o contexto `Projects` com os schemas
+   `Project`, `Task` e `Comment`, e a API pública escopada por usuário.
+5. **[Interface REST](./interface-rest)** — a API JSON em `/api`, autenticada por token
+   Bearer.
+6. **[Interface LiveView](./interface-liveview)** — a lista de projetos e o quadro de
+   tarefas (`/projects/:id/board`) com LiveView.
+7. **[Tempo real e comentários](./tempo-real-comentarios)** — PubSub, Channel `"project:ID"`
+   e Presence para colaboração ao vivo no quadro.
+8. **[API GraphQL](./api-graphql)** — Absinthe com queries, mutations, subscriptions e
+   Dataloader para as associações.
+9. **[Jobs e notificações](./jobs-e-notificacoes)** — Oban com o `NotificationWorker`, o
+   `DeadlineReminderWorker` e um cron diário de prazos.
+10. **[Testes](./testes)** — testar contextos, LiveView e as APIs do TaskFlow ponta a ponta.
+11. **[Observabilidade](./observabilidade)** — `TaskFlowWeb.Telemetry`, uma métrica
+    customizada e o LiveDashboard protegido.
+12. **[Deploy](./deploy)** — colocar o TaskFlow no ar, com release, migrations e variáveis de
+    ambiente.
+13. **[Conclusão](./conclusao)** — o que você construiu, para onde levar o projeto e os
+    próximos passos da sua jornada com Elixir.
+
+## 🎬 Resumo
+
+- O **TaskFlow** é o projeto final do curso: um gerenciador de projetos e tarefas
+  colaborativo, em tempo real, com autenticação, REST, GraphQL, LiveView, jobs,
+  observabilidade e deploy.
+- Há **um único domínio** (`TaskFlow`, com os contextos `Accounts` e `Projects`) e
+  **várias fachadas** ao redor dele — todas reutilizando as mesmas funções de contexto.
+- Este módulo **não ensina conceitos novos**: ele **integra** tudo o que você já aprendeu,
+  e cada capítulo aponta de volta para o módulo de origem do assunto.
+- O roteiro vai do **setup** ao **deploy**, construindo uma camada de cada vez, na ordem em
+  que você montaria o app na vida real.
+
+## ➡️ Próximos passos
+
+Antes de escrever a primeira linha de código, vale ter a planta inteira na cabeça: quais são
+as peças do TaskFlow, como elas se encaixam e por que o domínio fica no centro. É exatamente
+isso que veremos a seguir, em [Visão e arquitetura](./visao-e-arquitetura).

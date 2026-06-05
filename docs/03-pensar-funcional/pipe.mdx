@@ -1,0 +1,319 @@
+---
+sidebar_position: 8
+title: "O operador pipe |>"
+description: "A espinha dorsal do código Elixir idiomático: encadear transformações de forma legível."
+---
+
+# O operador pipe |>
+
+Se existe um símbolo que define o "jeito Elixir" de escrever código, é o `|>`. Ele transforma
+chamadas aninhadas e difíceis de ler em uma sequência de passos que se lê de cima para baixo,
+como uma receita. Depois que você se acostumar, vai sentir falta dele em qualquer outra linguagem.
+
+## 🎯 O que você vai aprender
+
+- O que o operador **pipe** (`|>`) faz: passar o valor da esquerda como **primeiro argumento**
+  da função à direita.
+- Como **refatorar** chamadas aninhadas (funções dentro de funções) em um **pipeline** legível.
+- As **boas práticas** para escrever pipelines limpos: começar com um dado simples e manter o
+  dado principal sempre no primeiro argumento.
+- Por que isso combina tão bem com **funções puras**.
+
+## 📖 O problema: chamadas aninhadas
+
+Imagine que você quer pegar um texto, **limpar** os espaços, deixá-lo **maiúsculo** e depois
+**separar** em palavras. Usando só chamadas de função, o código fica assim:
+
+```elixir
+texto = "  Programação Funcional com Elixir  "
+
+String.split(String.upcase(String.trim(texto)))
+# => ["PROGRAMAÇÃO", "FUNCIONAL", "COM", "ELIXIR"]
+```
+
+Funciona, mas repare na dificuldade: para entender **a ordem** das operações, você precisa ler
+**de dentro para fora** — primeiro o `String.trim` lá no meio, depois `String.upcase`, depois
+`String.split`. A ordem da leitura é o **inverso** da ordem da execução. Quanto mais passos,
+pior fica: vira uma sopa de parênteses.
+
+## 📖 A solução: o operador pipe `|>`
+
+O pipe faz uma coisa simples: **pega o valor à esquerda e o entrega como primeiro argumento da
+função à direita**. Ou seja, `valor |> funcao(args)` é exatamente o mesmo que
+`funcao(valor, args)`.
+
+Com ele, o exemplo anterior vira:
+
+```elixir
+texto = "  Programação Funcional com Elixir  "
+
+texto
+|> String.trim()
+|> String.upcase()
+|> String.split()
+# => ["PROGRAMAÇÃO", "FUNCIONAL", "COM", "ELIXIR"]
+```
+
+Agora a ordem da leitura é a **mesma** da execução: "pegue o `texto`, **então** remova os
+espaços, **então** deixe maiúsculo, **então** separe em palavras". Cada linha recebe o resultado
+da linha anterior. É só seguir as setas de cima para baixo.
+
+A equivalência é literal. Estas duas formas produzem exatamente o mesmo resultado:
+
+```elixir
+# Aninhado (lê-se de dentro para fora)
+String.split(String.upcase(String.trim(texto)))
+
+# Pipe (lê-se de cima para baixo)
+texto
+|> String.trim()
+|> String.upcase()
+|> String.split()
+```
+
+### Passando argumentos extras
+
+O dado vai como **primeiro** argumento, mas a função pode ter outros. Eles continuam entre os
+parênteses, normalmente:
+
+```elixir
+3.14159 |> Float.round(2)
+# Equivale a: Float.round(3.14159, 2)
+# => 3.14
+
+"a-b-c" |> String.replace("-", "_")
+# Equivale a: String.replace("a-b-c", "-", "_")
+# => "a_b_c"
+```
+
+Em `Float.round(2)`, o `3.14159` é injetado **antes** do `2`, virando `Float.round(3.14159, 2)`.
+O pipe sempre ocupa a **primeira** posição.
+
+:::tip[Vindo de POO]
+Isto lembra o _method chaining_ (interface fluente) que você já viu em Java, C# ou JavaScript:
+`texto.trim().toUpperCase().split(" ")`. A leitura de cima para baixo é parecida, mas a ideia
+por baixo é **diferente**.
+
+No _method chaining_, cada método **pertence a um objeto** e frequentemente **modifica seu
+estado interno**. No pipe, não há objeto nem estado: são **funções puras** independentes, cada
+uma recebendo um dado e devolvendo um **novo** dado. `String.upcase` não "vive dentro" de uma
+string — é só uma função do módulo `String` que recebe a string como primeiro argumento. O pipe
+apenas conecta a saída de uma à entrada da próxima. Você pode encadear funções de **módulos
+diferentes** livremente, coisa que o _method chaining_ não permite.
+:::
+
+## 📖 Boas práticas: como escrever bons pipelines
+
+Um pipeline fica elegante quando você segue duas regras simples.
+
+### 1. Comece com um dado simples, não com uma chamada de função
+
+O início do pipe deve ser um **valor** claro: uma variável, uma lista, um número. Evite começar
+com uma chamada de função, pois isso esconde de onde os dados vêm.
+
+```elixir
+# 👍 Bom: começa com o dado
+precos
+|> Enum.map(fn p -> p * 0.9 end)
+|> Enum.sum()
+
+# 👎 Confuso: começa com uma chamada e ainda recebe o pipe
+buscar_precos(loja)
+|> Enum.map(fn p -> p * 0.9 end)
+```
+
+No segundo caso, `buscar_precos(loja)` é executado e o resultado entra no pipe — mas fica menos
+óbvio. Prefira primeiro guardar o resultado em uma variável e iniciar o pipe com ela.
+
+### 2. Mantenha o dado principal sempre no primeiro argumento
+
+O pipe **só funciona bem** com funções projetadas para receber o dado principal como primeiro
+argumento. Felizmente, é exatamente assim que a biblioteca-padrão do Elixir foi desenhada: em
+`Enum.map(lista, funcao)`, `String.split(texto, sep)`, `Map.put(mapa, chave, valor)`, o dado que
+"flui" é sempre o primeiro. Quando você escrever suas próprias funções, siga a mesma convenção —
+seu código vai "pipar" naturalmente.
+
+```elixir
+frase = "elixir e divertido"
+
+frase
+|> String.split()                    # ["elixir", "e", "divertido"]
+|> Enum.map(&String.capitalize/1)    # ["Elixir", "E", "Divertido"]
+|> Enum.join(" ")                    # "Elixir E Divertido"
+# => "Elixir E Divertido"
+```
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e construa um pipeline passo a passo. Comece simples e vá acrescentando setas:
+
+```elixir
+# 1. Um único passo — o pipe com uma função só
+iex> " Elixir " |> String.trim()
+"Elixir"
+
+# 2. Dois passos encadeados
+iex> "elixir" |> String.upcase()
+"ELIXIR"
+
+# 3. Separando uma string por vírgula
+iex> "a,b,c" |> String.split(",")
+["a", "b", "c"]
+
+# 4. Pipeline com listas: ordenar e somar
+iex> [3, 1, 2] |> Enum.sort()
+[1, 2, 3]
+
+iex> [1, 2, 3, 4] |> Enum.sum()
+10
+
+# 5. Um pipeline completo, em várias linhas
+iex> 1..5 |>
+...> Enum.map(fn x -> x * x end) |>
+...> Enum.sum()
+55
+```
+
+No último exemplo, `1..5` gera os números de 1 a 5, `Enum.map` eleva cada um ao quadrado
+(`[1, 4, 9, 16, 25]`) e `Enum.sum` soma tudo, dando `55`. Lê-se de cima para baixo, sem nenhum
+parêntese aninhado.
+
+## ⚠️ Erros comuns
+
+:::warning
+**1. Usar uma função cujo dado não é o primeiro argumento.**
+
+O pipe sempre injeta o valor na **primeira** posição. Se a função espera o dado em outra posição,
+o resultado sai errado — sem nenhum erro óbvio. O caso clássico é a divisão:
+
+```elixir
+# Queremos 100 / 5 = 20
+100 |> div(5)
+# => 20  (correto: vira div(100, 5))
+
+# Cuidado com a inversão mental:
+5 |> div(100)
+# => 0  (isto é div(5, 100), não div(100, 5)!)
+```
+
+Antes de "pipar", pergunte-se: *o dado que estou passando vai para o primeiro parâmetro desta
+função?* Se não for, não use o pipe ali.
+
+**2. Começar o pipe de forma errada.**
+
+Esquecer de iniciar o pipe com um valor, ou colocar a primeira função "dentro" do pipe sem dado
+algum antes, quebra a lógica. O pipe **precisa** de algo à esquerda da primeira seta:
+
+```elixir
+# 👎 Errado: não há dado para iniciar o fluxo
+|> String.trim()
+|> String.upcase()
+
+# 👍 Certo: o dado vem primeiro, e só então as setas
+"  ola  "
+|> String.trim()
+|> String.upcase()
+# => "OLA"
+```
+
+**3. Pôr parênteses sobrando ou de menos.** Em um pipe, mantenha os parênteses nas funções
+(`String.trim()`, e não `String.trim`) para deixar claro que é uma chamada de função, não uma
+referência.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução. Em todos, a meta é transformar código
+aninhado em um pipeline legível.
+
+**1. 🟢** Refatore a expressão abaixo para usar o pipe. Ela pega um texto, remove os espaços das
+pontas e o transforma em maiúsculas:
+
+```elixir
+String.upcase(String.trim("  ola mundo  "))
+```
+
+**2. 🟡** Escreva um pipeline que, a partir do intervalo `1..10`, **filtre** apenas os números
+**pares**, **eleve cada um ao quadrado** e **some** o resultado. (Dica: use `Enum.filter/2`,
+`Enum.map/2` e `Enum.sum/1`. Para testar se um número é par, use `rem(n, 2) == 0`.)
+
+**3. 🟡** Dada a lista `nomes = ["ana", "bruno", "carla"]`, escreva um pipeline que
+**capitalize** cada nome (primeira letra maiúscula) e depois **junte** todos em uma única string
+separada por `", "`, resultando em `"Ana, Bruno, Carla"`. (Dica: `Enum.map/2` com
+`&String.capitalize/1` e `Enum.join/2`.)
+
+**4. 🔴** A expressão aninhada abaixo está correta, mas ilegível. Reescreva-a como um pipeline e,
+em uma frase, explique a ordem em que as operações acontecem.
+
+```elixir
+Enum.sum(Enum.map(Enum.filter([1, 2, 3, 4, 5, 6], fn n -> n > 2 end), fn n -> n * 10 end))
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+"  ola mundo  "
+|> String.trim()
+|> String.upcase()
+# => "OLA MUNDO"
+```
+
+**2.**
+
+```elixir
+1..10
+|> Enum.filter(fn n -> rem(n, 2) == 0 end)  # [2, 4, 6, 8, 10]
+|> Enum.map(fn n -> n * n end)              # [4, 16, 36, 64, 100]
+|> Enum.sum()                               # 220
+# => 220
+```
+
+**3.**
+
+```elixir
+nomes = ["ana", "bruno", "carla"]
+
+nomes
+|> Enum.map(&String.capitalize/1)  # ["Ana", "Bruno", "Carla"]
+|> Enum.join(", ")                 # "Ana, Bruno, Carla"
+# => "Ana, Bruno, Carla"
+```
+
+**4.**
+
+```elixir
+[1, 2, 3, 4, 5, 6]
+|> Enum.filter(fn n -> n > 2 end)  # [3, 4, 5, 6]
+|> Enum.map(fn n -> n * 10 end)    # [30, 40, 50, 60]
+|> Enum.sum()                      # 180
+# => 180
+```
+
+Lê-se de cima para baixo: pega a lista, **então** mantém apenas os elementos maiores que 2,
+**então** multiplica cada um por 10, **então** soma tudo, chegando a `180`. Note como o pipeline
+deixa essa ordem óbvia, enquanto a versão aninhada exigia ler de dentro para fora.
+
+</details>
+
+## 📌 Resumo
+
+- O **pipe** `|>` passa o valor da esquerda como **primeiro argumento** da função à direita:
+  `valor |> f(args)` é igual a `f(valor, args)`.
+- Ele transforma **chamadas aninhadas** (lidas de dentro para fora) em **pipelines** lidos de
+  **cima para baixo**, na mesma ordem em que executam.
+- **Comece** o pipe com um **dado simples** e mantenha o **dado principal no primeiro argumento**
+  das funções — convenção que toda a biblioteca-padrão segue.
+- Diferente do _method chaining_ de POO, o pipe encadeia **funções puras** independentes, sem
+  objetos nem estado mutável.
+- Cuidado com funções cujo dado **não** é o primeiro argumento (como `div/2`): o pipe pode injetar
+  o valor na posição errada sem avisar.
+
+## ➡️ Próximos passos
+
+Agora que você sabe encadear transformações com o pipe, vamos conhecer uma forma compacta e
+expressiva de gerar e transformar coleções em uma única construção: as comprehensions.
+
+👉 [Comprehensions](./comprehensions)

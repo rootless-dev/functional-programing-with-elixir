@@ -1,0 +1,425 @@
+---
+sidebar_position: 4
+title: "Task: concorrência simples"
+description: "Rodar trabalho em paralelo de forma fácil com Task.async/await e Task.async_stream."
+---
+
+# Task: concorrência simples
+
+Nem todo trabalho concorrente precisa de um `GenServer`. Às vezes você só quer **rodar um
+cálculo em paralelo e pegar o resultado**, ou **disparar um trabalho e seguir em frente**.
+Para esses casos pontuais, o Elixir tem uma ferramenta enxuta e direta: o módulo `Task`.
+
+## 🎯 O que você vai aprender
+
+- Como rodar uma função em paralelo com `Task.async/1` e colher o resultado com `Task.await/2`.
+- Como **disparar e esquecer** (_fire-and-forget_) de forma supervisionável com `Task.start_link/1`
+  e, em produção, com um `Task.Supervisor` (`start_child/2`, `async_nolink/2`).
+- Como **paralelizar o processamento de uma coleção** com `Task.async_stream/3` e controlar o
+  número de tarefas simultâneas com `max_concurrency`.
+- Quando escolher **`Task`** e quando escolher **`GenServer`**.
+
+## 📖 O cenário: trabalho que dá para fazer em paralelo
+
+Imagine que você precisa fazer quatro cálculos pesados, e cada um leva 200 ms. Feitos **um
+de cada vez**, são 800 ms. Mas se eles são independentes — o resultado de um não depende do
+outro — por que não rodá-los **ao mesmo tempo**?
+
+No BEAM (a máquina virtual do Elixir), criar um processo leve é baratíssimo. A ideia do
+`Task` é justamente essa: pegar uma função, jogá-la num processo separado e deixar o
+agendador da VM distribuir o trabalho pelos núcleos do seu processador.
+
+## 📖 `Task.async/1` + `Task.await/2`: rodar e colher
+
+O par mais comum é `Task.async/1` (que **inicia** o trabalho em um processo separado) e
+`Task.await/2` (que **espera** o resultado). Entre os dois, o processo que chamou continua
+livre para fazer outra coisa.
+
+```elixir
+defmodule Calc do
+  def lento(n) do
+    Process.sleep(200)
+    n * n
+  end
+end
+
+# Versão sequencial: cada um espera o anterior. ~800 ms.
+Enum.map([1, 2, 3, 4], &Calc.lento/1)
+# => [1, 4, 9, 16]
+
+# Versão paralela: dispara os quatro de uma vez, depois colhe. ~200 ms.
+[1, 2, 3, 4]
+|> Enum.map(fn n -> Task.async(fn -> Calc.lento(n) end) end)
+|> Enum.map(&Task.await/1)
+# => [1, 4, 9, 16]
+```
+
+O segredo está na **separação em dois passos**. O primeiro `Enum.map` dispara todas as
+tarefas — ao final dele, os quatro processos já estão rodando em paralelo. Só **depois** o
+segundo `Enum.map` espera cada resultado. Se você juntasse tudo num `map` só
+(`Task.await(Task.async(...))`), estaria esperando cada tarefa terminar antes de começar a
+próxima, e voltaria a ser sequencial.
+
+O que `Task.async/1` devolve não é o resultado, e sim uma **struct `%Task{}`** — uma espécie
+de "comprovante" do trabalho em andamento, que você entrega ao `Task.await/2` mais tarde:
+
+```elixir
+tarefa = Task.async(fn -> 2 + 2 end)
+# => %Task{
+#      mfa: {:erlang, :apply, 2},
+#      owner: #PID<0.94.0>,
+#      pid: #PID<0.97.0>,
+#      ref: #Reference<0.0...>
+#    }
+
+Task.await(tarefa)
+# => 4
+```
+
+Por padrão, `Task.await/2` espera no máximo **5 segundos**. Você pode passar outro tempo
+limite em milissegundos como segundo argumento (`Task.await(tarefa, 10_000)`). Falaremos
+disso nos erros comuns.
+
+:::tip[Vindo de POO]
+Se você vem de Java, `Task.async/1` é primo do `CompletableFuture.supplyAsync(...)` (ou de
+um `Future` devolvido por um `ExecutorService`), e `Task.await/2` faz o papel do `.get()` /
+`.join()`. Em JavaScript/C#, o par lembra criar uma `Promise` / `Task` e depois dar `await`
+nela.
+
+Duas diferenças importantes. Primeiro: você **não gerencia um pool de threads** à mão. No
+BEAM cada `Task` é um processo leve (não uma thread do sistema operacional), e o agendador
+da VM cuida de distribuí-los pelos núcleos. Segundo: cada `Task` roda **isolado**, sem
+memória compartilhada — não há _data race_ nem `synchronized` para se preocupar. A tarefa
+recebe uma cópia do que precisa e devolve só o resultado.
+:::
+
+## 📖 `Task.start_link/1`: disparar e esquecer
+
+Nem sempre você quer o resultado de volta. Pense em **registrar um evento**, **enviar um
+e-mail de confirmação** ou **aquecer um cache** — trabalho que deve acontecer "por fora",
+sem segurar quem o disparou. Para isso existe `Task.start_link/1`, o estilo
+_fire-and-forget_ (dispare e esqueça):
+
+```elixir
+{:ok, pid} = Task.start_link(fn ->
+  # algum efeito colateral: log, e-mail, métrica...
+  :ok
+end)
+# => {:ok, #PID<0.98.0>}
+```
+
+Repare na diferença de **intenção**:
+
+- `Task.async/1` devolve uma `%Task{}` para você **buscar o resultado depois** com `await`.
+- `Task.start_link/1` devolve `{:ok, pid}` no formato que uma **árvore de supervisão**
+  entende — você não vai colher resultado nenhum, só quer o trabalho rodando, supervisionado.
+
+O `start_link` **liga** (_link_) a tarefa ao processo que a criou — então, se a tarefa
+crashar, o sinal **sobe** para quem a iniciou. Em produção, o jeito mais robusto é usar um
+**`Task.Supervisor`**: um supervisor dedicado a tarefas, que **isola** essas falhas para que o
+erro de uma não derrube quem a disparou.
+
+Você coloca o `Task.Supervisor` na sua árvore de supervisão (assunto da lição de `Application`),
+dando um nome a ele:
+
+```elixir
+# na lista de children da sua aplicação:
+children = [
+  {Task.Supervisor, name: MeuApp.TaskSup}
+]
+```
+
+E então dispara tarefas supervisionadas com `Task.Supervisor.start_child/2` (fire-and-forget) —
+ou, quando quer o resultado **sem** ser derrubado se a tarefa falhar, com
+`Task.Supervisor.async_nolink/2` + `Task.await/2`:
+
+```elixir
+# fire-and-forget supervisionado: a falha NÃO derruba quem chamou
+Task.Supervisor.start_child(MeuApp.TaskSup, fn ->
+  enviar_email_de_boas_vindas(usuario)
+end)
+
+# quero o resultado, mas sem link (a falha vira {:exit, motivo}, não derruba)
+MeuApp.TaskSup
+|> Task.Supervisor.async_nolink(fn -> calcular_relatorio() end)
+|> Task.await()
+```
+
+A diferença-chave: com `start_link` "na mão", uma exceção na tarefa **propaga** para o
+processo pai; com o `Task.Supervisor`, a tarefa vive sob o supervisor, e a falha fica
+**contida** ali. Guarde a regra: **`async`/`await` quando você quer o resultado; `start_link`
+(ou, melhor, `Task.Supervisor`) quando o trabalho é só efeito colateral**.
+
+## 📖 `Task.async_stream/3`: paralelizar uma coleção inteira
+
+E quando você tem uma **lista grande** e quer aplicar a mesma função a cada elemento, em
+paralelo? Fazer `Task.async` na mão para 10.000 itens seria um problema: você dispararia
+10.000 processos de uma vez e poderia sobrecarregar a máquina (e a API, o banco, o disco que
+estiver chamando).
+
+`Task.async_stream/3` resolve isso com elegância. Ele percorre a coleção rodando a função em
+paralelo, mas com um **teto de tarefas simultâneas** definido por `max_concurrency`:
+
+```elixir
+[1, 2, 3, 4]
+|> Task.async_stream(&Calc.lento/1, max_concurrency: 2)
+|> Enum.to_list()
+# => [ok: 1, ok: 4, ok: 9, ok: 16]
+```
+
+Dois pontos a notar:
+
+1. Cada resultado vem **embrulhado** em uma tupla `{:ok, valor}` (por isso a saída aparece
+   como `[ok: 1, ok: 4, ...]`, que é só o jeito do Elixir mostrar uma lista de tuplas de dois
+   elementos com átomo na primeira posição). Se uma tarefa falhar ou estourar o tempo, você
+   recebe `{:exit, motivo}` em vez de `{:ok, valor}` — então dá para tratar cada caso.
+2. É um **stream** (preguiçoso). Nada acontece até você consumir com `Enum.to_list/1`,
+   `Enum.map/2`, `Stream.run/1` e afins.
+
+Para ficar só com os valores, descasque o `{:ok, valor}` na hora de consumir:
+
+```elixir
+["a", "bb", "ccc"]
+|> Task.async_stream(fn s -> String.length(s) end)
+|> Enum.map(fn {:ok, valor} -> valor end)
+# => [1, 2, 3]
+```
+
+O `max_concurrency` é o grande motivo para preferir `async_stream` em vez de espalhar
+`Task.async` na mão: ele te dá **paralelismo com freio**. Quando não informado, o padrão é o
+número de núcleos lógicos da máquina (`System.schedulers_online/0`). E, por padrão, os
+resultados saem **na ordem de entrada**, mesmo que terminem fora de ordem — se você não se
+importa com a ordem e quer os resultados assim que ficam prontos, passe `ordered: false`.
+
+## 📖 Task ou GenServer? Como escolher
+
+`Task` e `GenServer` resolvem problemas diferentes. A regra prática é olhar para o **tempo de
+vida** e o **estado**:
+
+- Use **`Task`** para **trabalho pontual**: um cálculo, uma chamada externa, um lote a
+  processar. A tarefa nasce, faz uma coisa, devolve (ou não) um resultado e **morre**. Não há
+  estado para guardar entre chamadas.
+- Use **`GenServer`** para um **serviço de vida longa** que **mantém estado** e responde a
+  várias mensagens ao longo do tempo: um carrinho de compras, um contador, uma conexão, uma
+  fila. Ele fica de pé esperando pedidos.
+
+Em uma frase: **`Task` é um trabalhador temporário; `GenServer` é um funcionário fixo com
+memória**. Se você se pegar criando um `Task` que fica rodando para sempre e recebendo
+mensagens, provavelmente o que você queria era um `GenServer`.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e acompanhe cada resultado:
+
+```elixir
+# 1. async/await: o básico
+iex> tarefa = Task.async(fn -> 2 + 2 end)
+%Task{
+  mfa: {:erlang, :apply, 2},
+  owner: #PID<0.105.0>,
+  pid: #PID<0.110.0>,
+  ref: #Reference<0.0.20611.1234.5678.9>
+}
+iex> Task.await(tarefa)
+4
+
+# 2. fire-and-forget: só o efeito, sem colher resultado
+iex> Task.start_link(fn -> IO.puts("rodando em paralelo!") end)
+rodando em paralelo!
+{:ok, #PID<0.112.0>}
+
+# 3. async_stream com freio: no máximo 2 por vez
+iex> [1, 2, 3, 4] |> Task.async_stream(fn n -> n * n end, max_concurrency: 2) |> Enum.to_list()
+[ok: 1, ok: 4, ok: 9, ok: 16]
+
+# 4. descascando o {:ok, valor}
+iex> [1, 2, 3] |> Task.async_stream(fn n -> n * 10 end) |> Enum.map(fn {:ok, v} -> v end)
+[10, 20, 30]
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**`** (exit) ... ** (EXIT) time out` ao usar `Task.await/2`.** O `await` espera no máximo
+5 segundos por padrão. Se a tarefa demorar mais, ele **derruba quem chamou** com um _timeout_:
+
+```elixir
+tarefa = Task.async(fn -> Process.sleep(1000); :pronto end)
+Task.await(tarefa, 100)
+# ** (exit) exited in: Task.await(%Task{...}, 100)
+#     ** (EXIT) time out
+```
+
+Se você espera trabalho demorado, aumente o limite (`Task.await(tarefa, 30_000)`). E quando
+você **não quer** que o estouro derrube o processo, use `Task.yield/2` com `Task.shutdown/1`
+em vez de `await` — assim você decide o que fazer quando o tempo acaba:
+
+```elixir
+case Task.yield(tarefa, 100) || Task.shutdown(tarefa) do
+  {:ok, valor} -> valor
+  nil -> "desisti: a tarefa demorou demais"
+end
+# => "desisti: a tarefa demorou demais"
+```
+:::
+
+Outros tropeços frequentes:
+
+- **Usar `Task.async` para tudo.** Paralelizar tem custo (criar processos, copiar dados,
+  coordenar). Para trabalho rápido ou que **já é** sequencial por natureza (cada passo depende
+  do anterior), um `Enum.map` simples costuma ser mais rápido e mais legível. Paralelismo só
+  compensa quando há trabalho independente e razoavelmente pesado.
+- **Misturar `async`/`await` em processos diferentes.** Por padrão, quem chama `Task.async/1`
+  é o **dono** da tarefa, e só ele pode dar `await`. Não passe a `%Task{}` para outro processo
+  esperar — isso gera erro.
+- **Esquecer o teto em coleções grandes.** Disparar `Task.async` para milhares de itens de uma
+  vez pode esgotar memória ou afogar o recurso que você chama. Prefira `Task.async_stream/3`
+  com um `max_concurrency` sensato.
+- **Tratar `Task.start_link` como se devolvesse resultado.** Ele devolve `{:ok, pid}`, não o
+  valor da função. Para resultado, é `async`/`await`.
+
+## ✏️ Exercícios
+
+Tente cada um no IEx ou em um arquivo `.exs` **antes** de abrir a solução.
+
+**1. 🟢** Crie uma tarefa com `Task.async/1` que calcule `10 * 10` e use `Task.await/1` para
+obter o resultado. Confirme que você recebe `100`.
+
+**2. 🟢** Você precisa de dois dados independentes que demoram para chegar. Dado o módulo
+abaixo, dispare **as duas** funções em paralelo com `Task.async/1` e só então recolha os
+dois resultados com `Task.await/1`, montando a tupla `{estoque, preco}`.
+
+```elixir
+defmodule Loja do
+  def estoque, do: (Process.sleep(100); 42)
+  def preco, do: (Process.sleep(100); 9.9)
+end
+```
+
+**3. 🟡** Dada a lista `[1, 2, 3, 4, 5]`, use `Task.async_stream/3` com `max_concurrency: 3`
+para calcular o quadrado de cada número em paralelo e devolva uma **lista limpa** de números
+(ou seja, sem as tuplas `{:ok, _}`): `[1, 4, 9, 16, 25]`.
+
+**4. 🟡** Simule o "download" de três URLs em paralelo. Use o módulo abaixo e
+`Task.async_stream/3` para produzir uma lista de tuplas `{url, tamanho}`, descascando o
+`{:ok, valor}`.
+
+```elixir
+defmodule Baixar do
+  def pagina(url) do
+    Process.sleep(150)
+    {url, byte_size(url)}
+  end
+end
+```
+
+Teste com `["http://a.com", "http://b.com", "http://c.com"]`.
+
+**5. 🔴** Uma tarefa pode demorar demais e você **não** quer que isso derrube seu código.
+Dispare com `Task.async/1` uma função que dorme 500 ms e, usando `Task.yield/2` (com tempo
+limite de 100 ms) combinado com `Task.shutdown/1`, devolva o resultado se ele vier a tempo ou
+a string `"tempo esgotado"` caso contrário.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+tarefa = Task.async(fn -> 10 * 10 end)
+Task.await(tarefa)
+# => 100
+```
+
+**2.**
+
+```elixir
+defmodule Loja do
+  def estoque, do: (Process.sleep(100); 42)
+  def preco, do: (Process.sleep(100); 9.9)
+end
+
+# Dispara as duas primeiro (rodam em paralelo)...
+t1 = Task.async(&Loja.estoque/0)
+t2 = Task.async(&Loja.preco/0)
+
+# ...e só então espera cada uma.
+estoque = Task.await(t1)
+preco = Task.await(t2)
+
+{estoque, preco}
+# => {42, 9.9}
+```
+
+Como disparamos `t1` e `t2` **antes** de qualquer `await`, as duas funções rodam ao mesmo
+tempo: o total fica em torno de 100 ms, não 200 ms.
+
+**3.**
+
+```elixir
+[1, 2, 3, 4, 5]
+|> Task.async_stream(fn n -> n * n end, max_concurrency: 3)
+|> Enum.map(fn {:ok, valor} -> valor end)
+# => [1, 4, 9, 16, 25]
+```
+
+**4.**
+
+```elixir
+defmodule Baixar do
+  def pagina(url) do
+    Process.sleep(150)
+    {url, byte_size(url)}
+  end
+end
+
+["http://a.com", "http://b.com", "http://c.com"]
+|> Task.async_stream(&Baixar.pagina/1, max_concurrency: 3)
+|> Enum.map(fn {:ok, valor} -> valor end)
+# => [{"http://a.com", 12}, {"http://b.com", 12}, {"http://c.com", 12}]
+```
+
+**5.**
+
+```elixir
+tarefa = Task.async(fn -> Process.sleep(500); :feito end)
+
+case Task.yield(tarefa, 100) || Task.shutdown(tarefa) do
+  {:ok, valor} -> valor
+  nil -> "tempo esgotado"
+end
+# => "tempo esgotado"
+```
+
+`Task.yield/2` espera **sem derrubar** o processo: se a tarefa terminar a tempo, devolve
+`{:ok, valor}`; senão, devolve `nil`. Quando vem `nil`, o `Task.shutdown/1` encerra a tarefa
+pendente e o `case` cai no ramo `nil`, devolvendo `"tempo esgotado"`. Diferente do `await`,
+aqui **você** decide o que fazer com o estouro.
+
+</details>
+
+## 📎 Resumo
+
+- `Task` serve para **trabalho concorrente pontual**, sem a cerimônia de um `GenServer`.
+- `Task.async/1` inicia o trabalho em um processo separado e devolve uma `%Task{}`;
+  `Task.await/2` espera e colhe o resultado (tempo limite padrão de **5 segundos**).
+- Para paralelismo de verdade, **dispare todas as tarefas primeiro** e só então dê `await` em
+  cada uma.
+- `Task.start_link/1` é o estilo **disparar e esquecer**: devolve `{:ok, pid}`, ideal para
+  efeitos colaterais supervisionáveis quando você **não** quer o resultado. Em produção,
+  prefira um **`Task.Supervisor`** (`start_child/2` para fire-and-forget, `async_nolink/2`
+  quando quer o resultado sem ser derrubado pela falha).
+- `Task.async_stream/3` paraleliza o processamento de uma **coleção** com um teto de tarefas
+  simultâneas (`max_concurrency`); cada item volta como `{:ok, valor}`.
+- Escolha **`Task`** para trabalho temporário e sem estado; **`GenServer`** para serviços de
+  vida longa com estado.
+- Para não ser derrubado por uma tarefa lenta, prefira `Task.yield/2` + `Task.shutdown/1` no
+  lugar de `await`.
+
+## ➡️ Próximos passos
+
+Vimos como rodar trabalho concorrente que **nasce, faz uma coisa e morre**. Mas e quando você
+precisa de um **estado simples e compartilhado** entre processos, sem montar um `GenServer`
+inteiro? Para esse meio-termo existe uma ferramenta sob medida.
+
+👉 [Agent: estado simples](./agent)

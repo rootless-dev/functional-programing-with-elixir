@@ -1,0 +1,515 @@
+---
+sidebar_position: 4
+title: "PubSub"
+description: "Publicar e assinar mensagens entre processos: o mecanismo por trás do broadcast e do tempo real."
+---
+
+# PubSub
+
+Toda vez que um Channel faz `broadcast` para todos os clientes de uma sala, ou que um
+LiveView se atualiza sozinho porque "algo aconteceu no servidor", tem a **mesma** peça
+trabalhando por baixo: o `Phoenix.PubSub`. Entender essa peça é entender como o Phoenix faz
+tempo real de forma desacoplada. Vamos com calma.
+
+## 🎯 O que você vai aprender
+
+- O que é **publish/subscribe** (pub/sub) e por que ele **desacopla** quem produz de quem
+  consome eventos.
+- Como **assinar** um tópico com `Phoenix.PubSub.subscribe/2` e **publicar** com
+  `Phoenix.PubSub.broadcast/3`.
+- Como a mensagem publicada chega no **`handle_info/2`** de quem assinou.
+- Como **Channels** e **LiveView** usam o PubSub por baixo dos panos.
+- Por que o PubSub funciona **entre nós** de um cluster sem você escrever nada a mais.
+
+## 📖 O problema: acoplar o produtor ao consumidor
+
+Imagine um e-commerce. Quando um pedido muda de status, várias partes da aplicação querem
+saber: o painel do cliente precisa atualizar a tela, o dashboard do operador precisa somar
+mais um pedido, talvez um serviço de notificações queira disparar um e-mail.
+
+A solução ingênua é o código que **muda o pedido** chamar, na mão, cada um desses
+interessados. O problema é que isso **acopla** o produtor do evento a todos os consumidores:
+toda vez que surge um novo interessado, você precisa **abrir e editar** o código central do
+pedido. Pior ainda quando o interessado é um **processo** que pode existir ou não naquele
+momento (um cliente conectado, por exemplo).
+
+O **pub/sub** inverte isso. Quem produz o evento simplesmente **publica** numa "estação de
+rádio" (um **tópico**), sem saber quem está ouvindo. Quem se interessa **assina** o tópico e
+recebe tudo que for publicado nele. Os dois lados nunca se referenciam diretamente.
+
+## 📖 As duas operações: `subscribe` e `broadcast`
+
+O `Phoenix.PubSub` é um processo que já vem rodando na sua aplicação Phoenix (criado pelo
+gerador, na sua árvore de supervisão — voltamos a isso). Ele expõe basicamente duas
+operações.
+
+**Assinar** um tópico, do processo que quer ouvir:
+
+```elixir
+Phoenix.PubSub.subscribe(MeuApp.PubSub, "pedidos:42")
+```
+
+A partir daí, o **processo atual** está inscrito no tópico `"pedidos:42"`. O tópico é só uma
+**string** que você escolhe — uma convenção comum é `"recurso:id"`, como `"pedidos:42"` ou
+`"sala:lobby"`.
+
+**Publicar** uma mensagem nesse tópico, de qualquer lugar:
+
+```elixir
+Phoenix.PubSub.broadcast(MeuApp.PubSub, "pedidos:42", {:status_mudou, "enviado"})
+```
+
+Isso entrega a mensagem `{:status_mudou, "enviado"}` para **todos** os processos que
+assinaram `"pedidos:42"` — inclusive em outros nós do cluster, se houver.
+
+:::note
+O primeiro argumento, `MeuApp.PubSub`, é o **nome** do processo PubSub. Ele precisa ser
+**exatamente** o mesmo no `subscribe` e no `broadcast`, e o mesmo que está na sua árvore de
+supervisão. Trocar esse nome é o erro nº 1 da seção de erros comuns.
+:::
+
+## 📖 A mensagem chega no `handle_info/2`
+
+Aqui está o detalhe que costuma confundir quem vem de OO: o `broadcast` **não chama uma
+função** de quem assinou. Ele **envia uma mensagem** para o processo (na prática, um
+`send/2` para a caixa de correio de cada assinante).
+
+Isso significa que o assinante precisa ser um processo capaz de receber mensagens — um
+`GenServer`, um Channel ou um LiveView. E ele trata a mensagem recebida no callback
+**`handle_info/2`**, o callback que existe justamente para mensagens "soltas" que chegam na
+caixa de correio.
+
+Veja um `GenServer` simples que assina um tópico e reage:
+
+```elixir
+defmodule MeuApp.MonitorPedido do
+  use GenServer
+
+  def start_link(pedido_id) do
+    GenServer.start_link(__MODULE__, pedido_id)
+  end
+
+  @impl true
+  def init(pedido_id) do
+    # Assina o tópico assim que o processo nasce.
+    Phoenix.PubSub.subscribe(MeuApp.PubSub, "pedidos:#{pedido_id}")
+    {:ok, pedido_id}
+  end
+
+  # A mensagem publicada com broadcast cai AQUI.
+  @impl true
+  def handle_info({:status_mudou, novo_status}, pedido_id) do
+    IO.puts("Pedido #{pedido_id} agora está: #{novo_status}")
+    {:noreply, pedido_id}
+  end
+end
+```
+
+E, de qualquer outra parte do sistema (um contexto, um controller, outro processo):
+
+```elixir
+Phoenix.PubSub.broadcast(MeuApp.PubSub, "pedidos:42", {:status_mudou, "enviado"})
+# O MonitorPedido que assinou "pedidos:42" imprime:
+# Pedido 42 agora está: enviado
+```
+
+Repare no desacoplamento: quem deu `broadcast` **não conhece** o `MonitorPedido`. Poderiam
+existir zero, um ou mil assinantes daquele tópico — o publicador escreve a mesma linha.
+
+:::tip[Vindo de POO]
+Se você já usou um **event bus** (como o `ApplicationEventPublisher` do Spring) ou um
+**message broker** (RabbitMQ, Kafka), a ideia é a mesma: produtor publica num canal lógico,
+consumidores assinam, ninguém referencia ninguém.
+
+A diferença é o **peso**. O `Phoenix.PubSub` roda **em memória**, dentro da própria VM,
+usando o sistema de mensagens nativo do Erlang — não há servidor externo para subir, nem
+serialização para a rede no caso comum. É pub/sub "de graça", já incluído. Quando você
+precisa de **um nó só**, é instantâneo; quando seu app vira um **cluster**, o mesmo código
+passa a entregar mensagens entre máquinas sem você mudar nada (mais sobre isso adiante). Não
+é um broker durável com fila persistente como o Kafka — é leve, efêmero e voltado a
+comunicação entre processos. Para a maioria dos casos de tempo real, é exatamente o que você
+quer.
+:::
+
+## 📖 Como Channels usam PubSub por baixo
+
+Quando você escreve um Channel e chama `broadcast/3` dentro dele, **você está usando PubSub**
+— só que com uma camada de açúcar por cima. O tópico do Channel (por exemplo `"sala:lobby"`)
+é, literalmente, um tópico de PubSub.
+
+```elixir
+defmodule MeuAppWeb.SalaChannel do
+  use MeuAppWeb, :channel
+
+  def join("sala:lobby", _params, socket) do
+    # Por baixo, entrar no Channel assina o tópico "sala:lobby" no PubSub.
+    {:ok, socket}
+  end
+
+  def handle_in("nova_mensagem", %{"texto" => texto}, socket) do
+    # broadcast/3 do Channel publica no PubSub para TODOS os assinantes do tópico,
+    # e cada conexão WebSocket repassa o evento ao seu cliente.
+    broadcast(socket, "nova_mensagem", %{texto: texto})
+    {:noreply, socket}
+  end
+end
+```
+
+Por isso um `broadcast` feito numa conexão chega às **outras**: todas as conexões daquela
+sala assinaram o mesmo tópico de PubSub. O Channel cuida de transformar a mensagem de PubSub
+num evento que viaja pelo WebSocket até o navegador. Você raramente chama
+`Phoenix.PubSub.broadcast` dentro de um Channel — usa o `broadcast/3` do próprio Channel, que
+é mais conveniente. Mas saber que é PubSub embaixo explica o comportamento.
+
+## 📖 Como LiveView usa PubSub para tempo real
+
+O LiveView é, ele mesmo, um **processo** no servidor (um por aba conectada). Logo, ele pode
+**assinar** um tópico e tratar as mensagens no `handle_info/2` — exatamente como o GenServer
+de antes. Esse é o padrão clássico para um LiveView que "se atualiza sozinho".
+
+```elixir
+defmodule MeuAppWeb.PedidoLive do
+  use MeuAppWeb, :live_view
+
+  def mount(%{"id" => id}, _session, socket) do
+    # Só assina quando a conexão WebSocket está de pé (connected?/1),
+    # para não assinar à toa durante a renderização inicial estática.
+    if connected?(socket) do
+      Phoenix.PubSub.subscribe(MeuApp.PubSub, "pedidos:#{id}")
+    end
+
+    pedido = MeuApp.Loja.get_pedido!(id)
+    {:ok, assign(socket, pedido: pedido)}
+  end
+
+  # Mensagem publicada no tópico chega aqui e atualiza o estado da tela.
+  def handle_info({:status_mudou, novo_status}, socket) do
+    pedido = %{socket.assigns.pedido | status: novo_status}
+    {:noreply, assign(socket, pedido: pedido)}
+  end
+
+  def render(assigns) do
+    ~H"""
+    <h1>Pedido {@pedido.id}</h1>
+    <p>Status: {@pedido.status}</p>
+    """
+  end
+end
+```
+
+Agora, quando **qualquer** parte do sistema publicar `{:status_mudou, ...}` no tópico
+`"pedidos:#{id}"`, o LiveView recebe no `handle_info/2`, atualiza o `assign` e o Phoenix
+reenvia só o pedaço de HTML que mudou para o navegador. O contexto que muda o pedido fica
+assim:
+
+```elixir
+defmodule MeuApp.Loja do
+  def atualizar_status(pedido, novo_status) do
+    # ... persiste no banco ...
+    Phoenix.PubSub.broadcast(
+      MeuApp.PubSub,
+      "pedidos:#{pedido.id}",
+      {:status_mudou, novo_status}
+    )
+
+    {:ok, pedido}
+  end
+end
+```
+
+O contexto **não sabe** se há um LiveView aberto, um Channel ouvindo, um GenServer logando,
+ou nada. Ele só publica. Esse desacoplamento é o que torna o tempo real do Phoenix tão
+simples de compor.
+
+:::tip[Vindo de POO]
+Numa SPA tradicional (React/Vue) você costuma fazer o caminho oposto: o cliente **pergunta**
+ao servidor de tempos em tempos (_polling_) ou abre um WebSocket e você gerencia na mão quem
+recebe o quê. Com PubSub + LiveView, o **servidor** é a fonte da verdade e **empurra** as
+mudanças; o "estado" vive num processo no servidor, não numa store no navegador. Você publica
+um evento e todas as telas interessadas reagem — sem escrever código de WebSocket no cliente.
+:::
+
+## 📖 Funciona entre nós do cluster (de graça)
+
+Esse é o ponto que costuma impressionar. Por padrão, o `Phoenix.PubSub` usa um adaptador
+baseado em **PG** (process groups do Erlang). Se a sua aplicação estiver rodando como um
+**cluster** (vários nós BEAM conectados), um `broadcast` num nó é entregue aos assinantes de
+**todos** os nós — sem que você mude **uma linha** do código de `subscribe`/`broadcast`.
+
+Na prática: o cliente A está conectado ao servidor 1 e o cliente B ao servidor 2. Quando o
+servidor 1 publica em `"sala:lobby"`, o assinante no servidor 2 também recebe. Para o seu
+código, não há diferença entre "mesmo nó" e "outro nó" — é o adaptador que cuida da
+distribuição.
+
+:::note
+Isso pressupõe que os nós estejam **conectados** (clusterizados). O `subscribe`/`broadcast`
+em si não muda; o que muda é a topologia da sua infraestrutura. Bibliotecas como
+`libcluster` automatizam essa conexão entre os nós. Para um único nó (o caso comum em
+desenvolvimento), tudo funciona igual, só que localmente.
+:::
+
+## 📖 Onde o PubSub é iniciado
+
+O gerador `mix phx.new` já coloca o PubSub na **árvore de supervisão** da sua aplicação. Vale
+saber onde, porque é esse nome que você usa em `subscribe`/`broadcast`. Abra
+`lib/meu_app/application.ex`:
+
+```elixir
+defmodule MeuApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      MeuApp.Repo,
+      {Phoenix.PubSub, name: MeuApp.PubSub},
+      MeuAppWeb.Endpoint
+      # ... outros filhos ...
+    ]
+
+    opts = [strategy: :one_for_one, name: MeuApp.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+O `name: MeuApp.PubSub` é exatamente o átomo que aparece como primeiro argumento de
+`subscribe/2` e `broadcast/3`. Se você gerou o projeto com `mix phx.new meu_app`, esse nome
+já está configurado — você só precisa **usá-lo**.
+
+## 🧪 Na prática
+
+Você precisa de um projeto Phoenix com o PubSub iniciado (o padrão de `mix phx.new`). Se for
+criar um do zero:
+
+```bash
+mix phx.new loja
+cd loja
+mix ecto.create
+```
+
+Agora abra um IEx **dentro** do projeto (assim a aplicação, e portanto o PubSub, sobe junto):
+
+```bash
+iex -S mix
+```
+
+E experimente, linha por linha:
+
+```elixir
+# 1. Assine um tópico A PARTIR do processo do IEx (o shell é um processo!)
+iex> Phoenix.PubSub.subscribe(Loja.PubSub, "demo")
+:ok
+
+# 2. Publique uma mensagem nesse mesmo tópico
+iex> Phoenix.PubSub.broadcast(Loja.PubSub, "demo", {:oi, "mundo"})
+:ok
+
+# 3. A mensagem está na caixa de correio do shell. Use flush() para vê-la:
+iex> flush()
+{:oi, "mundo"}
+:ok
+
+# 4. Publicar num tópico que ninguém assinou simplesmente não entrega a ninguém:
+iex> Phoenix.PubSub.broadcast(Loja.PubSub, "ninguem-ouve", :ola)
+:ok
+iex> flush()
+:ok
+```
+
+O `flush/0` do IEx esvazia e mostra a caixa de correio do processo do shell — por isso você
+**vê** a mensagem que o `broadcast` entregou. Num GenServer/LiveView real, essa mesma mensagem
+chegaria no `handle_info/2`.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de assinar (`subscribe`) e esperar receber mensagens.** O `broadcast` só entrega
+para quem **já** está inscrito no tópico **no momento** da publicação. Se o seu LiveView ou
+GenServer não chamou `subscribe`, ele simplesmente **não recebe nada** — e não há erro,
+apenas silêncio. No LiveView, a pegadinha clássica é assinar fora do `if connected?(socket)`
+ou esquecer de assinar no `mount`.
+:::
+
+Outros tropeços frequentes:
+
+- **Nome do PubSub errado.** O primeiro argumento de `subscribe`/`broadcast` precisa ser
+  **idêntico** ao `name:` registrado na árvore de supervisão (`MeuApp.PubSub`). Escrever
+  `MeuApp.Pubsub`, `:pubsub` ou o nome de outro app gera
+  `** (ArgumentError) ... the given module is not registered` ou um processo não encontrado.
+  Confira em `lib/meu_app/application.ex`.
+- **Esperar que `broadcast` chame uma função.** Ele **envia uma mensagem** para a caixa de
+  correio. Quem recebe precisa ser um processo com `handle_info/2` (GenServer, Channel,
+  LiveView). Se você não tem o callback, a mensagem chega e é... ignorada (ou derruba um
+  GenServer sem `handle_info` correspondente).
+- **Assumir entrega garantida e ordenada como num broker durável.** O PubSub é **em
+  memória** e **efêmero**: se não havia assinante, a mensagem se perde; se o processo cai, o
+  que estava na caixa some. Para filas duráveis e _at-least-once_, use uma ferramenta de
+  mensageria (Oban, Broadway, RabbitMQ). PubSub é para **comunicação em tempo real entre
+  processos vivos**.
+- **Confundir o tópico (uma string qualquer) com algo registrado.** Você **não** declara
+  tópicos em lugar nenhum: assinar `"pedidos:42"` cria a inscrição na hora. Só tome cuidado
+  para que publicador e assinante usem **exatamente** a mesma string.
+
+## ✏️ Exercícios
+
+Faça cada um num projeto Phoenix com o PubSub iniciado. Para os dois primeiros, basta o
+`iex -S mix`.
+
+**1. 🟢** No IEx do seu projeto, assine o tópico `"avisos"` com
+`Phoenix.PubSub.subscribe/2`, publique a mensagem `{:novo_aviso, "Olá!"}` nesse tópico e use
+`flush()` para confirmar que a mensagem chegou na caixa de correio do shell.
+
+**2. 🟢** Ainda no IEx, publique uma mensagem no tópico `"sala-vazia"` **sem** ter assinado
+antes. Rode `flush()` e explique, em uma frase, por que nada aparece.
+
+**3. 🟡** Escreva um `GenServer` chamado `Ouvinte` que, no `init/1`, assine o tópico
+`"placar"` e que, no `handle_info/2`, imprima `"Placar agora: <valor>"` ao receber
+`{:placar, valor}`. Suba o processo e faça um `broadcast` de `{:placar, "2 x 1"}` para ver a
+impressão.
+
+**4. 🟡** Em um `LiveView`, faça o `mount/3` assinar o tópico `"relogio"` (apenas quando
+`connected?(socket)` for verdadeiro) e o `handle_info/2` atualizar um assign `:hora` ao
+receber `{:tick, hora}`. Escreva também a linha de `broadcast` que dispararia essa
+atualização. (Não precisa de um timer real — foque na assinatura e no `handle_info`.)
+
+**5. 🔴** Explique por que o trecho abaixo, dentro de um contexto, **desacopla** o produtor
+dos consumidores, e descreva o que aconteceria se houvesse, ao mesmo tempo, um LiveView e um
+GenServer assinando o tópico `"pedidos:7"`:
+
+```elixir
+def confirmar(pedido) do
+  Phoenix.PubSub.broadcast(MeuApp.PubSub, "pedidos:#{pedido.id}", {:confirmado, pedido})
+  {:ok, pedido}
+end
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+iex> Phoenix.PubSub.subscribe(MeuApp.PubSub, "avisos")
+:ok
+iex> Phoenix.PubSub.broadcast(MeuApp.PubSub, "avisos", {:novo_aviso, "Olá!"})
+:ok
+iex> flush()
+{:novo_aviso, "Olá!"}
+:ok
+```
+
+(Troque `MeuApp.PubSub` pelo nome do PubSub do seu projeto, registrado em
+`application.ex`.)
+
+**2.**
+
+```elixir
+iex> Phoenix.PubSub.broadcast(MeuApp.PubSub, "sala-vazia", :oi)
+:ok
+iex> flush()
+:ok
+```
+
+Nada aparece porque o processo do shell **não assinou** `"sala-vazia"`. O `broadcast` só
+entrega para quem já estava inscrito no momento da publicação — e o PubSub é efêmero, então a
+mensagem não fica guardada para entregar depois.
+
+**3.**
+
+```elixir
+defmodule Ouvinte do
+  use GenServer
+
+  def start_link(_), do: GenServer.start_link(__MODULE__, :ok)
+
+  @impl true
+  def init(:ok) do
+    Phoenix.PubSub.subscribe(MeuApp.PubSub, "placar")
+    {:ok, %{}}
+  end
+
+  @impl true
+  def handle_info({:placar, valor}, state) do
+    IO.puts("Placar agora: #{valor}")
+    {:noreply, state}
+  end
+end
+
+# No IEx:
+# iex> {:ok, _pid} = Ouvinte.start_link(nil)
+# iex> Phoenix.PubSub.broadcast(MeuApp.PubSub, "placar", {:placar, "2 x 1"})
+# Placar agora: 2 x 1
+```
+
+**4.**
+
+```elixir
+defmodule MeuAppWeb.RelogioLive do
+  use MeuAppWeb, :live_view
+
+  def mount(_params, _session, socket) do
+    if connected?(socket) do
+      Phoenix.PubSub.subscribe(MeuApp.PubSub, "relogio")
+    end
+
+    {:ok, assign(socket, hora: nil)}
+  end
+
+  def handle_info({:tick, hora}, socket) do
+    {:noreply, assign(socket, hora: hora)}
+  end
+
+  def render(assigns) do
+    ~H"""
+    <p>Hora: {@hora}</p>
+    """
+  end
+end
+```
+
+A linha que dispara a atualização (de qualquer processo, por exemplo um timer):
+
+```elixir
+Phoenix.PubSub.broadcast(MeuApp.PubSub, "relogio", {:tick, "12:00:00"})
+```
+
+O `if connected?(socket)` evita assinar durante a renderização inicial estática (quando ainda
+não há WebSocket), assinando só quando a conexão de tempo real está estabelecida.
+
+**5.** A função `confirmar/1` apenas **publica** `{:confirmado, pedido}` no tópico
+`"pedidos:#{pedido.id}"`. Ela **não referencia** nenhum consumidor: não importa se há zero,
+um ou vários interessados, o código é o mesmo. Isso é o desacoplamento — o produtor não
+conhece os consumidores.
+
+Se um LiveView **e** um GenServer estiverem ambos assinando `"pedidos:7"`, o **mesmo**
+`broadcast` entrega a mensagem `{:confirmado, pedido}` aos **dois**. Cada um a recebe no seu
+próprio `handle_info/2` e reage do seu jeito (o LiveView atualiza a tela; o GenServer faz o
+que for, como logar ou disparar um e-mail) — independentes um do outro, sem que `confirmar/1`
+precise saber que qualquer um deles existe.
+
+</details>
+
+## 📎 Resumo
+
+- **Pub/sub** desacopla quem produz eventos de quem os consome: o produtor **publica** num
+  **tópico** (uma string) e os interessados **assinam** esse tópico.
+- `Phoenix.PubSub.subscribe(MeuApp.PubSub, "topico")` inscreve o **processo atual**;
+  `Phoenix.PubSub.broadcast(MeuApp.PubSub, "topico", msg)` entrega `msg` a **todos** os
+  assinantes.
+- A mensagem publicada chega na **caixa de correio** do assinante e é tratada no
+  **`handle_info/2`** (GenServer, Channel ou LiveView).
+- **Channels** e **LiveView** usam PubSub por baixo: o `broadcast/3` de um Channel é PubSub;
+  um LiveView faz `subscribe` no `mount` e reage no `handle_info/2`.
+- O PubSub é **em memória**, leve e efêmero — e, num **cluster**, entrega entre nós sem mudar
+  o código.
+- O nome (`MeuApp.PubSub`) precisa bater com o registrado na **árvore de supervisão**, e
+  quem não fez `subscribe` simplesmente **não recebe** — sem erro, só silêncio.
+
+## ➡️ Próximos passos
+
+O PubSub te dá o broadcast de eventos. Mas e quando você precisa saber **quem está online**
+agora — quais usuários estão numa sala, em tempo real e distribuído pelo cluster? Para isso o
+Phoenix oferece uma camada construída em cima do PubSub: o **Presence**.
+
+👉 [Presence](./presence)

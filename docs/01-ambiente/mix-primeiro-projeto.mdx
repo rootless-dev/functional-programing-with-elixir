@@ -1,0 +1,450 @@
+---
+sidebar_position: 4
+title: "Mix: seu primeiro projeto"
+description: "O build tool do Elixir: criar projetos com mix new, entender a estrutura e rodar código."
+---
+
+# Mix: seu primeiro projeto
+
+Até agora você brincou no IEx, linha a linha. Para construir algo de verdade, você precisa
+de **arquivos organizados, compilação, testes e dependências**. Quem cuida de tudo isso em
+Elixir é o **Mix** — e a boa notícia é que ele já vem instalado junto com a linguagem.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Mix** e por que todo projeto Elixir começa por ele.
+- Como criar um projeto com **`mix new`** e o que cada arquivo gerado faz.
+- A diferença entre rodar código com **`iex -S mix`** e com **`mix run`**.
+- A distinção entre arquivos **`.ex`** (compilados) e scripts **`.exs`**.
+- Como **descobrir tarefas** do Mix com `mix help`.
+
+## 📖 O que é o Mix
+
+O **Mix** é a ferramenta oficial de _build_ do Elixir. Pense nele como o "maestro" do seu
+projeto: é ele que **cria** a estrutura inicial, **compila** o código, **roda** os testes,
+**gerencia dependências** e executa **tarefas** (as chamadas _mix tasks_).
+
+Você não instala o Mix separadamente: ao instalar o Elixir, você já ganha os três comandos
+de linha que vai usar o tempo todo — `elixir`, `iex` e `mix`.
+
+## 📖 Criando o projeto com `mix new`
+
+Em um terminal, dentro da pasta onde você guarda seus estudos, rode:
+
+```bash
+mix new ola
+```
+
+A saída lista, arquivo por arquivo, tudo o que foi criado:
+
+```bash
+* creating README.md
+* creating .formatter.exs
+* creating .gitignore
+* creating mix.exs
+* creating lib
+* creating lib/ola.ex
+* creating test
+* creating test/test_helper.exs
+* creating test/ola_test.exs
+
+Your Mix project was created successfully.
+You can use "mix" to compile it, test it, and more:
+
+    cd ola
+    mix test
+
+Run "mix help" for more commands.
+```
+
+O nome `ola` vira o nome da aplicação. Ele precisa estar em **snake_case** (letras
+minúsculas, palavras separadas por `_`), porque o Mix o usa como nome do _app_ internamente.
+
+## 📖 A estrutura gerada
+
+Entre na pasta com `cd ola` e olhe o que foi criado. Cada peça tem um papel:
+
+```bash
+ola/
+├── README.md            # documentação do projeto (texto livre)
+├── .formatter.exs       # regras do formatador automático de código
+├── .gitignore           # arquivos que o Git deve ignorar
+├── mix.exs              # o "coração" do projeto: configuração e dependências
+├── lib/
+│   └── ola.ex           # seu código de produção mora aqui
+└── test/
+    ├── test_helper.exs  # liga o framework de testes (ExUnit)
+    └── ola_test.exs     # os testes do seu código
+```
+
+### `lib/` — onde mora o seu código
+
+É aqui que você escreve o código da aplicação. O Mix já criou um módulo de exemplo em
+`lib/ola.ex`:
+
+```elixir
+defmodule Ola do
+  @moduledoc """
+  Documentation for `Ola`.
+  """
+
+  @doc """
+  Hello world.
+
+  ## Examples
+
+      iex> Ola.hello()
+      :world
+
+  """
+  def hello do
+    :world
+  end
+end
+```
+
+Tudo dentro de `lib/` é **compilado** pelo Mix quando você roda o projeto.
+
+### `mix.exs` — o coração da configuração
+
+Este é o arquivo mais importante. Ele descreve **o que é o seu projeto**: nome, versão, a
+versão mínima de Elixir e — o que você vai mexer com mais frequência — a lista de
+**dependências**.
+
+```elixir
+defmodule Ola.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :ola,
+      version: "0.1.0",
+      elixir: "~> 1.19",
+      start_permanent: Mix.env() == :prod,
+      deps: deps()
+    ]
+  end
+
+  # Run "mix help compile.app" to learn about applications.
+  def application do
+    [
+      extra_applications: [:logger]
+    ]
+  end
+
+  # É aqui que você adiciona bibliotecas externas.
+  defp deps do
+    [
+      # {:dep_do_hex, "~> 0.3.0"}
+    ]
+  end
+end
+```
+
+Por enquanto, basta saber que a função `deps/0` devolve a lista de dependências. Quando
+você precisar de uma biblioteca, é nessa lista que ela entra.
+
+### `test/` — onde moram os testes
+
+O Mix já criou um teste de exemplo em `test/ola_test.exs` que verifica a função `hello/0`:
+
+```elixir
+defmodule OlaTest do
+  use ExUnit.Case
+  doctest Ola
+
+  test "greets the world" do
+    assert Ola.hello() == :world
+  end
+end
+```
+
+Você roda todos os testes do projeto com `mix test`. Vamos explorar testes a fundo mais
+adiante no curso — por ora, é bom saber que **todo projeto já nasce testável**.
+
+### `.formatter.exs` — o formatador automático
+
+Elixir tem um formatador embutido. Este arquivo diz **quais arquivos** ele deve formatar.
+Você nunca mais precisa discutir estilo de código com ninguém: basta rodar `mix format` e o
+código inteiro fica padronizado.
+
+:::tip[Vindo de POO]
+Se você vem do mundo Java/C#/JavaScript, o Mix faz o papel combinado de **Maven** ou
+**Gradle** (no Java) e do **npm** (no JavaScript): cria o esqueleto do projeto, compila,
+roda testes e baixa dependências. O `mix.exs` é o equivalente conceitual do `pom.xml`, do
+`build.gradle` ou do `package.json` — só que escrito na própria linguagem, em Elixir. E o
+`mix format` dispensa ferramentas extras como Prettier ou Spotless: já vem na caixa.
+:::
+
+## 📖 Rodando o código: `iex -S mix` e `mix run`
+
+Há duas formas principais de executar o código do projeto.
+
+### `iex -S mix` — IEx com o projeto carregado
+
+Lembra do IEx, o console interativo? Quando você o abre com `iex -S mix` **de dentro da
+pasta do projeto**, ele compila o seu código e o deixa **disponível** para você chamar:
+
+```bash
+iex -S mix
+```
+
+A partir daí, todos os seus módulos estão ao alcance da mão:
+
+```elixir
+iex> Ola.hello()
+:world
+```
+
+O `-S mix` quer dizer "execute o **script** `mix` antes de abrir o console". Na prática:
+"carregue meu projeto e me dê um IEx com tudo pronto". É o jeito favorito de **explorar e
+testar** o código enquanto você o escreve.
+
+### `mix run` — executa e termina
+
+O `mix run` compila o projeto e executa algo **uma vez**, sem abrir console. Útil para
+rodar um trecho de código rapidamente com a flag `-e` (de _eval_):
+
+```bash
+mix run -e "IO.puts(Ola.hello())"
+```
+
+```bash
+world
+```
+
+Se você chamar `mix run` sem argumentos, ele apenas compila e inicia a aplicação — sem
+imprimir nada visível, no caso deste projeto inicial.
+
+## 📖 Arquivos `.ex` vs scripts `.exs`
+
+Você reparou que alguns arquivos terminam em `.ex` e outros em `.exs`? A diferença é
+importante:
+
+- **`.ex` → compilado.** São os arquivos de código "de produção", como `lib/ola.ex`. O Mix
+  os **compila** para _bytecode_ (arquivos `.beam`) antes de executar. Compilar dá
+  desempenho e verificação prévia.
+- **`.exs` → script.** O `s` final é de **script**. Esses arquivos são **interpretados na
+  hora**, sem gerar `.beam` em disco. São perfeitos para coisas que rodam uma vez: testes
+  (`ola_test.exs`), configuração (`mix.exs`) e scripts soltos.
+
+Você pode rodar um script `.exs` diretamente com o comando `elixir`, sem precisar de projeto
+nenhum. Crie um arquivo `script.exs` com:
+
+```elixir
+IO.puts("Oi do script!")
+IO.puts(1 + 1)
+```
+
+E execute:
+
+```bash
+elixir script.exs
+```
+
+```bash
+Oi do script!
+2
+```
+
+Regra de bolso: **código que faz parte da sua aplicação** vai em `.ex` (dentro de `lib/`);
+**código que roda uma vez** (testes, configs, scripts pontuais) vai em `.exs`.
+
+## 📖 Descobrindo tarefas com `mix help`
+
+O Mix tem dezenas de tarefas prontas. Para ver **todas** as disponíveis, rode:
+
+```bash
+mix help
+```
+
+A saída é uma lista de tarefas com uma descrição curta de cada uma:
+
+```bash
+mix                   # Runs the default task (current: "mix run")
+mix app.start         # Starts all registered apps
+mix compile           # Compiles source files
+mix deps              # Lists dependencies and their status
+mix deps.get          # Fetches unavailable and out of date dependencies
+mix format            # Formats the given files/patterns
+mix new               # Creates a new Elixir project
+mix run               # Runs the current application
+mix test              # Runs a project's tests
+# ... e muitas outras
+```
+
+Para detalhes de **uma** tarefa específica, passe o nome dela:
+
+```bash
+mix help new
+```
+
+Esse hábito de consultar `mix help` é um superpoder: em vez de decorar comandos, você
+**descobre** o que existe quando precisar.
+
+## 🧪 Experimente no IEx
+
+Crie o projeto e explore-o de verdade. No terminal:
+
+```bash
+# 1. Crie o projeto
+mix new ola
+cd ola
+
+# 2. Rode os testes que já vieram prontos
+mix test
+# => ... 1 doctest, 1 test, 0 failures
+```
+
+Agora abra o IEx **com o projeto carregado** e chame suas funções:
+
+```elixir
+# 3. Abra o console com o projeto
+# (no terminal: iex -S mix)
+
+iex> Ola.hello()
+:world
+
+iex> h Ola.hello
+# => mostra a documentação da função (do @doc)
+
+iex> 10 + Enum.sum([1, 2, 3])
+16
+```
+
+Saia do IEx com `Ctrl + C` pressionado **duas vezes** (ou digite `Ctrl + \`).
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Rodar `iex -S mix` fora da pasta do projeto.** O `-S mix` precisa enxergar o arquivo
+  `mix.exs`. Se você não estiver dentro da pasta `ola/`, vai ver algo como
+  _"Could not find a Mix.Project"_. Solução: entre na pasta com `cd ola` antes.
+- **Usar maiúsculas ou hífen no nome do projeto.** `mix new MeuApp` ou `mix new meu-app`
+  falham. O nome precisa ser **snake_case**: `mix new meu_app`.
+- **Confundir `.ex` com `.exs`.** Se você colocar código de aplicação em um arquivo `.exs`
+  dentro de `lib/`, o Mix **não vai compilá-lo** como código de produção. Código que faz
+  parte do app vai em `.ex`.
+- **Esquecer o ponto na chamada de função.** Lembre-se: ao chamar uma função de módulo, é
+  `Ola.hello()` (com o ponto entre módulo e função). O ponto-final do IEx fica só nas
+  funções anônimas, como `minha_fun.(arg)`.
+- **Achar que `mix run` abre um console.** Ele **não** abre. Para um console interativo, o
+  comando é `iex -S mix`.
+:::
+
+## ✏️ Exercícios
+
+Faça cada um no seu terminal **antes** de abrir a solução.
+
+**1. 🟢** Crie um projeto novo chamado `agenda` com `mix new`. Entre na pasta e liste os
+arquivos gerados. Quantos arquivos terminam em `.exs`?
+
+**2. 🟢** Dentro do projeto `agenda`, abra o IEx com o projeto carregado e chame a função
+`hello/0` do módulo gerado automaticamente. Qual valor ela devolve?
+
+**3. 🟡** Crie um arquivo solto chamado `ola_mundo.exs` (fora de qualquer projeto) que
+imprima na tela o texto `Olá, mundo!` e, em seguida, o resultado de `2 * 21`. Rode-o com o
+comando `elixir`.
+
+**4. 🟡** Sem rodar, **explique** a diferença entre estes dois comandos, executados dentro
+da pasta de um projeto:
+
+```bash
+mix run -e "IO.puts(:rodou)"
+iex -S mix
+```
+
+**5. 🔴** Use `mix help` para descobrir qual tarefa **formata** o código do projeto. Em
+seguida, use `mix help` novamente passando o nome dessa tarefa para ler os detalhes dela.
+Qual é o nome da tarefa?
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```bash
+mix new agenda
+cd agenda
+ls -a
+```
+
+Terminam em `.exs` **três** arquivos: `.formatter.exs`, `mix.exs` e `test/test_helper.exs`
+— mais o arquivo de teste `test/agenda_test.exs`, totalizando **quatro** `.exs` (os de teste
+inclusive). O código de produção `lib/agenda.ex` é o único `.ex`.
+
+**2.**
+
+```bash
+# no terminal, dentro de agenda/:  iex -S mix
+```
+
+```elixir
+iex> Agenda.hello()
+:world
+```
+
+A função devolve o átomo `:world`, exatamente como no projeto de exemplo — afinal, o Mix
+gera o mesmo esqueleto para todo projeto novo.
+
+**3.**
+
+Conteúdo do arquivo `ola_mundo.exs`:
+
+```elixir
+IO.puts("Olá, mundo!")
+IO.puts(2 * 21)
+```
+
+Execução e saída:
+
+```bash
+elixir ola_mundo.exs
+# => Olá, mundo!
+# => 42
+```
+
+**4.**
+
+- `mix run -e "IO.puts(:rodou)"` compila o projeto, **executa uma vez** o código passado em
+  `-e` (imprimindo `rodou`) e **termina**, voltando para o terminal.
+- `iex -S mix` compila o projeto e **abre um console interativo** com todo o código
+  carregado, ficando à sua espera para você digitar expressões. Ele só termina quando você
+  sai do IEx.
+
+Em resumo: `mix run` é "executa e sai"; `iex -S mix` é "carrega e fica disponível".
+
+**5.**
+
+```bash
+mix help
+# procure na lista a linha:
+# mix format   # Formats the given files/patterns
+
+mix help format
+# => mostra os detalhes da tarefa de formatação
+```
+
+A tarefa é **`mix format`**. Ela formata os arquivos conforme as regras do `.formatter.exs`.
+
+</details>
+
+## 📌 Resumo
+
+- O **Mix** é o _build tool_ oficial do Elixir: cria projetos, compila, testa e gerencia
+  dependências. Já vem com a linguagem.
+- **`mix new nome`** gera o esqueleto: `lib/` (seu código), `test/` (testes), `mix.exs`
+  (configuração e dependências) e `.formatter.exs` (regras de formatação).
+- **`iex -S mix`** abre um console com o projeto carregado (para explorar); **`mix run`**
+  executa e termina (para rodar uma vez).
+- Arquivos **`.ex` são compilados** (código de produção); **`.exs` são scripts**
+  interpretados na hora (testes, configs, scripts soltos).
+- **`mix help`** lista todas as tarefas disponíveis; `mix help tarefa` mostra os detalhes de
+  uma delas.
+
+## ➡️ Próximos passos
+
+Com um projeto na mão, falta conhecer as ferramentas que você vai usar todo dia para
+formatar, inspecionar e depurar código com conforto. Vamos a elas.
+
+👉 [Ferramentas do dia a dia](./ferramentas)

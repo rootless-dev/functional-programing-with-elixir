@@ -1,0 +1,558 @@
+---
+sidebar_position: 4
+title: "Schemas"
+description: "Mapear tabelas para structs Elixir com schema, fields e tipos."
+---
+
+# Schemas
+
+Já temos as tabelas no banco (graças às _migrations_). Mas dentro do código Elixir, uma
+linha do banco precisa virar **algo** que a gente consiga carregar de um lado para outro,
+inspecionar e usar em pattern matching. Esse "algo" é uma **struct**, e quem descreve como a
+tabela vira struct é o **schema**. Esta lição é sobre essa ponte.
+
+## 🎯 O que você vai aprender
+
+- O que é um **`Ecto.Schema`** e como ele **mapeia uma tabela** para uma **struct** do Elixir.
+- Como declarar campos com `field :nome, :tipo` e os **tipos** mais comuns (`:string`,
+  `:integer`, `:boolean`, `:decimal`, `:utc_datetime`...).
+- O que `timestamps()` adiciona e por que quase todo schema o usa.
+- Como funciona a **chave primária** padrão e como **trocá-la**.
+- O que são **campos virtuais** (`virtual: true`) e quando usá-los (ex.: senha em texto puro).
+- O que é um **`embedded_schema`** — um schema **sem tabela**.
+- A relação exata entre **schema**, **struct** e **tabela**.
+
+## 📖 O que os exemplos assumem
+
+Esta lição usa o **Ecto**. Se você acompanhou a lição de _Introdução ao Ecto_, já tem tudo
+pronto. Para referência, o `mix.exs` precisa das dependências:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:ecto_sql, "~> 3.12"},
+    {:postgrex, "~> 0.19"}
+  ]
+end
+```
+
+Depois de adicionar, rode `mix deps.get`. Para os exemplos que **definem** schemas e mostram
+a **struct resultante**, você nem precisa de banco rodando — um schema é, no fundo, só código
+Elixir que gera uma struct. Para os exemplos que **gravam** ou **leem** dados, aí sim você
+precisa do PostgreSQL no ar e de um `Repo` configurado (visto nas lições anteriores).
+
+## 📖 Um schema é a descrição de uma struct
+
+Vamos começar pelo mínimo. Suponha que a migration criou uma tabela `users` com as colunas
+`name` (texto), `age` (inteiro) e `active` (booleano). O schema que mapeia essa tabela é:
+
+```elixir
+defmodule MeuApp.Accounts.User do
+  use Ecto.Schema
+
+  schema "users" do
+    field :name, :string
+    field :age, :integer
+    field :active, :boolean
+    timestamps()
+  end
+end
+```
+
+Linha por linha:
+
+- `use Ecto.Schema` traz as macros `schema` e `field` para dentro do módulo.
+- `schema "users" do ... end` diz: "este schema corresponde à tabela **`users`**".
+- cada `field :coluna, :tipo` declara **uma coluna** e o **tipo Elixir** que ela vira.
+- `timestamps()` adiciona dois campos automáticos, `inserted_at` e `updated_at` (já já
+  detalhamos).
+
+O ponto central: ao escrever `schema "users" do ... end`, o Ecto **gera uma struct**
+`%MeuApp.Accounts.User{}` para você, com um campo para cada `field` (mais a chave primária e
+os timestamps). Você **não** escreveu `defstruct` — o `schema` fez isso por baixo.
+
+```elixir
+%MeuApp.Accounts.User{}
+# => %MeuApp.Accounts.User{
+#      __meta__: #Ecto.Schema.Metadata<:built, "users">,
+#      id: nil,
+#      name: nil,
+#      age: nil,
+#      active: nil,
+#      inserted_at: nil,
+#      updated_at: nil
+#    }
+```
+
+Repare em três coisas. Primeiro, todos os campos começam em `nil` — é uma struct recém-criada,
+ainda sem dados. Segundo, apareceu um campo `id` que **você não declarou**: é a chave primária
+padrão (volta nisso já já). Terceiro, há um `__meta__`: são metadados que o Ecto usa para saber
+de qual tabela esse dado veio e se ele já está no banco ou não. Você raramente mexe nele
+diretamente.
+
+:::tip[Vindo de POO]
+Se você usou **JPA/Hibernate** (Java) ou **Entity Framework** (C#), um schema parece uma
+**entidade**: a classe `@Entity class User` com colunas anotadas, mapeada para a tabela `users`.
+A semelhança para por aí.
+
+A entidade de um ORM é um **objeto**: ela carrega **dados** e **comportamento** ao mesmo tempo
+(`user.save()`, `user.getName()`), tem ciclo de vida (_attached_/_detached_), _lazy loading_ e
+um proxy esperto por trás. Um schema do Ecto é **só dados** — uma struct imutável, sem método
+algum. Não existe `user.save()`. A lógica de validar e gravar **não** vive aqui: ela mora nas
+**funções** que você escreve (changesets) e no **`Repo`**. O schema responde "que forma tem o
+dado"; o changeset responde "esse dado é válido?"; o `Repo` responde "grave isso no banco". Três
+responsabilidades, três lugares — em vez de uma classe que faz tudo.
+:::
+
+## 📖 Tipos de campo
+
+Cada `field` recebe um **tipo Ecto**, que o Ecto traduz entre o **tipo do banco** (a coluna) e o
+**tipo Elixir** (o valor na struct). Os mais usados no dia a dia:
+
+```elixir
+defmodule MeuApp.Shop.Product do
+  use Ecto.Schema
+
+  schema "products" do
+    field :name, :string           # texto -> String
+    field :stock, :integer         # inteiro
+    field :weight, :float          # ponto flutuante
+    field :price, :decimal         # decimal exato -> %Decimal{}
+    field :available, :boolean      # true / false
+    field :tags, {:array, :string} # lista de strings (coluna array no Postgres)
+    field :metadata, :map          # mapa -> coluna jsonb
+    field :published_on, :date      # %Date{}
+    field :published_at, :utc_datetime # %DateTime{} em UTC
+    timestamps()
+  end
+end
+```
+
+Dois detalhes que pegam muita gente:
+
+- **`:decimal`** não vira um `float` do Elixir, e sim uma struct `%Decimal{}` (da biblioteca
+  `decimal`, que vem junto com o Ecto). Use `:decimal` para **dinheiro** — `:float` tem erros de
+  arredondamento que você **não** quer perto de um caixa.
+- **`:utc_datetime`** vira um `%DateTime{}` e espera valores em **UTC**. Existe também
+  `:naive_datetime` (um `%NaiveDateTime{}`, sem fuso) — escolha conforme a coluna que a migration
+  criou.
+
+O tipo importa porque o Ecto faz o _cast_ (conversão) nas duas pontas: ao **ler** do banco, a
+coluna `integer` vira um `integer` Elixir; ao **gravar**, ele garante que o valor tem o tipo
+certo antes de enviar.
+
+## 📖 `timestamps()`: inserted_at e updated_at de graça
+
+A chamada `timestamps()` adiciona **dois** campos ao schema:
+
+- `inserted_at` — preenchido **uma vez**, quando a linha é inserida.
+- `updated_at` — atualizado a **cada** vez que a linha é modificada via `Repo`.
+
+```elixir
+schema "posts" do
+  field :title, :string
+  timestamps()
+end
+```
+
+Quem cuida de preencher esses campos é o **`Repo`** (não você): no `Repo.insert` ele põe os dois,
+e no `Repo.update` ele atualiza o `updated_at`. É um padrão tão comum — saber **quando** cada
+linha foi criada e alterada — que o Ecto deixa isso a um `timestamps()` de distância.
+
+:::note
+A migration que cria a tabela precisa ter as colunas correspondentes. Por isso o helper
+`timestamps()` também existe **na migration**: ao escrever `timestamps()` no `create table`, ele
+cria as colunas `inserted_at` e `updated_at`. Schema e migration andam em par.
+:::
+
+:::warning[`timestamps()` é `:naive_datetime` por padrão]
+Um detalhe que pega muita gente: o `timestamps()` "pelado" usa o tipo **`:naive_datetime`**
+(data/hora **sem** fuso) para `inserted_at`/`updated_at`. Se o resto do seu schema trabalha com
+**UTC** (colunas `:utc_datetime`), peça o mesmo tipo no `timestamps()` para não misturar os dois:
+
+```elixir
+schema "posts" do
+  field :title, :string
+  field :published_at, :utc_datetime
+  timestamps(type: :utc_datetime)
+end
+```
+
+E lembre: a **migration** precisa criar as colunas com o mesmo tipo (`timestamps(type:
+:utc_datetime)` lá também). Misturar `:utc_datetime` e `:naive_datetime` entre schema e coluna é
+exatamente o erro de _cast_ que listamos em "Erros comuns" mais abaixo.
+:::
+
+## 📖 A chave primária padrão (e como trocá-la)
+
+Você reparou que a struct ganhou um campo `id` sem você declarar. Por padrão, todo schema do
+Ecto assume uma chave primária chamada **`id`**, do tipo **`:id`** (um inteiro autoincrementado
+pelo banco). É o que cobre a maioria dos casos.
+
+Às vezes você quer outra coisa — por exemplo, uma chave **UUID** (um identificador aleatório,
+comum em sistemas distribuídos). Para isso, configure `@primary_key` **antes** do `schema`:
+
+```elixir
+defmodule MeuApp.Accounts.Account do
+  use Ecto.Schema
+
+  @primary_key {:id, :binary_id, autogenerate: true}
+  schema "accounts" do
+    field :email, :string
+    timestamps()
+  end
+end
+```
+
+Aqui dizemos: a chave primária é `id`, do tipo `:binary_id` (UUID), e o Ecto deve **gerá-la
+automaticamente**. A migration, claro, precisa ter criado a coluna como `:binary_id` também.
+
+E se a tabela **não tiver** chave primária? Aí desligue de vez com `@primary_key false`:
+
+```elixir
+defmodule MeuApp.Logs.Event do
+  use Ecto.Schema
+
+  @primary_key false
+  schema "events" do
+    field :kind, :string
+    field :payload, :map
+    timestamps()
+  end
+end
+```
+
+Sem `@primary_key false`, o Ecto insistiria em criar um campo `id` que não existe na tabela — e
+suas inserções quebrariam. A regra é simples: **o schema precisa refletir a tabela real**.
+
+## 📖 Campos virtuais: dados que não vão para o banco
+
+Nem todo campo que você quer carregar na struct corresponde a uma **coluna**. O exemplo clássico
+é o **cadastro de senha**: o usuário digita a senha em **texto puro**, você quer guardá-la no
+dado por um instante para validar e gerar o _hash_, mas **jamais** quer gravar a senha crua no
+banco (lá vai só o hash).
+
+Para isso existe `virtual: true`. Um campo virtual mora na struct, mas o Ecto **ignora** ele ao
+ler ou gravar no banco:
+
+```elixir
+defmodule MeuApp.Accounts.User do
+  use Ecto.Schema
+
+  schema "users" do
+    field :email, :string
+    field :password_hash, :string          # vai para o banco
+    field :password, :string, virtual: true # NÃO vai para o banco
+    timestamps()
+  end
+end
+```
+
+O campo `:password` existe na struct `%User{}` — você consegue colocar a senha em texto puro lá,
+validar o tamanho, comparar com a confirmação — mas, na hora de gravar, o Ecto simplesmente não
+manda esse campo para a tabela `users` (que sequer tem uma coluna `password`). O que persiste é
+o `:password_hash`. Campos virtuais são perfeitos para esse tipo de **dado de passagem**: existe
+no fluxo do código, mas não na tabela.
+
+:::note
+O **schema** só declara o campo virtual; quem de fato **valida** a senha e **gera o hash** é o
+**changeset**. Mostramos o fluxo completo — `validate_length` + `validate_confirmation` +
+`put_change(:password_hash, ...)` com uma lib de hashing como o Bcrypt — na lição de
+[Changesets](./changesets), na seção "O fluxo completo de senha". Aqui basta fixar o papel do
+campo virtual: ser o **portador temporário** da senha em texto puro.
+:::
+
+## 📖 `embedded_schema`: um schema sem tabela
+
+Às vezes você quer toda a maquinaria de um schema — campos tipados, struct, integração com
+changesets — mas **não** há tabela nenhuma por trás. Pense num formulário de contato, nos
+parâmetros de uma busca, ou num pedaço de dado que você guarda **dentro** de uma coluna `jsonb`.
+Para esses casos existe o **`embedded_schema`**:
+
+```elixir
+defmodule MeuApp.Web.ContactForm do
+  use Ecto.Schema
+
+  embedded_schema do
+    field :name, :string
+    field :email, :string
+    field :message, :string
+  end
+end
+```
+
+A diferença para o `schema "tabela"` é que aqui **não há nome de tabela** — porque não existe
+tabela. O `embedded_schema` ainda gera a struct `%ContactForm{}` e funciona com changesets para
+validação, mas você **nunca** vai chamar `Repo.insert` com ele diretamente: ele não tem onde ser
+inserido. É puro modelo de dados em memória, com a conveniência dos tipos e da validação do Ecto.
+
+:::note
+`embedded_schema` também é a base dos **embeds**: você pode embutir um schema **dentro** de outro
+(uma coluna `jsonb` que guarda uma struct estruturada). Isso é assunto da lição de associações;
+por ora, basta saber que `embedded_schema` é "um schema sem tabela própria".
+:::
+
+## 📖 Schema, struct e tabela: quem é quem
+
+Vale fechar com o mapa mental, porque os três termos andam juntos e é fácil confundir:
+
+- A **tabela** vive **no banco de dados**. Tem colunas e linhas. A _migration_ a cria.
+- O **schema** é o **código** que descreve a ponte: "a tabela `users` vira a struct `User`, com
+  estes campos e tipos". É uma declaração, não um dado.
+- A **struct** é o **valor em memória**: `%User{name: "Ana", age: 30}`. É o que circula pelas
+  suas funções, o que você recebe do `Repo.get` e o que passa para o `Repo.insert`.
+
+Em uma frase: o **schema** é o molde que conecta uma **tabela** (no banco) a uma **struct** (na
+memória). Uma linha lida do banco vira uma struct; uma struct válida volta para uma linha. O
+Ecto faz essa tradução nos dois sentidos, guiado pelo que o schema declara.
+
+## 🧪 Experimente no IEx
+
+Você pode definir um schema direto no IEx (`iex`) — sem banco — só para ver a **struct** que ele
+gera. Cole o módulo abaixo:
+
+```elixir
+iex> defmodule Produto do
+...>   use Ecto.Schema
+...>
+...>   schema "produtos" do
+...>     field :nome, :string
+...>     field :preco, :decimal
+...>     field :ativo, :boolean
+...>     field :senha_temp, :string, virtual: true
+...>     timestamps()
+...>   end
+...> end
+{:module, Produto, ...}
+
+# A struct gerada pelo schema, ainda vazia
+iex> %Produto{}
+%Produto{
+  __meta__: #Ecto.Schema.Metadata<:built, "produtos">,
+  id: nil,
+  nome: nil,
+  preco: nil,
+  ativo: nil,
+  senha_temp: nil,
+  inserted_at: nil,
+  updated_at: nil
+}
+
+# É só uma struct: dá para preencher campos como qualquer struct
+iex> p = %Produto{nome: "Café", ativo: true}
+%Produto{nome: "Café", ativo: true, ...}
+iex> p.nome
+"Café"
+
+# Quais campos o Ecto considera "do banco" (exclui os virtuais)
+iex> Produto.__schema__(:fields)
+[:id, :nome, :preco, :ativo, :inserted_at, :updated_at]
+
+# A lista de campos virtuais
+iex> Produto.__schema__(:virtual_fields)
+[:senha_temp]
+
+# A tabela que este schema mapeia
+iex> Produto.__schema__(:source)
+"produtos"
+
+# O tipo de um campo específico
+iex> Produto.__schema__(:type, :preco)
+:decimal
+```
+
+Repare que `senha_temp` **aparece na struct**, mas **não** está na lista de
+`__schema__(:fields)` — ele é virtual e o Ecto não o leva ao banco. As funções `__schema__/1`
+são uma janela útil para enxergar o que o schema declarou.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer `@primary_key false` numa tabela sem `id`.** Se a sua tabela não tem coluna `id`, mas
+o schema (por padrão) assume que tem, a inserção quebra com algo como:
+
+```elixir
+** (Postgrex.Error) ERROR 42703 (undefined_column) column "id" of relation "events" does not exist
+```
+
+A correção é declarar `@primary_key false` antes do `schema`, refletindo a tabela real.
+:::
+
+Outros tropeços frequentes:
+
+- **Schema e migration fora de sincronia.** O schema **não cria** colunas — ele só **descreve**
+  o que a migration já criou. Se você adiciona `field :nickname, :string` no schema mas esquece a
+  migration que cria a coluna `nickname`, vai tomar um erro de "coluna inexistente" ao gravar.
+  Toda mudança de campo costuma vir em **par**: migration **e** schema.
+- **Usar `:float` para dinheiro.** `:float` acumula erros de arredondamento. Para valores
+  monetários, use **`:decimal`** (`%Decimal{}`), feito justamente para precisão exata.
+- **Achar que um campo virtual vai para o banco.** Ele **não** vai — esse é o propósito. Se você
+  precisa que o valor persista, ele tem que ser um campo **normal** (com coluna correspondente),
+  não virtual.
+- **Confundir `:utc_datetime` com `:naive_datetime`.** O tipo do `field` precisa **bater** com o
+  tipo da coluna criada na migration; misturar os dois gera erros de _cast_. Decida cedo se vai
+  trabalhar com fuso (UTC) ou sem (naive) e seja consistente.
+- **Esperar métodos na struct.** Não existe `user.save()` nem `user.validate()`. A struct é só
+  dados; o comportamento mora em funções (changesets) e no `Repo`. Se está procurando um método
+  na struct, provavelmente está procurando no lugar errado.
+
+## ✏️ Exercícios
+
+Para os exercícios que só **definem** schemas e olham a struct, basta o IEx com o Ecto instalado
+— não precisa de banco. Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Crie um módulo `Livro` com `use Ecto.Schema` mapeando a tabela `"livros"`, com os
+campos `titulo` (`:string`), `paginas` (`:integer`) e `disponivel` (`:boolean`). Inclua
+`timestamps()`. No IEx, mostre a struct vazia `%Livro{}` e diga quais campos ela tem.
+
+**2. 🟢** A partir do schema `Livro` do exercício 1, use `Livro.__schema__(:fields)` para listar
+os campos que vão para o banco e `Livro.__schema__(:source)` para descobrir o nome da tabela.
+Qual campo apareceu na lista de fields que você **não** declarou?
+
+**3. 🟡** Crie um schema `Conta` para a tabela `"contas"` cuja **chave primária** seja um UUID
+(`:binary_id`) gerado automaticamente, em vez do `id` inteiro padrão. Adicione um campo
+`email` (`:string`). Mostre como ficaria a declaração `@primary_key`.
+
+**4. 🟡** Crie um schema `Usuario` para a tabela `"usuarios"` com `email` (`:string`),
+`senha_hash` (`:string`) e um campo **virtual** `senha` (`:string`) — a senha em texto puro que
+**não** deve ir ao banco. No IEx, confirme com `__schema__(:fields)` e `__schema__(:virtual_fields)`
+que `senha` é virtual e `senha_hash` não.
+
+**5. 🔴** Você precisa modelar um **formulário de busca** que **não** corresponde a nenhuma
+tabela: campos `termo` (`:string`), `pagina` (`:integer`) e `apenas_ativos` (`:boolean`). Que
+construção do Ecto você usa em vez de `schema "tabela"`? Escreva o módulo e explique, em uma
+frase, por que você **não** conseguiria chamar `Repo.insert` com ele.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Livro do
+  use Ecto.Schema
+
+  schema "livros" do
+    field :titulo, :string
+    field :paginas, :integer
+    field :disponivel, :boolean
+    timestamps()
+  end
+end
+
+%Livro{}
+# => %Livro{
+#      __meta__: #Ecto.Schema.Metadata<:built, "livros">,
+#      id: nil,
+#      titulo: nil,
+#      paginas: nil,
+#      disponivel: nil,
+#      inserted_at: nil,
+#      updated_at: nil
+#    }
+```
+
+A struct tem `id` (chave primária padrão), `titulo`, `paginas`, `disponivel`, `inserted_at` e
+`updated_at` (estes dois vindos do `timestamps()`), mais o `__meta__`.
+
+**2.**
+
+```elixir
+Livro.__schema__(:fields)
+# => [:id, :titulo, :paginas, :disponivel, :inserted_at, :updated_at]
+
+Livro.__schema__(:source)
+# => "livros"
+```
+
+O campo que apareceu sem ter sido declarado é o **`:id`** — a chave primária padrão que todo
+schema ganha automaticamente.
+
+**3.**
+
+```elixir
+defmodule Conta do
+  use Ecto.Schema
+
+  @primary_key {:id, :binary_id, autogenerate: true}
+  schema "contas" do
+    field :email, :string
+    timestamps()
+  end
+end
+```
+
+O `@primary_key {:id, :binary_id, autogenerate: true}` troca o inteiro padrão por um UUID gerado
+automaticamente pelo Ecto. (A migration precisa ter criado a coluna `id` como `:binary_id`.)
+
+**4.**
+
+```elixir
+defmodule Usuario do
+  use Ecto.Schema
+
+  schema "usuarios" do
+    field :email, :string
+    field :senha_hash, :string
+    field :senha, :string, virtual: true
+    timestamps()
+  end
+end
+
+Usuario.__schema__(:fields)
+# => [:id, :email, :senha_hash, :inserted_at, :updated_at]
+
+Usuario.__schema__(:virtual_fields)
+# => [:senha]
+```
+
+O campo `:senha` aparece **só** na lista de virtuais; o `:senha_hash` está na lista de `:fields`
+(vai ao banco). Era exatamente o que queríamos: a senha em texto puro é dado de passagem e nunca
+chega à tabela.
+
+**5.**
+
+```elixir
+defmodule FormularioBusca do
+  use Ecto.Schema
+
+  embedded_schema do
+    field :termo, :string
+    field :pagina, :integer
+    field :apenas_ativos, :boolean
+  end
+end
+```
+
+Use `embedded_schema` — um schema **sem tabela**. Você **não** consegue chamar `Repo.insert` com
+ele porque não há tabela de destino: o schema não declara nenhuma `:source`, então não existe
+"onde" gravar. Ele serve para modelar e validar dados em memória (com changesets), não para
+persistir.
+
+</details>
+
+## 📎 Resumo
+
+- Um **`Ecto.Schema`** mapeia uma **tabela** para uma **struct** do Elixir: `schema "tabela" do
+  field ... end` **gera** a struct, sem você escrever `defstruct`.
+- Cada `field :nome, :tipo` declara uma coluna; os tipos comuns são `:string`, `:integer`,
+  `:float`, `:decimal` (dinheiro!), `:boolean`, `:map`, `:date` e `:utc_datetime`.
+- `timestamps()` adiciona `inserted_at` e `updated_at`, preenchidos pelo **`Repo`** ao inserir e
+  atualizar.
+- A **chave primária padrão** é um `id` inteiro; troque com `@primary_key {:id, :binary_id, ...}`
+  ou desligue com `@primary_key false`.
+- **Campos virtuais** (`virtual: true`) existem na struct mas **não** vão ao banco — ideais para
+  dados de passagem como uma senha em texto puro.
+- **`embedded_schema`** é um schema **sem tabela** — struct e validação, mas nada de `Repo.insert`.
+- O schema é **só dados** (uma struct imutável): nada de `save()`. Validação fica nos
+  **changesets**; persistência, no **`Repo`**.
+
+## ➡️ Próximos passos
+
+Já temos a forma dos dados (schema/struct). Mas dados crus — vindos de um formulário, de uma API —
+não são confiáveis: faltam campos, vêm com tipos errados, precisam de validação. A peça que recebe
+esses dados, valida, transforma e os prepara **com segurança** para o banco é o **changeset** — uma
+das ideias mais elegantes do Ecto.
+
+👉 [Changesets](./changesets)

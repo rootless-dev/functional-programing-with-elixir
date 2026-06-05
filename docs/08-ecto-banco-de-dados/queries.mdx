@@ -1,0 +1,816 @@
+---
+sidebar_position: 6
+title: "Queries"
+description: "Consultar dados com a linguagem de queries componível e segura do Ecto."
+---
+
+# Queries
+
+Já sabemos descrever a estrutura do banco (migrations), mapear tabelas para structs
+(schemas) e validar dados antes de gravar (changesets). Agora vamos ao outro lado: **buscar**
+dados de volta. O Ecto traz uma linguagem de consultas própria, o `Ecto.Query`, que tem uma
+característica que vai soar muito familiar depois de tudo o que você aprendeu de programação
+funcional: **uma query é só um dado** — você a constrói, transforma e compõe com funções,
+e só executa quando quiser.
+
+## 🎯 O que você vai aprender
+
+- As **duas sintaxes** de query do Ecto: a de **palavras-chave** (`from ... where: ...`) e a
+  de **pipe/macro** (`Schema |> where(...) |> select(...)`).
+- As funções do **`Repo`** para executar consultas: `all`, `one`, `get`, `get_by` e `exists?`.
+- As cláusulas mais usadas: `where`, `order_by`, `limit`, `offset`, `group_by`, `having` e `join`.
+- Como usar **`fragment`** para SQL que a DSL não cobre (ex.: `ilike`, `lower()`).
+- Como **interpolar valores** com o operador `^` — e por que isso protege contra **SQL injection**.
+- Como **ver o SQL** que uma query gera com `Repo.to_sql/2`.
+- Operações **em massa**: `insert_all`, `update_all` e `delete_all`.
+- Como escrever **queries componíveis**: funções que recebem uma query e devolvem outra.
+
+## 📦 O que você precisa ter rodando
+
+Esta lição assume o mesmo ambiente das lições anteriores do módulo: um **PostgreSQL**
+rodando e o projeto com `ecto_sql` e `postgrex`. O trecho relevante do `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:ecto_sql, "~> 3.12"},
+    {:postgrex, "~> 0.19"}
+  ]
+end
+```
+
+Depois de `mix deps.get`, garanta que o banco está criado e migrado:
+
+```bash
+mix ecto.create
+mix ecto.migrate
+```
+
+Vamos usar dois schemas ao longo da lição: `User` e `Post`. Eles já existem se você
+acompanhou as lições de _schemas_ e _migrations_, mas aqui está a forma resumida para
+referência:
+
+```elixir
+defmodule MeuApp.User do
+  use Ecto.Schema
+
+  schema "users" do
+    field :name, :string
+    field :email, :string
+    field :age, :integer
+    field :active, :boolean, default: true
+
+    has_many :posts, MeuApp.Post
+
+    timestamps()
+  end
+end
+
+defmodule MeuApp.Post do
+  use Ecto.Schema
+
+  schema "posts" do
+    field :title, :string
+    field :views, :integer, default: 0
+
+    belongs_to :user, MeuApp.User
+
+    timestamps()
+  end
+end
+```
+
+:::note
+Como tudo aqui depende de um banco real, os blocos de IEx mostram chamadas ao `Repo` e o que
+elas **retornariam** com dados de exemplo. Os valores exatos dependem do conteúdo do seu
+banco — o foco é entender a **forma** do retorno e como a query é montada.
+:::
+
+## 📖 Uma query é um dado
+
+Antes de qualquer sintaxe, segure esta ideia: no Ecto, **construir** uma query e **executá-la**
+são passos separados. Você monta uma descrição da consulta (um valor `%Ecto.Query{}`) e,
+só quando passa esse valor para o `Repo`, o SQL é gerado e enviado ao banco.
+
+```elixir
+import Ecto.Query
+
+# Isto NÃO toca no banco. É só a descrição de uma consulta.
+query = from u in MeuApp.User, where: u.age > 18
+
+# Só aqui o banco é consultado de fato:
+MeuApp.Repo.all(query)
+```
+
+Essa separação é o que torna as queries **componíveis** — voltaremos a isso no fim. Para usar
+qualquer sintaxe de query, você precisa de `import Ecto.Query` no topo do módulo (ou no IEx).
+
+:::tip[Quer ver o SQL que uma query gera?]
+Como a query é um dado, você pode **inspecionar o SQL** que ela vira — sem ir ao banco — com
+`Repo.to_sql/2`. Ele devolve uma tupla `{sql, params}`: a string SQL (com `$1`, `$2`... no lugar
+dos valores interpolados) e a lista de parâmetros. Ótimo para quem vem de ORM e quer confirmar
+"esta query vira **este** SELECT":
+
+```elixir
+import Ecto.Query
+
+query = from u in MeuApp.User, where: u.age > 18, select: u.name
+
+MeuApp.Repo.to_sql(:all, query)
+# => {"SELECT u0.\"name\" FROM \"users\" AS u0 WHERE (u0.\"age\" > 18)", []}
+
+# Com um valor interpolado, ele vira um parâmetro ($1), não texto colado:
+minima = 21
+MeuApp.Repo.to_sql(:all, from u in MeuApp.User, where: u.age > ^minima)
+# => {"SELECT ... WHERE (u0.\"age\" > $1)", [21]}
+```
+
+Repare: o valor `21` viaja **separado** do SQL (na lista de params) — é exatamente o mecanismo
+que protege contra SQL injection, que veremos adiante. Existe também
+`Ecto.Adapters.SQL.to_sql(:all, Repo, query)`, equivalente, quando você não quer chamar pelo
+módulo do Repo.
+:::
+
+## 📖 Sintaxe 1: palavras-chave (`keyword`)
+
+A sintaxe de palavras-chave se parece bastante com SQL, mas escrita em Elixir. Ela começa com
+o macro `from`, que liga uma **variável de ligação** (_binding_) ao schema, seguida de uma
+lista de cláusulas:
+
+```elixir
+import Ecto.Query
+
+query =
+  from u in MeuApp.User,
+    where: u.age > 18,
+    order_by: [desc: u.age],
+    select: u.name
+
+MeuApp.Repo.all(query)
+# => ["Bia", "Ana", "Caio"]
+```
+
+Lendo em voz alta: "**a partir de** (`from`) cada `u` em `User`, **onde** a idade é maior que
+18, **ordenando por** idade decrescente, **selecione** o nome". O `u` é apenas um nome que
+você escolhe para se referir a "cada linha" — assim como o `u` em `Enum.map(lista, fn u -> ... end)`.
+
+O `select` controla **o que volta**. Sem ele, o Ecto devolve a struct inteira (`%User{}`).
+Com ele, você pede só os campos que precisa:
+
+```elixir
+# Struct completa (sem select):
+from u in MeuApp.User, where: u.active == true
+# => [%MeuApp.User{id: 1, name: "Ana", ...}, ...]
+
+# Só um campo:
+from u in MeuApp.User, select: u.email
+# => ["ana@exemplo.com", "bia@exemplo.com"]
+
+# Uma tupla de campos:
+from u in MeuApp.User, select: {u.name, u.age}
+# => [{"Ana", 30}, {"Bia", 25}]
+
+# Um map (ótimo para devolver só o necessário como dado estruturado):
+from u in MeuApp.User, select: %{nome: u.name, idade: u.age}
+# => [%{nome: "Ana", idade: 30}, %{nome: "Bia", idade: 25}]
+```
+
+## 📖 Sintaxe 2: pipe/macro
+
+A segunda sintaxe encaixa naturalmente no operador `|>` que você já ama. Cada cláusula é uma
+**função** que recebe uma query e devolve outra query. Aqui o _binding_ aparece como uma
+lista entre colchetes — `[u]` — porque cada função precisa saber por qual nome se referir às
+linhas:
+
+```elixir
+import Ecto.Query
+
+query =
+  MeuApp.User
+  |> where([u], u.age > 18)
+  |> order_by([u], desc: u.age)
+  |> select([u], u.name)
+
+MeuApp.Repo.all(query)
+# => ["Bia", "Ana", "Caio"]
+```
+
+Essa query é **exatamente equivalente** à da seção anterior — gera o mesmo SQL. As duas
+sintaxes coexistem e você pode até misturá-las. Na prática:
+
+- A sintaxe de **palavras-chave** costuma ser mais legível para consultas "de uma vez só".
+- A sintaxe de **pipe** brilha quando você quer **montar a query em pedaços**, condicionalmente.
+
+O ponto de partida de um pipe pode ser o **módulo do schema** (`MeuApp.User`) ou uma query já
+existente. Quando você começa pelo schema, o Ecto entende que a "tabela base" é a do schema.
+
+:::tip[Vindo de POO]
+Se você usou **JPQL/HQL** (Java) ou **LINQ** (C#), a sintaxe de palavras-chave do Ecto vai
+parecer prima distante de ambos. Mas há uma diferença de fundo importante.
+
+Em JPQL, a consulta costuma ser uma **string** (`"SELECT u FROM User u WHERE u.age > 18"`):
+o compilador não a entende, e erros só aparecem em tempo de execução. No LINQ você ganha
+verificação em tempo de compilação, o que é melhor — mas a query ainda está atrelada a um
+_provider_ e a um modelo de objetos com estado.
+
+No Ecto, a query é um **dado puro e imutável**: um `%Ecto.Query{}`. Você pode guardá-lo numa
+variável, passá-lo para funções, transformá-lo, combinar dois pedaços — tudo sem tocar no
+banco. Isso é a mesma filosofia de "dados imutáveis + funções" que você viu em todo o curso,
+agora aplicada a consultas. Compor queries vira compor funções.
+:::
+
+## 📖 Executando: as funções do `Repo`
+
+Montar a query é metade do trabalho; a outra metade é executá-la pelo `Repo`. As cinco
+funções mais usadas:
+
+### `all/1` — devolve uma lista
+
+Roda a query e devolve **todas** as linhas que casarem, como uma lista (vazia se nada casar):
+
+```elixir
+import Ecto.Query
+alias MeuApp.{Repo, User}
+
+Repo.all(from u in User, where: u.active == true)
+# => [%User{...}, %User{...}]   (lista, possivelmente vazia)
+```
+
+### `one/1` — espera exatamente uma linha
+
+Use quando a query deve retornar **no máximo uma** linha. Devolve a struct, `nil` se nada
+casar, ou **levanta** `Ecto.MultipleResultsError` se vier mais de uma:
+
+```elixir
+Repo.one(from u in User, where: u.email == "ana@exemplo.com")
+# => %User{name: "Ana", ...}   (ou nil se não existir)
+```
+
+### `get/2` e `get_by/2` — atalhos por chave
+
+`get/2` busca **pela chave primária**; `get_by/2` busca por um conjunto de campos. São
+atalhos para padrões muito comuns:
+
+```elixir
+Repo.get(User, 1)
+# => %User{id: 1, ...}   (ou nil)
+
+Repo.get_by(User, email: "ana@exemplo.com")
+# => %User{email: "ana@exemplo.com", ...}   (ou nil)
+```
+
+Existe também a variante com `!` (`get!/2`, `get_by!/2`, `one!/1`), que **levanta**
+`Ecto.NoResultsError` em vez de devolver `nil` quando nada é encontrado — útil quando "não
+existir" deveria ser um erro de fato.
+
+### `exists?/1` — só quero saber se há algo
+
+Mais barato que carregar dados quando você só precisa de um sim/não. Gera um SQL otimizado
+que para no primeiro resultado:
+
+```elixir
+Repo.exists?(from u in User, where: u.email == "ana@exemplo.com")
+# => true
+```
+
+:::note
+Repare no padrão: `all` devolve **lista**, `one`/`get`/`get_by` devolvem **uma struct ou
+`nil`**, e `exists?` devolve **booleano**. Escolher a função certa deixa a intenção do código
+clara para quem lê.
+:::
+
+## 📖 As cláusulas principais
+
+Vamos passar pelas cláusulas que você mais vai usar. Mostro a sintaxe de palavras-chave e, ao
+lado, a de pipe equivalente.
+
+### `where` — filtrar
+
+```elixir
+from u in User, where: u.age >= 18 and u.active == true
+# pipe:
+User |> where([u], u.age >= 18 and u.active == true)
+```
+
+Você pode encadear vários `where` — eles se combinam com **`AND`**:
+
+```elixir
+User
+|> where([u], u.age >= 18)
+|> where([u], u.active == true)
+# equivale a "age >= 18 AND active = true"
+```
+
+### `order_by` — ordenar
+
+```elixir
+from u in User, order_by: [asc: u.name]
+from u in User, order_by: [desc: u.age, asc: u.name]
+# pipe:
+User |> order_by([u], desc: u.age, asc: u.name)
+```
+
+### `limit` e `offset` — paginação
+
+```elixir
+from u in User, order_by: [asc: u.id], limit: 10, offset: 20
+# pipe:
+User |> order_by([u], asc: u.id) |> limit(10) |> offset(20)
+```
+
+O par `limit`/`offset` é a base de paginação simples: `limit` diz quantas linhas trazer,
+`offset` diz quantas pular. Quase sempre vem acompanhado de um `order_by` — sem ordenação
+explícita, o banco não garante a ordem das páginas.
+
+### `group_by` e `having` — agregações
+
+`group_by` agrupa linhas; `having` filtra **grupos** (enquanto `where` filtra **linhas**).
+Para agregar, use funções como `count`, `sum`, `avg`, `min` e `max`:
+
+```elixir
+# Quantos posts cada usuário tem:
+from p in Post,
+  group_by: p.user_id,
+  select: {p.user_id, count(p.id)}
+# => [{1, 5}, {2, 3}]
+
+# Só usuários com MAIS de 2 posts:
+from p in Post,
+  group_by: p.user_id,
+  having: count(p.id) > 2,
+  select: {p.user_id, count(p.id)}
+# => [{1, 5}]
+```
+
+### `join` — combinar tabelas
+
+`join` traz linhas de outra tabela. Cada `join` adiciona um novo _binding_, que você nomeia
+na lista entre colchetes. Aqui juntamos `Post` com seu `User` e usamos `on` para dizer como
+as tabelas se relacionam:
+
+```elixir
+from p in Post,
+  join: u in User, on: u.id == p.user_id,
+  where: u.active == true,
+  select: {p.title, u.name}
+# => [{"Olá mundo", "Ana"}, {"Ecto é ótimo", "Bia"}]
+```
+
+Na sintaxe de pipe, a ordem dos _bindings_ na lista segue a ordem em que entraram na query —
+primeiro `p` (a base), depois `u` (o join):
+
+```elixir
+Post
+|> join([p], u in User, on: u.id == p.user_id)
+|> where([p, u], u.active == true)
+|> select([p, u], {p.title, u.name})
+```
+
+:::note
+Quando os schemas têm **associações** declaradas (`has_many`, `belongs_to`), o Ecto oferece
+formas mais ergonômicas de fazer joins e de carregar dados relacionados — inclusive o
+`preload`, que resolve o problema de N+1 que veremos nos erros comuns. Isso é o tema da
+**próxima lição**.
+:::
+
+### `fragment` — SQL que a DSL não cobre
+
+A DSL do Ecto cobre o grosso do dia a dia, mas o SQL tem **muitas** funções específicas de cada
+banco que ela não conhece. Para essas, existe o `fragment/1`: ele te deixa escrever um pedacinho
+de SQL bruto **com segurança** — os valores externos continuam entrando por `^`, como parâmetros.
+
+O caso clássico é a busca **case-insensitive** com `ilike` (do Postgres), ou usar `lower()`:
+
+```elixir
+import Ecto.Query
+
+termo = "%elixir%"
+
+# ilike: like que ignora maiúsculas/minúsculas (Postgres)
+from p in Post, where: ilike(p.title, ^termo)
+
+# fragment com uma função do banco — o ? é o lugar de cada argumento
+from u in User, where: fragment("lower(?)", u.email) == ^"ana@exemplo.com"
+```
+
+Cada `?` dentro da string do `fragment` é substituído, na ordem, pelos argumentos seguintes — e
+os valores interpolados ainda passam por `^`, então **não há** risco de injection. Use `fragment`
+como **escape hatch**: quando a DSL não tem a função que você precisa, e não para reescrever toda
+a query em SQL cru.
+
+## 📖 Interpolação com `^`: valores e segurança
+
+Repare que, nos exemplos até aqui, comparamos com **literais** (`u.age > 18`). E quando o
+valor vem de uma variável — por exemplo, uma idade digitada pelo usuário? Você **não** pode
+simplesmente escrever a variável dentro da query. Precisa do operador **pin** `^`, o mesmo
+que você viu em pattern matching:
+
+```elixir
+import Ecto.Query
+
+idade_minima = 18
+
+# Certo: o ^ injeta o VALOR da variável de forma segura.
+from u in User, where: u.age > ^idade_minima
+
+# Errado: sem o ^, o Ecto não sabe que `idade_minima` é um valor externo.
+from u in User, where: u.age > idade_minima
+# ** (Ecto.Query.CompileError) variable `idade_minima` is not a valid query expression...
+```
+
+Por que essa cerimônia? Porque o Ecto trata os valores interpolados com `^` como **parâmetros
+de consulta** (_query parameters_), não como texto colado no SQL. O SQL gerado fica parecido
+com `WHERE age > $1`, e o valor viaja **separado**, pela API de parâmetros do driver. Isso é
+exatamente o que **protege contra SQL injection**: por mais malicioso que seja o conteúdo da
+variável, ele nunca é interpretado como comando SQL — é só um dado.
+
+```elixir
+# Mesmo com entrada maliciosa, isto é SEGURO:
+nome = "Ana'; DROP TABLE users; --"
+from u in User, where: u.name == ^nome
+# O Ecto envia: WHERE name = $1, com $1 = "Ana'; DROP TABLE users; --"
+# A string inteira é tratada como um valor, jamais como comando.
+```
+
+Você usa `^` em qualquer cláusula que receba um valor externo: `where`, `limit`, `order_by`,
+e assim por diante.
+
+```elixir
+limite = 10
+pagina = 2
+deslocamento = (pagina - 1) * limite
+
+from u in User,
+  order_by: [asc: u.id],
+  limit: ^limite,
+  offset: ^deslocamento
+```
+
+Para comparar contra uma **lista** de valores (o `IN` do SQL), use `in` com `^`:
+
+```elixir
+ids = [1, 2, 3]
+from u in User, where: u.id in ^ids
+# => SELECT ... WHERE id IN ($1, $2, $3)
+```
+
+:::tip[Vindo de POO]
+Concatenar valores direto numa string SQL (`"... WHERE name = '" <> nome <> "'"`) é a receita
+clássica de SQL injection, e infelizmente ainda comum em código antigo de qualquer linguagem.
+Em JPA/Hibernate você resolve com _parâmetros nomeados_ (`:nome`); em ADO.NET, com `SqlParameter`.
+
+O `^` do Ecto é a mesma ideia, mas com uma diferença prática: como interpolar **sem** o `^`
+simplesmente **não compila**, a forma segura é a única que funciona. A linguagem te empurra
+para o caminho certo — é difícil errar por acidente.
+:::
+
+## 📖 Queries componíveis
+
+Aqui chegamos à parte mais elegante, e a que mais conversa com programação funcional. Como uma
+query é só um **dado imutável**, você pode escrever **funções que recebem uma query e devolvem
+outra query** — cada uma adicionando um pedacinho. Depois você compõe essas funções com `|>`.
+
+```elixir
+defmodule MeuApp.Users do
+  import Ecto.Query
+  alias MeuApp.{Repo, User}
+
+  # Cada função recebe uma query e devolve a query com mais um filtro.
+  def ativos(query), do: where(query, [u], u.active == true)
+
+  def maiores_de(query, idade), do: where(query, [u], u.age >= ^idade)
+
+  def por_nome(query), do: order_by(query, [u], asc: u.name)
+
+  # E aqui montamos a consulta final combinando os pedaços:
+  def adultos_ativos_ordenados do
+    User
+    |> ativos()
+    |> maiores_de(18)
+    |> por_nome()
+    |> Repo.all()
+  end
+end
+```
+
+Cada função (`ativos`, `maiores_de`, `por_nome`) é pequena, testável e **reutilizável**. Você
+as combina em qualquer ordem e quantidade. Precisa de uma listagem só com usuários ativos, sem
+o filtro de idade? Use só `ativos()`. Quer adicionar paginação? Crie uma função `paginar/3` e
+encaixe no pipe. A query final só vira SQL no `Repo.all` lá no fim.
+
+Essa composição também permite **construir queries condicionalmente**:
+
+```elixir
+def buscar(filtros) do
+  User
+  |> filtrar_por_ativo(filtros[:apenas_ativos])
+  |> filtrar_por_idade(filtros[:idade_minima])
+  |> Repo.all()
+end
+
+# Se o filtro não foi pedido, a função apenas devolve a query intacta:
+defp filtrar_por_ativo(query, true), do: where(query, [u], u.active == true)
+defp filtrar_por_ativo(query, _), do: query
+
+defp filtrar_por_idade(query, nil), do: query
+defp filtrar_por_idade(query, idade), do: where(query, [u], u.age >= ^idade)
+```
+
+Note como o pattern matching nas cláusulas (`true` vs `_`, `nil` vs `idade`) decide se cada
+filtro entra ou não. É a soma de tudo o que você aprendeu: dados imutáveis, funções pequenas,
+pattern matching e pipe — agora gerando SQL.
+
+## 📖 Operações em massa: `insert_all`, `update_all` e `delete_all`
+
+Tudo o que vimos até aqui **lê** dados. Mas o `Repo` também sabe **escrever em massa**, em um
+único comando SQL, sem passar por changesets nem carregar structs uma a uma. São três funções —
+úteis para semear dados, marcar muitos registros de uma vez ou limpar uma tabela:
+
+```elixir
+import Ecto.Query
+alias MeuApp.{Repo, User}
+
+# insert_all: insere várias linhas de uma vez (lista de mapas).
+# Atenção: NÃO passa por changeset e NÃO preenche timestamps automaticamente.
+Repo.insert_all(User, [
+  %{name: "Ana", email: "ana@x.com"},
+  %{name: "Bia", email: "bia@x.com"}
+])
+# => {2, nil}   (quantas linhas inseridas, e os registros se você pedir :returning)
+
+# update_all: atualiza TODAS as linhas que casarem a query, em um SQL.
+from(u in User, where: u.active == false)
+|> Repo.update_all(set: [active: true])
+# => {3, nil}   (3 linhas atualizadas)
+
+# delete_all: apaga todas as linhas que casarem (ou a tabela toda, sem where).
+from(u in User, where: u.age < 18)
+|> Repo.delete_all()
+# => {5, nil}   (5 linhas apagadas)
+```
+
+Cada uma devolve uma tupla `{quantidade, retorno}` — a quantidade de linhas afetadas e, por
+padrão, `nil` no segundo elemento (você pode pedir as linhas com a opção `:returning`).
+
+:::warning
+Operações em massa são **rápidas** justamente porque **pulam** o caminho normal: elas **não**
+rodam seus `changeset/2`, **não** disparam validações e **não** preenchem `inserted_at`/`updated_at`
+sozinhas. Se você precisa de validação ou timestamps automáticos, use o caminho normal
+(`Repo.insert`/`Repo.update` com changeset) em vez do `*_all`. Reserve as operações em massa para
+quando você **quer** essa eficiência e a ausência de validação é aceitável (seeds, limpezas,
+atualizações administrativas).
+:::
+
+## 🧪 Experimente no IEx
+
+Abra o IEx do projeto com `iex -S mix` (assim ele carrega o `Repo` e os schemas) e
+experimente. As saídas dependem dos dados do seu banco; abaixo, valores de exemplo:
+
+```elixir
+# 1. Importar a linguagem de query e dar nomes curtos
+iex> import Ecto.Query
+Ecto.Query
+iex> alias MeuApp.{Repo, User}
+[MeuApp.Repo, MeuApp.User]
+
+# 2. Montar uma query NÃO toca no banco — devolve um %Ecto.Query{}
+iex> q = from u in User, where: u.age > 18, select: u.name
+#Ecto.Query<from u0 in MeuApp.User, where: u0.age > 18, select: u0.name>
+
+# 3. Executar com all/1
+iex> Repo.all(q)
+["Ana", "Bia"]
+
+# 4. A mesma query na sintaxe de pipe
+iex> User |> where([u], u.age > 18) |> select([u], u.name) |> Repo.all()
+["Ana", "Bia"]
+
+# 5. Buscar uma só, por chave
+iex> Repo.get(User, 1)
+%MeuApp.User{id: 1, name: "Ana", age: 30, active: true, ...}
+
+# 6. get_by por outro campo
+iex> Repo.get_by(User, email: "ana@exemplo.com")
+%MeuApp.User{name: "Ana", ...}
+
+# 7. exists? devolve booleano
+iex> Repo.exists?(from u in User, where: u.age > 100)
+false
+
+# 8. Interpolação segura com ^
+iex> minima = 21
+21
+iex> Repo.all(from u in User, where: u.age >= ^minima, select: u.name)
+["Ana"]
+
+# 9. Esquecer o ^ não compila (recurso de segurança!)
+iex> from u in User, where: u.age >= minima
+** (Ecto.Query.CompileError) variable `minima` is not a valid query expression...
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer o `^` ao interpolar um valor externo.** Escrever `where: u.age > idade` (com
+`idade` sendo uma variável) gera um erro de compilação da query, não um resultado:
+
+```elixir
+idade = 18
+from u in User, where: u.age > idade
+# ** (Ecto.Query.CompileError) variable `idade` is not a valid query expression.
+#    Variables need to be explicitly interpolated in queries with ^
+```
+
+A correção é sempre a mesma: **use `^`** — `where: u.age > ^idade`. Lembre-se de que isso não
+é só ergonomia; é o que garante parâmetros de consulta e te protege de SQL injection. Nunca
+contorne isso concatenando valores em strings SQL.
+:::
+
+Outros tropeços frequentes:
+
+- **O problema N+1.** Você carrega uma lista de `users` e, dentro de um loop, busca os
+  `posts` de cada um — disparando **uma query por usuário**, além da primeira (daí "N+1").
+  Para 100 usuários, são 101 idas ao banco. A solução é carregar os dados relacionados de uma
+  vez com **`preload`** (ou com um `join`), tema da próxima lição. Fique atento sempre que vir
+  uma busca ao banco **dentro** de um `Enum.map`.
+
+- **Usar `one/1` quando podem vir várias linhas.** Se a query casar com mais de uma linha,
+  `Repo.one` **levanta** `Ecto.MultipleResultsError`. Use `all/1` quando o resultado pode ser
+  uma lista; reserve `one/1` para quando você tem certeza de que é no máximo um.
+
+- **Confundir `where` com `having`.** `where` filtra **linhas** (antes de agrupar); `having`
+  filtra **grupos** (depois do `group_by`). Tentar usar uma função de agregação como `count`
+  dentro de um `where` é erro — agregações pertencem a `having` ou ao `select`.
+
+- **Esquecer o `order_by` ao paginar.** Sem ordenação explícita, o banco **não garante** a
+  ordem das linhas, então as "páginas" do `limit`/`offset` podem se sobrepor ou pular itens
+  entre uma requisição e outra. Sempre ordene por um campo estável (como o `id`).
+
+- **Esquecer `import Ecto.Query`.** Sem ele, `from`, `where` e amigos simplesmente não
+  existem no módulo, e você recebe um `undefined function` ou `CompileError`.
+
+## ✏️ Exercícios
+
+Para os exercícios, suponha os schemas `User` (com `:name`, `:email`, `:age`, `:active`) e
+`Post` (com `:title`, `:views`, `:user_id`) e o módulo `MeuApp.Repo`. Você pode rodar no IEx
+de um projeto Ecto configurado ou apenas **escrever as queries** e conferir a forma.
+
+**1. 🟢** Escreva, na **sintaxe de palavras-chave**, uma query que devolva o **nome** de todos
+os usuários **ativos**, ordenados por nome em ordem crescente. Em seguida, execute-a com o
+`Repo`.
+
+**2. 🟢** Reescreva a query do exercício 1 usando a **sintaxe de pipe** (`|>`), partindo do
+módulo `User`. Confirme que o resultado é o mesmo.
+
+**3. 🟡** Dada uma variável `termo = "elixir"`, escreva uma query que busque os `Post` cujo
+`title` seja **exatamente** igual ao `termo`, devolvendo o título e o número de `views`. Use
+`^` para interpolar o valor com segurança e explique, em uma frase, por que o `^` é
+necessário.
+
+**4. 🟡** Escreva uma query de agregação que devolva, para cada `user_id`, a **soma** das
+`views` de todos os seus posts — mas **apenas** para usuários cuja soma de views seja maior
+que 1000. (Dica: `group_by`, `having` e a função `sum`.)
+
+**5. 🔴** Crie um módulo `MeuApp.Posts` com **funções componíveis**: `populares/1` (filtra
+posts com `views > 1000`), `recentes/1` (ordena por `inserted_at` decrescente) e
+`limitar/2` (aplica um `limit`). Depois, escreva uma função `top_populares/0` que combine as
+três para devolver os **5 posts mais vistos, dos mais recentes para os mais antigos**, usando
+`Repo.all`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+import Ecto.Query
+alias MeuApp.{Repo, User}
+
+query =
+  from u in User,
+    where: u.active == true,
+    order_by: [asc: u.name],
+    select: u.name
+
+Repo.all(query)
+# => ["Ana", "Bia", "Caio"]
+```
+
+**2.**
+
+```elixir
+import Ecto.Query
+alias MeuApp.{Repo, User}
+
+User
+|> where([u], u.active == true)
+|> order_by([u], asc: u.name)
+|> select([u], u.name)
+|> Repo.all()
+# => ["Ana", "Bia", "Caio"]
+```
+
+As duas sintaxes geram exatamente o mesmo SQL; é só uma questão de estilo.
+
+**3.**
+
+```elixir
+import Ecto.Query
+alias MeuApp.{Repo, Post}
+
+termo = "elixir"
+
+query =
+  from p in Post,
+    where: p.title == ^termo,
+    select: {p.title, p.views}
+
+Repo.all(query)
+# => [{"elixir", 42}]
+```
+
+O `^` é necessário porque `termo` é uma **variável externa**: sem o pin, o Ecto não a aceita
+como expressão de query (não compila). Com o `^`, o valor vira um **parâmetro** enviado
+separado do SQL — o que evita SQL injection.
+
+**4.**
+
+```elixir
+import Ecto.Query
+alias MeuApp.{Repo, Post}
+
+query =
+  from p in Post,
+    group_by: p.user_id,
+    having: sum(p.views) > 1000,
+    select: {p.user_id, sum(p.views)}
+
+Repo.all(query)
+# => [{1, 5230}, {3, 1840}]
+```
+
+O `where` filtraria linhas individuais; como queremos filtrar pela **soma** (uma agregação),
+o filtro tem que ir no `having`, que age **depois** do `group_by`.
+
+**5.**
+
+```elixir
+defmodule MeuApp.Posts do
+  import Ecto.Query
+  alias MeuApp.{Repo, Post}
+
+  def populares(query), do: where(query, [p], p.views > 1000)
+
+  def recentes(query), do: order_by(query, [p], desc: p.inserted_at)
+
+  def limitar(query, n), do: limit(query, ^n)
+
+  def top_populares do
+    Post
+    |> populares()
+    |> recentes()
+    |> limitar(5)
+    |> Repo.all()
+  end
+end
+
+MeuApp.Posts.top_populares()
+# => [%MeuApp.Post{title: "...", views: 9000, ...}, ...]  (até 5 posts)
+```
+
+Cada função recebe e devolve uma query, então elas se encaixam no pipe em qualquer
+combinação. A consulta só vira SQL no `Repo.all` do final — antes disso, é tudo dado
+imutável sendo transformado.
+
+</details>
+
+## 📎 Resumo
+
+- Uma **query do Ecto é um dado imutável** (`%Ecto.Query{}`): você a constrói com funções e
+  só **executa** quando passa para o `Repo`.
+- Há **duas sintaxes equivalentes**: a de **palavras-chave** (`from u in User, where: ...`),
+  mais parecida com SQL, e a de **pipe** (`User |> where(...) |> select(...)`), ótima para
+  compor.
+- Funções do `Repo` para ler: **`all`** (lista), **`one`/`get`/`get_by`** (uma struct ou
+  `nil`) e **`exists?`** (booleano). As variantes com `!` levantam erro em vez de devolver `nil`.
+- Cláusulas principais: **`where`** (filtra linhas), **`order_by`**, **`limit`/`offset`**
+  (paginação), **`group_by`/`having`** (agregações) e **`join`** (combinar tabelas).
+- **Interpole valores externos com `^`** — isso gera **parâmetros de consulta** e é o que
+  protege contra **SQL injection**. Sem o `^`, a query nem compila. Você pode confirmar o SQL
+  gerado com **`Repo.to_sql/2`**.
+- Para SQL que a DSL não cobre (como `ilike`/`lower()`), use **`fragment`** — sempre com `^`
+  para os valores externos.
+- Para escrever em massa, há **`insert_all`/`update_all`/`delete_all`** — rápidos, mas que
+  **pulam** changesets, validações e timestamps automáticos.
+- Como queries são dados, você escreve **funções componíveis** (query recebe query, devolve
+  query) e as combina com `|>` — programação funcional aplicada a consultas.
+- Cuidado com o **N+1**: buscar dados relacionados dentro de um loop dispara uma query por
+  item. A solução é `preload`/`join`, na próxima lição.
+
+## ➡️ Próximos passos
+
+Vimos como buscar dados de **uma** tabela e como combinar tabelas com `join`. Mas o Ecto tem
+um jeito muito mais ergonômico de lidar com dados relacionados — `has_many`, `belongs_to`,
+`many_to_many` e o `preload` que resolve o N+1 de uma vez. É disso que trata a próxima lição.
+
+👉 [Associações](./associacoes)

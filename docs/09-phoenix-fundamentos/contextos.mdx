@@ -1,0 +1,508 @@
+---
+sidebar_position: 6
+title: "Contextos"
+description: "A fronteira de domínio do Phoenix: separar a lógica de negócio da camada web."
+---
+
+# Contextos
+
+Esta é, provavelmente, a decisão de arquitetura mais importante de um projeto Phoenix — e
+também a mais incompreendida por quem chega de POO. Um **contexto** não é uma classe, não é
+um framework e não é mágica. É só um **módulo** com funções. Mas a forma como o Phoenix
+sugere organizar esses módulos muda completamente a saúde do seu código a longo prazo.
+Vamos com calma.
+
+## 🎯 O que você vai aprender
+
+- O que é um **contexto** (_context_) e por que ele é a **fronteira de domínio** da sua aplicação.
+- Como um contexto **expõe uma API pública** de funções (`list_posts`, `get_post!`, `create_post`...) e **esconde o Ecto/Repo** por trás.
+- Por que a camada web (controllers e LiveViews) **nunca** deve falar direto com o `Repo`.
+- Como **gerar** um contexto com `mix phx.gen.context`.
+- Por que essa separação melhora **organização** e, principalmente, **testabilidade**.
+
+## 📖 O problema: onde mora a lógica de negócio?
+
+Imagine um blog. Você precisa listar posts, buscar um post pelo `id`, criar, atualizar e
+deletar. A pergunta é: **onde** esse código deve morar?
+
+A tentação de quem vem de tutoriais rápidos é colocar tudo no controller:
+
+```elixir
+# 🚫 NÃO faça isso: lógica de banco vazando para dentro do controller
+defmodule MeuAppWeb.PostController do
+  use MeuAppWeb, :controller
+
+  alias MeuApp.Repo
+  alias MeuApp.Blog.Post
+
+  def index(conn, _params) do
+    posts = Repo.all(Post)
+    render(conn, :index, posts: posts)
+  end
+
+  def create(conn, %{"post" => post_params}) do
+    changeset = Post.changeset(%Post{}, post_params)
+    # ... validação, Repo.insert, tratamento de erro, tudo aqui dentro
+  end
+end
+```
+
+O controller agora sabe **demais**: ele conhece o `Repo`, conhece o schema `Post`, monta
+changesets. A regra de negócio (o que significa "criar um post válido") está misturada com a
+regra de **transporte HTTP** (status, render, redirect). Quando você quiser criar um post a
+partir de outro lugar — uma tarefa agendada, um comando de console, uma API GraphQL — vai ter
+que **copiar** essa lógica. E testar exige levantar a stack web inteira.
+
+O Phoenix resolve isso empurrando a lógica de negócio para um módulo separado: o **contexto**.
+
+## 📖 O que é um contexto
+
+Um contexto é um módulo que **agrupa a lógica de um domínio** e expõe uma **API pública** de
+funções. Pense nele como a "porta de entrada" daquele pedaço do seu sistema. Tudo que se
+refere a blog — posts, comentários, tags — vive atrás do contexto `Blog`. Tudo que se refere
+a usuários, login e permissões vive atrás de `Accounts`.
+
+```elixir
+defmodule MeuApp.Blog do
+  @moduledoc """
+  O contexto Blog: a fronteira pública para tudo relacionado a posts.
+  """
+
+  import Ecto.Query, warn: false
+  alias MeuApp.Repo
+  alias MeuApp.Blog.Post
+
+  @doc "Lista todos os posts."
+  def list_posts do
+    Repo.all(Post)
+  end
+
+  @doc "Busca um post pelo id. Levanta `Ecto.NoResultsError` se não existir."
+  def get_post!(id), do: Repo.get!(Post, id)
+
+  @doc "Cria um post a partir de um mapa de atributos."
+  def create_post(attrs \\ %{}) do
+    %Post{}
+    |> Post.changeset(attrs)
+    |> Repo.insert()
+  end
+
+  @doc "Atualiza um post existente."
+  def update_post(%Post{} = post, attrs) do
+    post
+    |> Post.changeset(attrs)
+    |> Repo.update()
+  end
+
+  @doc "Remove um post."
+  def delete_post(%Post{} = post) do
+    Repo.delete(post)
+  end
+
+  @doc "Devolve um changeset para formulários (criação/edição na UI)."
+  def change_post(%Post{} = post, attrs \\ %{}) do
+    Post.changeset(post, attrs)
+  end
+end
+```
+
+Repare nos detalhes que fazem toda a diferença:
+
+- O `alias MeuApp.Repo` e o schema `Post` estão **aqui dentro**. O mundo de fora não os enxerga.
+- As funções têm nomes que falam a **linguagem do negócio** (`list_posts`, `create_post`), não a linguagem do banco (`select`, `insert`).
+- `create_post` e `update_post` devolvem `{:ok, post}` ou `{:error, changeset}` — o par idiomático que você já viu no curso inteiro.
+- `get_post!` (com `!`) levanta exceção se não achar; é a convenção do Phoenix para "isto deveria existir, se não existe é um 404".
+
+:::note[Recap rápido: changeset]
+O `Post.changeset/2` que aparece em `create_post`/`update_post` vem do
+[módulo de Ecto](/docs/ecto-banco-de-dados): é a struct que faz `cast` dos atributos, valida e
+**carrega os erros**. Por isso o `{:error, changeset}` consegue dizer à camada web *o que* deu
+errado em cada campo.
+:::
+
+## 📖 A camada web só conversa com o contexto
+
+Com o contexto no lugar, o controller emagrece e passa a fazer **só o trabalho de web**:
+receber a requisição, chamar o contexto, decidir o que renderizar.
+
+```elixir
+defmodule MeuAppWeb.PostController do
+  use MeuAppWeb, :controller
+
+  alias MeuApp.Blog
+
+  def index(conn, _params) do
+    posts = Blog.list_posts()
+    render(conn, :index, posts: posts)
+  end
+
+  def show(conn, %{"id" => id}) do
+    post = Blog.get_post!(id)
+    render(conn, :show, post: post)
+  end
+
+  def create(conn, %{"post" => post_params}) do
+    case Blog.create_post(post_params) do
+      {:ok, post} ->
+        conn
+        |> put_flash(:info, "Post criado com sucesso.")
+        |> redirect(to: ~p"/posts/#{post}")
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        render(conn, :new, form: to_form(changeset))
+    end
+  end
+end
+```
+
+Note o que **sumiu** do controller: nenhuma menção a `Repo`, nenhum `Ecto.Query`, nenhum
+schema sendo manipulado diretamente. O controller só sabe duas coisas: como falar HTTP (com o
+sigil `~p` para rotas verificadas, `put_flash`, `redirect`, `render`) e o **nome** das funções
+do contexto. Ele trata o `{:ok, _}` / `{:error, _}` com `case`, exatamente como você aprendeu
+em pattern matching.
+
+Em um LiveView a história é a mesma: o `mount` e os `handle_event` chamam `Blog.list_posts()`,
+`Blog.create_post(...)` e por aí vai — **nunca** o `Repo`.
+
+```elixir
+defmodule MeuAppWeb.PostLive.Index do
+  use MeuAppWeb, :live_view
+
+  alias MeuApp.Blog
+
+  def mount(_params, _session, socket) do
+    {:ok, stream(socket, :posts, Blog.list_posts())}
+  end
+
+  def handle_event("delete", %{"id" => id}, socket) do
+    post = Blog.get_post!(id)
+    {:ok, _} = Blog.delete_post(post)
+    {:noreply, stream_delete(socket, :posts, post)}
+  end
+end
+```
+
+A regra de ouro é simples: **a camada web depende do contexto; o contexto não sabe que a web
+existe.** A seta de dependência aponta numa direção só.
+
+:::tip[Vindo de POO]
+Se você vem de **Spring** ou **Rails**, o contexto é o primo da camada de **Service /
+Application Service**. Em Spring, você teria um `@Service BlogService` chamado pelo
+`@RestController`, e o controller jamais tocaria o `Repository` direto. Em Rails, é a ideia dos
+_service objects_ ou dos POROs que encapsulam regra de negócio para tirar peso dos models e
+controllers ("skinny controllers, fat... services").
+
+Se você já ouviu falar de **DDD**, o nome "contexto" não é coincidência: ele se inspira no
+conceito de **bounded context** — uma fronteira dentro da qual um modelo de domínio faz
+sentido. `Accounts` e `Blog` são dois bounded contexts: um `Usuario` pode significar coisas
+diferentes em cada um.
+
+Mas atenção a uma diferença que confunde quem chega de Java/C#: aqui **não há classe, não há
+interface, não há injeção de dependência**. Um contexto é literalmente um módulo com funções —
+nada de `new BlogService()`, nada de container de DI. Você chama `Blog.create_post(attrs)`
+diretamente. A "fronteira" é uma convenção de organização, sustentada por disciplina, não por
+um mecanismo da linguagem.
+:::
+
+## 📖 Gerando um contexto com `mix phx.gen.context`
+
+Você raramente escreve todo esse boilerplate na mão. O Phoenix gera o contexto, o schema, a
+migration e os testes de uma vez. Primeiro, o setup do projeto (caso ainda não exista):
+
+```bash
+# Cria um projeto Phoenix novo (Postgres por padrão)
+mix phx.new meu_app
+cd meu_app
+
+# Baixa as dependências
+mix deps.get
+
+# Cria o banco de dados configurado em config/dev.exs
+mix ecto.create
+```
+
+Agora o gerador de contexto. A assinatura é:
+`mix phx.gen.context Contexto Schema tabela campo:tipo ...`
+
+```bash
+mix phx.gen.context Blog Post posts title:string body:text published:boolean
+```
+
+Isso cria, entre outros:
+
+```bash
+* creating lib/meu_app/blog/post.ex          # o schema Ecto
+* creating lib/meu_app/blog.ex               # o CONTEXTO (a API pública)
+* creating priv/repo/migrations/..._create_posts.exs
+* creating test/meu_app/blog_test.exs        # testes do contexto
+```
+
+Repare na **estrutura de pastas**, que não é acidental:
+
+- `lib/meu_app/blog.ex` — o módulo `MeuApp.Blog`, o **contexto** (a fachada pública).
+- `lib/meu_app/blog/post.ex` — o módulo `MeuApp.Blog.Post`, um schema **interno** ao contexto.
+
+O schema fica **dentro** da pasta do contexto justamente para sinalizar que ele é um detalhe
+de implementação. Quem está de fora fala com `MeuApp.Blog`, não com `MeuApp.Blog.Post`.
+
+Depois de gerar, rode a migration:
+
+```bash
+mix ecto.migrate
+```
+
+Se você quiser também o controller, as rotas e os templates (o CRUD web completo) de uma vez,
+existe o irmão maior `mix phx.gen.html` (ou `mix phx.gen.live` para LiveView, e
+`mix phx.gen.json` para APIs) — todos eles geram um contexto por baixo, exatamente com o mesmo
+princípio de separação. Ao usar esses, o gerador lembra você de plugar as rotas no router:
+
+```elixir
+# lib/meu_app_web/router.ex
+scope "/", MeuAppWeb do
+  pipe_through :browser
+
+  resources "/posts", PostController
+end
+```
+
+## 📖 Por que isso melhora organização e testabilidade
+
+Vale gastar um parágrafo no **porquê**, porque "só mais um módulo" parece pouca coisa.
+
+**Organização.** O contexto te dá um lugar óbvio para cada coisa. "Onde fica a lógica de
+publicar um post?" — no `Blog`. "Como busco usuários por e-mail?" — `Accounts`. O sistema
+cresce em **fronteiras claras** em vez de virar uma sopa de controllers gordos e queries
+espalhadas. Quando um colega novo chega, ele lê os nomes dos contextos e já entende o mapa do
+domínio.
+
+**Testabilidade.** Este é o ganho mais concreto. Testar o contexto é testar **funções puras de
+entrada e saída de dados**, sem precisar de uma requisição HTTP simulada, sem rotas, sem
+status code. O teste gerado já vem assim:
+
+```elixir
+defmodule MeuApp.BlogTest do
+  use MeuApp.DataCase
+
+  alias MeuApp.Blog
+
+  describe "posts" do
+    test "create_post/1 com dados válidos cria um post" do
+      valid_attrs = %{title: "Olá", body: "Mundo", published: true}
+
+      assert {:ok, post} = Blog.create_post(valid_attrs)
+      assert post.title == "Olá"
+      assert post.published == true
+    end
+
+    test "create_post/1 com dados inválidos devolve erro" do
+      assert {:error, %Ecto.Changeset{}} = Blog.create_post(%{title: nil})
+    end
+
+    test "list_posts/0 devolve todos os posts" do
+      {:ok, post} = Blog.create_post(%{title: "X", body: "y"})
+      assert Blog.list_posts() == [post]
+    end
+  end
+end
+```
+
+Esses testes são rápidos e diretos: chamam uma função, conferem o `{:ok, _}` ou `{:error, _}`.
+A camada web fica com poucos testes (verificando status, redirect, render), e o grosso da regra
+de negócio fica coberto por testes de contexto, baratos e estáveis. **Toda** a sua lógica de
+domínio tem um ponto de entrada testável, independente de HTTP.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Controller (ou LiveView) falando direto com o `Repo`** é o erro número um. No instante em que
+você escreve `Repo.all(...)` dentro de um controller, a fronteira vazou. A regra de negócio
+ficou acoplada à web e não pode mais ser reaproveitada nem testada isoladamente. Sintoma fácil
+de detectar: se há `alias MeuApp.Repo` ou `import Ecto.Query` num arquivo dentro de
+`lib/meu_app_web/`, algo está no lugar errado. O `Repo` e as queries pertencem aos contextos,
+em `lib/meu_app/`.
+:::
+
+Outros tropeços frequentes:
+
+- **Contextos anêmicos.** Se o seu contexto é só um repassador burro — cada função faz um único
+  `Repo.alguma_coisa` e nada mais — e a lógica de verdade (validações, regras, orquestração)
+  continua morando no controller, você ganhou um arquivo a mais sem ganhar a separação. O
+  contexto deve ser o **dono** da regra de negócio, não um carteiro.
+- **Um contexto gigante ("God context").** O extremo oposto: um único `MeuApp.Core` com
+  cinquenta funções sobre dez assuntos diferentes. Se `Blog` começa a cuidar de pagamento, de
+  e-mail e de relatório, está na hora de **dividir** em contextos menores e coesos. Cada
+  contexto deve ter um foco claro.
+- **Um contexto chamando o `Repo` de outro schema que não é dele.** Se `Blog` precisa de dados
+  de usuário, ele deve chamar uma **função do contexto `Accounts`** (`Accounts.get_user!/1`),
+  não fazer `Repo.get(Accounts.User, id)` por fora. Contextos conversam entre si pela **API
+  pública**, respeitando a fronteira um do outro.
+- **Confundir contexto com "uma tabela = um contexto".** Um contexto pode (e costuma) abrigar
+  **vários** schemas relacionados. `Blog` pode ter `Post`, `Comment` e `Tag`. A fronteira é por
+  **assunto de domínio**, não por tabela.
+
+## ✏️ Exercícios
+
+Pense em cada um **antes** de abrir a solução. Estes exercícios são ilustrativos — supõem um
+projeto Phoenix com Postgres já configurado.
+
+**1. 🟢** Olhando para o controller "errado" lá do começo da lição (aquele que faz
+`Repo.all(Post)` dentro do `index`), reescreva **só** a ação `index` para usar o contexto
+`Blog`. Qual `alias` deixa de ser necessário no controller?
+
+**2. 🟢** Escreva o comando `mix phx.gen.context` que cria um contexto `Accounts` com um schema
+`User` na tabela `users`, com os campos `email` (string) e `name` (string). Em que **dois**
+arquivos `.ex` principais o código será gerado?
+
+**3. 🟡** No contexto `Blog`, escreva uma função `list_published_posts/0` que devolva **apenas**
+os posts com `published: true`, em vez de todos. (Dica: você vai precisar de `import Ecto.Query`
+e da macro `from`.) Por que essa query pertence ao contexto, e não ao controller?
+
+**4. 🟡** O LiveView abaixo está com a fronteira vazada. Aponte o problema e corrija para que ele
+fale apenas com o contexto `Blog`.
+
+```elixir
+defmodule MeuAppWeb.PostLive.Index do
+  use MeuAppWeb, :live_view
+
+  alias MeuApp.Repo
+  alias MeuApp.Blog.Post
+
+  def mount(_params, _session, socket) do
+    {:ok, stream(socket, :posts, Repo.all(Post))}
+  end
+end
+```
+
+**5. 🔴** Você tem dois contextos, `Blog` e `Accounts`. Um post pertence a um autor
+(`Accounts.User`). Na função `Blog.create_post_for_author/2`, você precisa garantir que o autor
+existe antes de criar o post. Escreva essa função respeitando a fronteira entre os contextos —
+ou seja, **sem** o `Blog` tocar diretamente no schema `User` nem no `Repo` para buscar o
+usuário.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule MeuAppWeb.PostController do
+  use MeuAppWeb, :controller
+
+  alias MeuApp.Blog
+
+  def index(conn, _params) do
+    posts = Blog.list_posts()
+    render(conn, :index, posts: posts)
+  end
+end
+```
+
+O `alias MeuApp.Repo` (e qualquer `alias MeuApp.Blog.Post`) **deixa de existir** no controller.
+Ele agora só conhece `MeuApp.Blog`. O `Repo` e o schema voltaram para onde pertencem: dentro do
+contexto.
+
+**2.**
+
+```bash
+mix phx.gen.context Accounts User users email:string name:string
+```
+
+O código principal é gerado em:
+
+- `lib/meu_app/accounts.ex` — o **contexto** `MeuApp.Accounts` (a API pública).
+- `lib/meu_app/accounts/user.ex` — o **schema** `MeuApp.Accounts.User`, interno ao contexto.
+
+(Além desses, vêm a migration em `priv/repo/migrations/` e o teste em `test/meu_app/accounts_test.exs`.)
+
+**3.**
+
+```elixir
+defmodule MeuApp.Blog do
+  import Ecto.Query, warn: false
+  alias MeuApp.Repo
+  alias MeuApp.Blog.Post
+
+  # ... outras funções ...
+
+  def list_published_posts do
+    from(p in Post, where: p.published == true)
+    |> Repo.all()
+  end
+end
+```
+
+A query pertence ao contexto porque ela **é** a regra de negócio: "post publicado" é um conceito
+do domínio do blog, não da web. Se ela morasse no controller, qualquer outro lugar que
+precisasse de posts publicados (um feed RSS, uma API, um job) teria que reescrever a mesma query
+— e o `import Ecto.Query` estaria vazando para a camada web.
+
+**4.**
+
+O problema é o `alias MeuApp.Repo` e o `alias MeuApp.Blog.Post` dentro de um arquivo `web`: o
+LiveView está chamando `Repo.all(Post)` diretamente, furando a fronteira. A correção é delegar
+ao contexto:
+
+```elixir
+defmodule MeuAppWeb.PostLive.Index do
+  use MeuAppWeb, :live_view
+
+  alias MeuApp.Blog
+
+  def mount(_params, _session, socket) do
+    {:ok, stream(socket, :posts, Blog.list_posts())}
+  end
+end
+```
+
+**5.**
+
+A chave é o `Blog` pedir o usuário ao **contexto `Accounts`** pela sua API pública, em vez de
+buscar o schema `User` por conta própria:
+
+```elixir
+defmodule MeuApp.Blog do
+  alias MeuApp.Repo
+  alias MeuApp.Blog.Post
+  alias MeuApp.Accounts
+
+  def create_post_for_author(author_id, attrs) do
+    # Pede ao contexto Accounts; se não existir, get_user!/1 levanta 404.
+    author = Accounts.get_user!(author_id)
+
+    %Post{author_id: author.id}
+    |> Post.changeset(attrs)
+    |> Repo.insert()
+  end
+end
+```
+
+`Blog` nunca menciona o schema `Accounts.User` nem busca usuários no `Repo` — ele apenas chama
+`Accounts.get_user!/1`. Cada contexto continua dono dos seus próprios schemas, e a comunicação
+acontece pela fronteira pública. Se a forma de buscar um usuário mudar amanhã, só o `Accounts`
+precisa ser ajustado.
+
+</details>
+
+## 📎 Resumo
+
+- Um **contexto** é um **módulo** que agrupa a lógica de um domínio e expõe uma **API pública**
+  de funções (`list_posts`, `get_post!`, `create_post`...).
+- O contexto **esconde o Ecto/Repo e os schemas**: o `Repo`, as queries e os schemas vivem em
+  `lib/meu_app/`, dentro do contexto, e **não** na camada web.
+- A camada web (**controllers e LiveViews**) **só conversa com o contexto** e nunca toca o
+  `Repo` direto. A dependência aponta numa direção só: web → contexto.
+- Gere contextos com **`mix phx.gen.context Contexto Schema tabela campo:tipo`** (ou
+  `phx.gen.html` / `phx.gen.live` / `phx.gen.json`, que geram um contexto por baixo).
+- Isso melhora **organização** (fronteiras claras por assunto) e **testabilidade** (regra de
+  negócio testável como funções, sem levantar a stack web).
+- Evite os extremos: contextos **anêmicos** (puros repassadores) e contextos **gigantes** (que
+  cuidam de assuntos demais). Contextos diferentes conversam pela **API pública** um do outro.
+
+## ➡️ Próximos passos
+
+Agora que a lógica de domínio está organizada por trás dos contextos, falta ver o outro lado: como
+a camada web **transforma** os dados que o contexto devolve em HTML para o navegador. Na próxima
+lição entramos nas **views** e nos **templates HEEx** — os _function components_, o sigil `~H` e os
+core components do Phoenix 1.7+.
+
+👉 [Views e templates HEEx](./views-heex)

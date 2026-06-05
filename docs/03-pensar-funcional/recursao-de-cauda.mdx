@@ -1,0 +1,360 @@
+---
+sidebar_position: 4
+title: "Recursão de cauda"
+description: "Acumuladores e tail call optimization: recursao que nao estoura a pilha."
+---
+
+# Recursão de cauda
+
+Na lição anterior você viu como resolver problemas com recursão. Mas existe um detalhe que
+separa uma recursão "ingênua" de uma recursão que aguenta processar **milhões** de
+elementos sem engasgar. Esse detalhe se chama **recursão de cauda** — e ele tem tudo a ver
+com o famoso laço `for` que você usava em POO.
+
+## 🎯 O que você vai aprender
+
+- O que significa uma chamada recursiva estar na **posição de cauda** (_tail position_).
+- Como usar um **acumulador** para transformar uma recursão comum em recursão de cauda.
+- O padrão de **função pública** que chama uma **função privada** com o acumulador.
+- O que é a **otimização de chamada de cauda** (_tail call optimization_) da BEAM e **quando**
+  ela importa de verdade.
+
+## 📖 O problema: a pilha que cresce
+
+Vamos somar todos os números de uma lista. Uma primeira versão, bem direta, fica assim:
+
+```elixir
+defmodule SomaIngenua do
+  def soma([]), do: 0
+  def soma([head | tail]), do: head + soma(tail)
+end
+```
+
+Funciona perfeitamente para listas pequenas:
+
+```elixir
+SomaIngenua.soma([1, 2, 3, 4]) # => 10
+```
+
+Mas repare na **última operação** de `soma([head | tail])`. Não é a chamada recursiva — é a
+**soma** `head + ...`. Para somar, o Elixir precisa **primeiro** terminar `soma(tail)` e só
+**depois** somar `head` ao resultado. Ou seja, cada chamada fica "pendurada", esperando a de
+baixo terminar para poder concluir sua conta.
+
+Visualizando o que a máquina precisa "lembrar" para `[1, 2, 3]`:
+
+```text
+soma([1, 2, 3]) = 1 + soma([2, 3])
+                = 1 + (2 + soma([3]))
+                = 1 + (2 + (3 + soma([])))
+                = 1 + (2 + (3 + 0))
+                = 6
+```
+
+Cada nível guarda um `head` à espera. Para 3 elementos, tudo bem. Para **um milhão** de
+elementos, isso vira um milhão de operações pendentes empilhadas na memória. Essa pilha de
+chamadas pendentes pode crescer até estourar.
+
+## 📖 A solução: um acumulador
+
+A ideia é virar a lógica do avesso. Em vez de **adiar** a soma para depois da recursão, nós
+a fazemos **antes**, carregando o resultado parcial num parâmetro extra chamado
+**acumulador**:
+
+```elixir
+defmodule SomaCauda do
+  # Função pública: a interface que o resto do mundo usa.
+  def soma(lista), do: soma(lista, 0)
+
+  # Função privada: faz o trabalho carregando o acumulador.
+  defp soma([], acumulador), do: acumulador
+  defp soma([head | tail], acumulador), do: soma(tail, acumulador + head)
+end
+```
+
+Agora olhe a **última operação** da cláusula recursiva: ela é a própria chamada
+`soma(tail, acumulador + head)`. A soma `acumulador + head` é calculada **antes**, e o
+resultado vira o novo acumulador. Não sobra nada "pendurado" esperando o retorno.
+
+Acompanhe a execução para `[1, 2, 3]`:
+
+```text
+soma([1, 2, 3])        -> soma([1, 2, 3], 0)
+soma([1, 2, 3], 0)     -> soma([2, 3], 1)
+soma([2, 3], 1)        -> soma([3], 3)
+soma([3], 3)           -> soma([], 6)
+soma([], 6)            -> 6
+```
+
+Repare: a cada passo, o resultado parcial já está pronto dentro do acumulador. Quando a lista
+esvazia, é só devolver o acumulador. **Nada fica pendente.**
+
+### Por que duas funções?
+
+Note o padrão dos dois `soma`: uma `def` **pública** com um argumento e uma `defp`
+**privada** com dois. Isso é deliberado:
+
+- Quem usa o módulo chama `SomaCauda.soma(lista)` — limpo, sem precisar saber que existe um
+  acumulador.
+- O acumulador (o `0` inicial) é um **detalhe interno**. A `defp` o esconde do mundo de fora.
+
+Esse "par interface pública + auxiliar privada com acumulador" é um dos padrões mais comuns de
+Elixir. Você vai escrevê-lo muitas vezes.
+
+## 📖 A posição de cauda e a otimização da BEAM
+
+Uma chamada está na **posição de cauda** quando é a **última coisa** que a função faz antes
+de retornar — nada acontece com o resultado dela depois.
+
+```elixir
+# NÃO é cauda: depois de soma(tail), ainda falta somar head.
+def soma([head | tail]), do: head + soma(tail)
+
+# É cauda: soma(tail, ...) é a última operação; o resultado dela é o resultado da função.
+defp soma([head | tail], acc), do: soma(tail, acc + head)
+```
+
+Quando a chamada está na posição de cauda, a BEAM (a máquina virtual do Erlang/Elixir) faz
+uma mágica chamada **otimização de chamada de cauda** (_tail call optimization_): em vez de
+empilhar um novo quadro de chamada, ela **reaproveita** o quadro atual. O resultado prático é
+que a recursão de cauda usa uma quantidade **constante** de memória de pilha — exatamente como
+um laço `for` faria. Ela pode rodar bilhões de vezes sem crescer a pilha.
+
+:::tip[Vindo de POO]
+Em Java ou Python você escreveria um laço com uma variável acumuladora mutável:
+
+```text
+total = 0;
+for (int x : lista) { total = total + x; }
+return total;
+```
+
+A recursão de cauda é o **equivalente funcional** disso. O acumulador faz o papel da variável
+`total`, e a chamada recursiva faz o papel de "avançar para a próxima iteração". A diferença é
+que nada é **mutado**: a cada passo nasce um novo acumulador. A BEAM compila isso para algo tão
+eficiente quanto o `for` imperativo — sem estourar a pilha.
+:::
+
+## 📖 O mesmo padrão: fatorial
+
+O acumulador não serve só para somar. Veja o fatorial nas duas formas. Primeiro a ingênua:
+
+```elixir
+defmodule FatorialIngenuo do
+  def calcular(0), do: 1
+  def calcular(n) when n > 0, do: n * calcular(n - 1)
+end
+```
+
+A última operação é a multiplicação `n * ...`, então a chamada **não** está em posição de
+cauda. Agora a versão de cauda, com acumulador começando em `1` (o elemento neutro da
+multiplicação):
+
+```elixir
+defmodule Fatorial do
+  def calcular(n), do: calcular(n, 1)
+
+  defp calcular(0, acumulador), do: acumulador
+  defp calcular(n, acumulador) when n > 0, do: calcular(n - 1, acumulador * n)
+end
+
+Fatorial.calcular(5) # => 120
+Fatorial.calcular(0) # => 1
+```
+
+É sempre a mesma receita: um parâmetro extra que carrega o resultado parcial, calculado
+**antes** da chamada recursiva.
+
+## 📖 Quando isso importa de verdade
+
+Seja honesto consigo mesmo: a versão ingênua é mais curta e mais fácil de ler. **Nem sempre**
+vale a pena trocar por uma recursão de cauda. O critério é simples:
+
+- **Lista pequena ou de tamanho limitado** (configurações, poucas dezenas de itens): a versão
+  ingênua está ótima. A clareza vence.
+- **Lista grande ou de tamanho imprevisível** (dados vindos de um arquivo, de um banco, de uma
+  requisição): aí sim você quer recursão de cauda, para não correr risco de estourar a pilha.
+
+:::note
+Na prática do dia a dia, você raramente escreve recursão à mão para somar ou contar — usa
+funções do módulo `Enum` (que já são otimizadas). A recursão de cauda importa quando você
+precisa de uma lógica que o `Enum` não cobre, **e** os dados podem ser grandes. Aprender o
+padrão aqui te dá a base para entender como o próprio `Enum` funciona por dentro.
+:::
+
+## 🧪 Experimente no IEx
+
+Cole os dois módulos no IEx e compare o comportamento com uma lista bem grande:
+
+```elixir
+iex> defmodule SomaCauda do
+...>   def soma(lista), do: soma(lista, 0)
+...>   defp soma([], acc), do: acc
+...>   defp soma([h | t], acc), do: soma(t, acc + h)
+...> end
+{:module, SomaCauda, ...}
+
+# Uma lista de 1 milhão de números — a versão de cauda nem sua:
+iex> SomaCauda.soma(Enum.to_list(1..1_000_000))
+500000500000
+
+# Conferindo com a função pronta do Enum:
+iex> Enum.sum(1..1_000_000)
+500000500000
+```
+
+Agora um exemplo clássico que **devolve uma lista** em vez de um número. Inverter uma lista é o
+"hello world" do acumulador, porque a cabeça vai sendo empilhada na frente do acumulador:
+
+```elixir
+iex> defmodule Inverter do
+...>   def inverter(lista), do: inverter(lista, [])
+...>   defp inverter([], acc), do: acc
+...>   defp inverter([h | t], acc), do: inverter(t, [h | acc])
+...> end
+{:module, Inverter, ...}
+
+iex> Inverter.inverter([1, 2, 3])
+[3, 2, 1]
+```
+
+Pare um instante e siga o acumulador: começa `[]`, vira `[1]`, depois `[2, 1]`, depois
+`[3, 2, 1]`. A ordem se inverte naturalmente — e é por isso que `[head | acc]` é o truque mais
+usado em recursão de cauda sobre listas.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Achar que toda recursão é de cauda.** Se sobra **qualquer** operação depois da chamada
+  recursiva (`head + soma(tail)`, `n * calcular(n - 1)`, `[x | rec(...)]`), ela **não** está em
+  posição de cauda. A última coisa precisa ser a própria chamada.
+- **Esquecer a cláusula base.** Toda recursão precisa de um caso de parada (`soma([], acc)`).
+  Sem ele, a recursão nunca termina e você trava o processo.
+- **Começar o acumulador com o valor errado.** Para somar, comece em `0`; para multiplicar
+  (fatorial), comece em `1`; para construir uma lista, comece em `[]`. O acumulador inicial é o
+  **elemento neutro** da operação.
+- **Tornar a função auxiliar pública.** Deixe a `defp` privada — o acumulador é um detalhe de
+  implementação. A interface limpa é a `def` pública de um argumento só.
+- **Otimizar cedo demais.** Não transforme tudo em recursão de cauda "por garantia". Para
+  listas pequenas, a versão simples é mais legível e igualmente correta.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução. Crie os módulos e teste com vários valores.
+
+**1. 🟢** Escreva `Soma.ate(n)` que devolve a soma de `1` até `n` usando recursão de **cauda**
+(função pública sem acumulador chamando uma privada com acumulador). Confirme que
+`Soma.ate(100)` devolve `5050`.
+
+**2. 🟢** Escreva `Pares.contar(lista)` que conta quantos números **pares** existem em uma
+lista de inteiros, usando recursão de cauda. Dica: use `rem(head, 2) == 0` numa _guard_ para
+saber se `head` é par. Teste com `[1, 2, 3, 4, 5, 6]` (deve dar `3`).
+
+**3. 🟡** Escreva `Maximo.encontrar(lista)` que devolve o **maior** número de uma lista não
+vazia, usando recursão de cauda. Aqui o acumulador é o "maior até agora": comece com a cabeça da
+lista. Teste com `[3, 7, 2, 9, 4]` (deve dar `9`).
+
+**4. 🔴** Implemente o seu próprio `map`: `MeuMap.map(lista, fun)` deve aplicar a função `fun` a
+cada elemento e devolver a **nova** lista, **na ordem certa**, usando recursão de cauda. Pense:
+como o exemplo do `Inverter` te ajuda a corrigir a ordem no final? Teste com
+`MeuMap.map([1, 2, 3], fn x -> x * 2 end)` (deve dar `[2, 4, 6]`).
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Soma do
+  def ate(n), do: ate(n, 0)
+
+  defp ate(0, acumulador), do: acumulador
+  defp ate(n, acumulador) when n > 0, do: ate(n - 1, acumulador + n)
+end
+
+Soma.ate(100) # => 5050
+```
+
+O acumulador começa em `0` e, a cada passo, soma `n` antes de descer para `n - 1`. A chamada
+`ate(n - 1, acumulador + n)` é a última operação — recursão de cauda.
+
+**2.**
+
+```elixir
+defmodule Pares do
+  def contar(lista), do: contar(lista, 0)
+
+  defp contar([], total), do: total
+  defp contar([head | tail], total) when rem(head, 2) == 0, do: contar(tail, total + 1)
+  defp contar([_ | tail], total), do: contar(tail, total)
+end
+
+Pares.contar([1, 2, 3, 4, 5, 6]) # => 3
+```
+
+Duas cláusulas recursivas: a primeira só casa quando `head` é par (incrementa o total); a
+segunda trata o caso ímpar (segue sem incrementar). A _guard_ faz a decisão sem precisar de
+`if`.
+
+**3.**
+
+```elixir
+defmodule Maximo do
+  def encontrar([head | tail]), do: encontrar(tail, head)
+
+  defp encontrar([], maximo), do: maximo
+  defp encontrar([head | tail], maximo) when head > maximo, do: encontrar(tail, head)
+  defp encontrar([_ | tail], maximo), do: encontrar(tail, maximo)
+end
+
+Maximo.encontrar([3, 7, 2, 9, 4]) # => 9
+```
+
+A função pública usa a **cabeça** da lista como acumulador inicial (o maior que conhecemos até
+agora). Cada passo compara o próximo elemento com o maior atual e mantém o vencedor no
+acumulador.
+
+**4.**
+
+```elixir
+defmodule MeuMap do
+  def map(lista, fun), do: map(lista, fun, [])
+
+  defp map([], _fun, acumulador), do: Enum.reverse(acumulador)
+  defp map([head | tail], fun, acumulador), do: map(tail, fun, [fun.(head) | acumulador])
+end
+
+MeuMap.map([1, 2, 3], fn x -> x * 2 end) # => [2, 4, 6]
+```
+
+Como `[fun.(head) | acumulador]` coloca cada resultado na **frente** do acumulador, a lista
+sai invertida. Por isso o caso base chama `Enum.reverse/1` no fim para devolver a ordem
+correta — um padrão muito comum: construir invertido e inverter uma vez só no final, em vez de
+ficar concatenando no fim (que é lento).
+
+</details>
+
+## 📌 Resumo
+
+- Uma chamada está em **posição de cauda** quando é a **última operação** da função — nada é
+  feito com o resultado dela depois.
+- Recursão **ingênua** deixa operações pendentes e faz a **pilha crescer**; com listas grandes,
+  isso pode estourar.
+- Um **acumulador** (parâmetro extra) calcula o resultado parcial **antes** da chamada,
+  colocando-a em posição de cauda.
+- O padrão idiomático: uma **`def` pública** (interface) que chama uma **`defp` privada** com o
+  acumulador inicial — `0` para somar, `1` para multiplicar, `[]` para construir listas.
+- A BEAM aplica **otimização de chamada de cauda**: recursão de cauda usa memória de pilha
+  **constante**, como um laço imperativo.
+- Use recursão de cauda quando os dados forem **grandes ou imprevisíveis**; para listas
+  pequenas, a versão simples costuma ser mais clara.
+
+## ➡️ Próximos passos
+
+Você já consegue percorrer e transformar dados com recursão. Agora vamos subir um degrau de
+abstração: em vez de escrever a recursão à mão toda vez, vamos passar **funções como
+argumentos** e deixar que abstrações como `map`, `filter` e `reduce` cuidem do percurso para
+nós.
+
+👉 [Funções de ordem superior](./higher-order)

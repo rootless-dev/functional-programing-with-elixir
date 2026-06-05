@@ -1,0 +1,559 @@
+---
+sidebar_position: 8
+title: "Transações e Ecto.Multi"
+description: "Operações atômicas: agrupar várias mudanças que devem acontecer ou falhar juntas."
+---
+
+# Transações e Ecto.Multi
+
+Até agora cada ida ao banco foi **uma** operação isolada: um `Repo.insert`, um `Repo.update`.
+Mas a vida real raramente é tão simples. Muitas vezes você precisa fazer **várias** mudanças
+que só fazem sentido **juntas**: ou todas acontecem, ou **nenhuma** acontece. É disso que tratam
+as **transações** — e o Ecto oferece uma ferramenta especialmente elegante para descrevê-las:
+o **`Ecto.Multi`**.
+
+## 🎯 O que você vai aprender
+
+- O que é uma operação **atômica** e por que ela importa.
+- Como usar **`Repo.transaction/1`** com uma função, e como **abortar** com `Repo.rollback`.
+- O que é **`Ecto.Multi`** e por que ele é uma forma **componível** e **inspecionável** de
+  descrever vários passos.
+- Como o `Multi` informa **qual passo** falhou — algo difícil de obter com a função pura.
+- Quando preferir `Ecto.Multi` e quando uma transação com função basta.
+
+:::note
+Esta lição assume o que montamos na [Introdução ao Ecto](./introducao-ecto): um PostgreSQL
+rodando, as deps `ecto_sql` e `postgrex`, e um Repo `MeuApp.Repo` na árvore de supervisão. Os
+exemplos usam _schemas_ ilustrativos de um app de tarefas. Você precisa do banco no ar para
+**executá-los**, mas a sintaxe e a API estão corretas como apresentadas.
+:::
+
+## 📖 O problema: mudanças que andam juntas
+
+Imagine que, ao criar uma conta no nosso app de tarefas, você precise fazer **duas** coisas:
+
+1. inserir o **usuário**;
+2. criar a **carteira** (saldo de créditos) ligada a ele.
+
+Se a primeira der certo mas a segunda falhar, você fica com um usuário **sem carteira** — um
+estado quebrado que vai assombrar o sistema mais tarde. O que você quer é uma garantia:
+
+> Ou **as duas** gravações acontecem, ou **nenhuma** acontece.
+
+Essa garantia tem nome: **atomicidade**. Uma **transação** é um bloco em que tudo é tratado
+como uma única unidade indivisível — o "A" do famoso ACID. Se qualquer passo falhar, o banco
+**desfaz** (faz _rollback_) tudo o que foi feito dentro do bloco, como se nada tivesse acontecido.
+
+Antes, vamos definir os _schemas_ que usaremos nos exemplos:
+
+```elixir
+defmodule MeuApp.Contas.Usuario do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "usuarios" do
+    field :nome, :string
+    field :email, :string
+    has_one :carteira, MeuApp.Contas.Carteira
+    timestamps()
+  end
+
+  def changeset(usuario, attrs) do
+    usuario
+    |> cast(attrs, [:nome, :email])
+    |> validate_required([:nome, :email])
+    |> unique_constraint(:email)
+  end
+end
+
+defmodule MeuApp.Contas.Carteira do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "carteiras" do
+    field :creditos, :integer, default: 0
+    belongs_to :usuario, MeuApp.Contas.Usuario
+    timestamps()
+  end
+
+  def changeset(carteira, attrs) do
+    carteira
+    |> cast(attrs, [:creditos, :usuario_id])
+    |> validate_required([:usuario_id])
+  end
+end
+```
+
+## 📖 `Repo.transaction/1` com uma função
+
+A forma mais direta de abrir uma transação é passar uma **função** para `Repo.transaction/1`.
+Tudo o que acontecer **dentro** dessa função roda na mesma transação:
+
+```elixir
+alias MeuApp.{Repo, Contas.Usuario, Contas.Carteira}
+
+resultado =
+  Repo.transaction(fn ->
+    usuario =
+      %Usuario{}
+      |> Usuario.changeset(%{nome: "Ana", email: "ana@exemplo.com"})
+      |> Repo.insert!()
+
+    %Carteira{}
+    |> Carteira.changeset(%{usuario_id: usuario.id, creditos: 100})
+    |> Repo.insert!()
+
+    usuario
+  end)
+```
+
+Repare em dois detalhes importantes:
+
+- Usamos as variantes com **`!`** (`Repo.insert!`) de propósito. Elas **levantam exceção** se
+  algo der errado, e uma exceção que escapa da função **aborta a transação** automaticamente —
+  o banco desfaz tudo.
+- O valor que a função **devolve** (aqui, `usuario`) vira o segundo elemento da tupla de sucesso.
+
+O retorno de `Repo.transaction/1` é sempre uma tupla:
+
+```elixir
+resultado # => {:ok, %Usuario{id: 1, nome: "Ana", ...}}
+```
+
+Se a função levantar uma exceção ou chamar `Repo.rollback`, você recebe `{:error, motivo}` e
+**nada** foi gravado.
+
+### Abortando de propósito com `Repo.rollback`
+
+Nem sempre a falha é uma exceção. Às vezes **você** decide, no meio do caminho, que a transação
+não deve seguir — por exemplo, porque uma regra de negócio não foi atendida. Para isso existe
+`Repo.rollback/1`, que **interrompe** a transação e a desfaz, devolvendo o valor que você passar:
+
+```elixir
+resultado =
+  Repo.transaction(fn ->
+    usuario =
+      %Usuario{}
+      |> Usuario.changeset(%{nome: "Bia", email: "bia@exemplo.com"})
+      |> Repo.insert!()
+
+    if usuario.email =~ "@bloqueado.com" do
+      Repo.rollback(:dominio_bloqueado)
+    end
+
+    usuario
+  end)
+
+resultado # => {:error, :dominio_bloqueado}   (se o e-mail fosse bloqueado)
+```
+
+`Repo.rollback/1` **não** levanta uma exceção que você precise capturar: ele encerra a função
+da transação ali mesmo e faz `Repo.transaction` devolver `{:error, valor_que_voce_passou}`.
+
+:::tip[Vindo de POO]
+Em Java/Spring ou C#, transações costumam vir de uma **anotação mágica** como `@Transactional`
+em cima de um método. O _proxy_ do framework abre a transação antes do método, faz _commit_ se
+ele retornar normalmente e _rollback_ se uma exceção escapar. É conveniente, mas **implícito**:
+você não vê a transação no código, e regras como "quais exceções fazem rollback" ficam escondidas
+em configuração.
+
+Em Elixir, a transação é **explícita e visível**: é uma chamada `Repo.transaction(fn -> ... end)`
+que você lê na cara. Não há proxy, não há estado de sessão escondido. E, como veremos a seguir,
+o `Ecto.Multi` vai mais longe: ele transforma a transação inteira num **dado** que você pode
+montar, passar adiante, inspecionar e até testar **sem** tocar o banco. Uma anotação não é um
+dado; um `Multi` é.
+:::
+
+## 📖 `Ecto.Multi`: a transação como um dado
+
+A transação com função funciona bem para passos simples. Mas, conforme os passos aumentam e
+**dependem uns dos outros**, dois problemas aparecem:
+
+1. Se o passo 3 de 5 falhar, descobrir **qual** passo quebrou (e com qual erro) vira um
+   exercício de adivinhação dentro de um `try/rescue`.
+2. A lógica fica presa dentro de uma função anônima — difícil de **reaproveitar**, **compor**
+   ou **inspecionar**.
+
+O **`Ecto.Multi`** resolve os dois. Em vez de **executar** os passos, você **descreve** uma
+lista ordenada e nomeada de operações. Cada passo ganha um **nome** (um átomo). Nada acontece
+ainda — o `Multi` é só uma **estrutura de dados**. Você o executa **depois**, de uma vez, com
+`Repo.transaction`.
+
+```elixir
+alias Ecto.Multi
+alias MeuApp.{Repo, Contas.Usuario, Contas.Carteira}
+
+multi =
+  Multi.new()
+  |> Multi.insert(:usuario, Usuario.changeset(%Usuario{}, %{
+       nome: "Ana",
+       email: "ana@exemplo.com"
+     }))
+  |> Multi.insert(:carteira, fn %{usuario: usuario} ->
+       Carteira.changeset(%Carteira{}, %{usuario_id: usuario.id, creditos: 100})
+     end)
+```
+
+Leia com calma o que aconteceu:
+
+- `Multi.new()` começa um `Multi` vazio.
+- `Multi.insert(:usuario, changeset)` adiciona um passo chamado `:usuario` que insere um
+  changeset.
+- O segundo `Multi.insert` recebe uma **função** em vez de um changeset pronto. Essa função
+  recebe um **mapa com os resultados dos passos anteriores** (`%{usuario: usuario}`) — é assim
+  que o passo `:carteira` consegue o `usuario.id` que só existe **depois** que o `:usuario` foi
+  inserido. Os passos podem **depender** uns dos outros.
+
+Até aqui, **nada tocou o banco**. `multi` é apenas um valor. Para executar:
+
+```elixir
+case Repo.transaction(multi) do
+  {:ok, %{usuario: usuario, carteira: carteira}} ->
+    IO.puts("Criado #{usuario.nome} com carteira ##{carteira.id}")
+
+  {:error, passo_que_falhou, valor_do_erro, _mudancas_ja_feitas} ->
+    IO.puts("Falhou no passo #{passo_que_falhou}: #{inspect(valor_do_erro)}")
+end
+```
+
+Aqui está o ganho mais visível do `Multi`. Em caso de sucesso, você recebe `{:ok, mapa}`, onde
+o **mapa tem uma chave para cada passo** com o resultado dele. Em caso de falha, a tupla de erro
+tem **quatro** elementos e te diz exatamente:
+
+- **qual passo** falhou (`passo_que_falhou`, o átomo do nome);
+- **por que** falhou (`valor_do_erro` — para um `insert`, costuma ser um changeset inválido);
+- e quais mudanças dos passos **anteriores** já tinham sido feitas (que o banco vai desfazer).
+
+E, claro, o banco continua **atômico**: se o passo `:carteira` falhar, o `:usuario` inserido
+antes é **desfeito**. Tudo ou nada.
+
+### `Multi.run`: rodar código arbitrário no meio
+
+Nem todo passo é um `insert`/`update`/`delete`. Às vezes você precisa rodar **código seu** no
+meio da transação — chamar uma função, validar algo, montar um valor. Para isso existe
+`Multi.run/3`. Sua função recebe o `repo` e o mapa de resultados anteriores, e **deve** devolver
+`{:ok, valor}` (segue em frente) ou `{:error, valor}` (aborta a transação inteira):
+
+```elixir
+Multi.new()
+|> Multi.insert(:usuario, Usuario.changeset(%Usuario{}, %{
+     nome: "Ana",
+     email: "ana@exemplo.com"
+   }))
+|> Multi.run(:boas_vindas, fn _repo, %{usuario: usuario} ->
+     # uma regra de negócio qualquer que pode falhar
+     if String.ends_with?(usuario.email, "@exemplo.com") do
+       {:ok, :email_valido}
+     else
+       {:error, :dominio_nao_permitido}
+     end
+   end)
+|> Multi.insert(:carteira, fn %{usuario: usuario} ->
+     Carteira.changeset(%Carteira{}, %{usuario_id: usuario.id, creditos: 100})
+   end)
+```
+
+Se a função de `:boas_vindas` devolver `{:error, :dominio_nao_permitido}`, a transação aborta,
+o `:usuario` já inserido é desfeito, e `Repo.transaction` devolve
+`{:error, :boas_vindas, :dominio_nao_permitido, %{usuario: ...}}`.
+
+### Outras operações úteis
+
+O `Multi` tem um irmão para quase cada operação do `Repo`. As mais comuns:
+
+```elixir
+Multi.new()
+|> Multi.insert(:novo, changeset)
+|> Multi.update(:editado, outro_changeset)
+|> Multi.delete(:removido, registro)
+|> Multi.update_all(:marcar_lidas, query, set: [lida: true])
+|> Multi.delete_all(:limpar, outra_query)
+```
+
+Todas elas entram na **mesma** transação e são desfeitas juntas se qualquer passo falhar.
+
+## 📖 Inspecionar um `Multi` sem tocar o banco
+
+Como o `Multi` é só um dado, você pode **olhar para dentro** dele antes de executar — algo
+impensável com uma transação escondida atrás de uma anotação. `Ecto.Multi.to_list/1` mostra os
+passos na ordem:
+
+```elixir
+multi
+|> Ecto.Multi.to_list()
+|> Enum.map(fn {nome, _operacao} -> nome end)
+# => [:usuario, :boas_vindas, :carteira]
+```
+
+Isso é ótimo para **testes**: você pode montar o `Multi` numa função pura, verificar que ele tem
+os passos certos na ordem certa, e só executá-lo num teste de integração separado. A operação e
+a execução ficam **separadas** — o tema do módulo inteiro.
+
+## 📖 Quando usar cada um
+
+Os dois fazem transações atômicas. A escolha é sobre **clareza**, não sobre poder:
+
+- Use **`Repo.transaction(fn -> ... end)`** quando forem **poucos passos**, simples, e você não
+  precise de um relatório fino de qual passo falhou. É direto e legível.
+- Use **`Ecto.Multi`** quando houver **vários passos**, especialmente se **dependem uns dos
+  outros**, se você quer saber **exatamente qual** falhou, ou se quer **compor** a transação em
+  funções e **inspecioná-la/testá-la** como um dado. Para fluxos de cadastro, pagamento e afins,
+  o `Multi` é quase sempre a escolha mais limpa.
+
+## 🧪 Experimente no IEx
+
+Com o Repo no ar (`iex -S mix`), monte um `Multi` e observe que ele é só um dado **antes** de
+executar:
+
+```elixir
+iex> alias Ecto.Multi
+Ecto.Multi
+
+iex> alias MeuApp.{Repo, Contas.Usuario, Contas.Carteira}
+[MeuApp.Repo, MeuApp.Contas.Usuario, MeuApp.Contas.Carteira]
+
+# 1. Montar o Multi NÃO toca o banco — devolve uma struct
+iex> multi =
+...>   Multi.new()
+...>   |> Multi.insert(:usuario, Usuario.changeset(%Usuario{}, %{nome: "Ana", email: "ana@exemplo.com"}))
+...>   |> Multi.insert(:carteira, fn %{usuario: u} ->
+...>        Carteira.changeset(%Carteira{}, %{usuario_id: u.id, creditos: 100})
+...>      end)
+#Ecto.Multi<...>
+
+# 2. Inspecionar os passos, sem executar nada
+iex> Multi.to_list(multi) |> Enum.map(fn {nome, _} -> nome end)
+[:usuario, :carteira]
+
+# 3. Executar de verdade — tudo ou nada
+iex> Repo.transaction(multi)
+{:ok, %{usuario: %Usuario{id: 1, ...}, carteira: %Carteira{id: 1, ...}}}
+
+# 4. Rodar de novo: o e-mail é único, então o :usuario falha
+iex> Repo.transaction(multi)
+{:error, :usuario, #Ecto.Changeset<errors: [email: {"has already been taken", ...}]>, %{}}
+# Repare: o passo que falhou é :usuario, e o mapa final {} mostra que NADA foi gravado.
+```
+
+E a transação com função, abortando de propósito:
+
+```elixir
+iex> Repo.transaction(fn ->
+...>   Repo.insert!(Usuario.changeset(%Usuario{}, %{nome: "Bia", email: "bia@x.com"}))
+...>   Repo.rollback(:mudei_de_ideia)
+...> end)
+{:error, :mudei_de_ideia}
+# A Bia NÃO foi gravada: o rollback desfez o insert.
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Efeitos colaterais não-transacionais dentro da transação.** O banco só sabe desfazer o que
+**ele** fez. Se, no meio de uma transação, você **enviar um e-mail**, **chamar uma API externa**,
+**escrever um arquivo** ou **publicar numa fila**, e a transação **falhar depois**, esses efeitos
+**não** são desfeitos. O e-mail já saiu; a cobrança na API já aconteceu.
+
+```elixir
+# ⚠️ NÃO faça isso
+Repo.transaction(fn ->
+  usuario = Repo.insert!(changeset)
+  Mailer.enviar_boas_vindas(usuario)   # se o passo seguinte falhar, o e-mail já foi!
+  Repo.insert!(outro_changeset)        # se isto explodir, o e-mail NÃO volta
+end)
+```
+
+A regra: dentro de uma transação, faça **apenas** trabalho de banco. Deixe os efeitos colaterais
+(e-mail, fila, HTTP) para **depois** que a transação retornar `{:ok, _}`. Com `Multi`, faça isso
+no `case` de sucesso, fora do `Repo.transaction`.
+:::
+
+Outros tropeços frequentes:
+
+- **Usar `Repo.insert` (sem `!`) dentro da função e ignorar o retorno.** A variante sem `!`
+  devolve `{:error, changeset}` em vez de levantar exceção — então a transação **não** aborta
+  sozinha. Dentro de `Repo.transaction(fn -> ... end)`, prefira as variantes com `!` (que abortam
+  via exceção) ou trate o `{:error, _}` e chame `Repo.rollback` você mesmo.
+- **Reaproveitar o mesmo nome de passo no `Multi`.** Cada passo precisa de um nome **único**.
+  Repetir um nome (dois `:usuario`, por exemplo) levanta um `RuntimeError` ao montar, com uma
+  mensagem indicando que o nome já é membro do `Ecto.Multi` — os nomes são as chaves do mapa
+  de resultados.
+- **Esquecer que a tupla de erro do `Multi` tem 4 elementos.** É `{:error, nome, valor, ja_feitas}`,
+  não `{:error, valor}`. Tratar como se fossem 2 elementos gera um `CaseClauseError`.
+- **Tentar ler um resultado que ainda não existe.** No `Multi`, o mapa que sua função recebe só
+  contém os passos **anteriores**. Pedir `%{carteira: c}` dentro do passo que **cria** a carteira
+  não funciona — ela ainda não foi inserida.
+
+## ✏️ Exercícios
+
+Para os exercícios, suponha os _schemas_ `Usuario` e `Carteira` definidos no início da lição e o
+Repo `MeuApp.Repo` disponível. Pense na **forma** da solução antes de abrir a resposta — não
+precisa rodar contra um banco real.
+
+**1. 🟢** Escreva uma chamada `Repo.transaction/1` com **função** que insira um usuário (com
+`Repo.insert!`) e, em seguida, insira a carteira dele com `creditos: 50`. A função deve devolver
+o usuário criado. Qual é o **formato** do retorno em caso de sucesso?
+
+**2. 🟢** Reescreva a transação do exercício 1 usando **`Ecto.Multi`**, com os passos `:usuario`
+e `:carteira`. Lembre que o passo `:carteira` precisa do `usuario.id`, que só existe **depois**
+de inserir o usuário.
+
+**3. 🟡** No `Multi` do exercício 2, adicione, **entre** os dois passos, um passo `:checar_email`
+com `Multi.run/3` que devolva `{:error, :sem_arroba}` se o e-mail do usuário **não** contiver
+`"@"`, e `{:ok, :ok}` caso contrário. Se ele falhar, **qual** será a tupla devolvida por
+`Repo.transaction`?
+
+**4. 🟡** Escreva o `case` que trata o retorno de `Repo.transaction(multi)` cobrindo os **dois**
+ramos: sucesso (extraindo `:usuario` e `:carteira` do mapa) e falha (mostrando o nome do passo e
+o valor do erro). Cuide para casar a tupla de erro com **4 elementos**.
+
+**5. 🔴** O código abaixo tem um problema sutil. Identifique-o e explique por que ele pode deixar
+o sistema num estado inconsistente, e como corrigir.
+
+```elixir
+Repo.transaction(fn ->
+  usuario = Repo.insert!(Usuario.changeset(%Usuario{}, attrs))
+  Mailer.enviar_boas_vindas(usuario)
+  Repo.insert!(Carteira.changeset(%Carteira{}, %{usuario_id: usuario.id, creditos: 100}))
+  usuario
+end)
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+Repo.transaction(fn ->
+  usuario =
+    %Usuario{}
+    |> Usuario.changeset(%{nome: "Ana", email: "ana@exemplo.com"})
+    |> Repo.insert!()
+
+  %Carteira{}
+  |> Carteira.changeset(%{usuario_id: usuario.id, creditos: 50})
+  |> Repo.insert!()
+
+  usuario
+end)
+```
+
+Em caso de sucesso, o retorno é `{:ok, %Usuario{...}}` — o segundo elemento é o valor que a
+função devolveu (o usuário). Se algo falhar, a exceção do `insert!` aborta a transação e o
+retorno vira `{:error, motivo}`.
+
+**2.**
+
+```elixir
+alias Ecto.Multi
+
+Multi.new()
+|> Multi.insert(:usuario, Usuario.changeset(%Usuario{}, %{
+     nome: "Ana",
+     email: "ana@exemplo.com"
+   }))
+|> Multi.insert(:carteira, fn %{usuario: usuario} ->
+     Carteira.changeset(%Carteira{}, %{usuario_id: usuario.id, creditos: 50})
+   end)
+|> MeuApp.Repo.transaction()
+```
+
+O passo `:carteira` usa a forma com função para receber `%{usuario: usuario}` (o resultado do
+passo anterior) e, daí, o `usuario.id`.
+
+**3.**
+
+```elixir
+Multi.new()
+|> Multi.insert(:usuario, Usuario.changeset(%Usuario{}, %{
+     nome: "Ana",
+     email: "anaexemplo.com"
+   }))
+|> Multi.run(:checar_email, fn _repo, %{usuario: usuario} ->
+     if String.contains?(usuario.email, "@") do
+       {:ok, :ok}
+     else
+       {:error, :sem_arroba}
+     end
+   end)
+|> Multi.insert(:carteira, fn %{usuario: usuario} ->
+     Carteira.changeset(%Carteira{}, %{usuario_id: usuario.id, creditos: 50})
+   end)
+|> MeuApp.Repo.transaction()
+```
+
+Se `:checar_email` falhar, `Repo.transaction` devolve
+`{:error, :checar_email, :sem_arroba, %{usuario: %Usuario{...}}}`. O `:usuario` aparece em
+`%{usuario: ...}` porque já tinha sido inserido — mas o **rollback** o desfaz no banco.
+
+**4.**
+
+```elixir
+case MeuApp.Repo.transaction(multi) do
+  {:ok, %{usuario: usuario, carteira: carteira}} ->
+    "OK: #{usuario.nome} com carteira ##{carteira.id}"
+
+  {:error, passo, valor, _mudancas} ->
+    "Falhou em #{passo}: #{inspect(valor)}"
+end
+```
+
+O ramo de erro casa os **quatro** elementos: `:error`, o nome do passo, o valor do erro e o mapa
+das mudanças já feitas (que ignoramos com `_mudancas`).
+
+**5.**
+
+O problema é o **efeito colateral não-transacional** no meio: `Mailer.enviar_boas_vindas/1`. Se
+o `Repo.insert!` da `Carteira` (logo depois) **falhar**, a transação faz _rollback_ e o usuário
+**não** é gravado — mas o **e-mail de boas-vindas já foi enviado**. O banco volta atrás; o e-mail,
+não. Resultado: alguém recebe boas-vindas para uma conta que não existe.
+
+A correção é tirar o efeito colateral de dentro da transação e só executá-lo **depois** do
+sucesso:
+
+```elixir
+case Repo.transaction(fn ->
+       usuario = Repo.insert!(Usuario.changeset(%Usuario{}, attrs))
+       Repo.insert!(Carteira.changeset(%Carteira{}, %{usuario_id: usuario.id, creditos: 100}))
+       usuario
+     end) do
+  {:ok, usuario} ->
+    Mailer.enviar_boas_vindas(usuario)   # só envia se TUDO deu certo
+    {:ok, usuario}
+
+  {:error, _} = erro ->
+    erro
+end
+```
+
+Dentro da transação, só trabalho de banco; os efeitos externos ficam para depois do `{:ok, _}`.
+
+</details>
+
+## 📎 Resumo
+
+- Uma **transação** torna várias mudanças **atômicas**: ou todas acontecem, ou nenhuma. Se algo
+  falha, o banco faz **rollback**.
+- **`Repo.transaction(fn -> ... end)`** abre uma transação com uma função. Use variantes com
+  **`!`** (que levantam exceção e abortam) e **`Repo.rollback/1`** para abortar de propósito,
+  devolvendo `{:error, valor}`.
+- **`Ecto.Multi`** descreve a transação como um **dado**: passos nomeados, montados com
+  `Multi.new |> Multi.insert |> Multi.update |> Multi.run`, e só **executados** depois por
+  `Repo.transaction`.
+- Em caso de falha, o `Multi` devolve `{:error, nome_do_passo, valor, mudancas_ja_feitas}` —
+  dizendo **exatamente** qual passo quebrou.
+- Por ser um dado, o `Multi` é **componível** e **inspecionável** (`Multi.to_list/1`) — diferente
+  de uma anotação `@Transactional`, que é implícita.
+- Prefira `Multi` para **vários passos dependentes**; a transação com função basta para casos
+  **simples**.
+- **Nunca** ponha efeitos colaterais não-transacionais (e-mail, HTTP, fila) **dentro** da
+  transação — o banco não sabe desfazê-los. Faça-os **depois** do `{:ok, _}`.
+
+## ➡️ Próximos passos
+
+Você já tem todas as peças do Ecto: Repo, migrations, schemas, changesets, queries, associações
+e, agora, transações atômicas. É hora de juntar tudo num projeto de verdade — vamos modelar o
+banco do nosso app de tarefas e ver essas peças trabalhando em conjunto.
+
+👉 [Mini-projeto: o schema do TaskFlow](./mini-projeto)

@@ -1,0 +1,93 @@
+---
+sidebar_position: 1
+title: "Estruturas & abstrações"
+description: "Visao geral: listas, tuplas, maps, structs, protocols, behaviours e tratamento de erros."
+---
+
+# Estruturas & abstrações
+
+Até aqui você já entende imutabilidade, pattern matching e funções. Agora chegou a hora de
+conhecer **com o que** você realmente trabalha no dia a dia: as **estruturas de dados** do
+Elixir e as **ferramentas de abstração** que dão polimorfismo e contratos à linguagem — o
+que, em POO, você obteria com interfaces, classes abstratas e tratamento de exceções.
+
+Este é um módulo de **fundação prática**. Quando ele terminar, você terá em mãos quase tudo
+que precisa para modelar dados de verdade.
+
+## 🎯 O que você vai aprender
+
+- As principais **estruturas de dados**: listas, tuplas, maps, keyword lists e structs — e
+  **quando** usar cada uma.
+- Como **abstrair comportamento** com **protocols** (polimorfismo guiado por dados) e
+  **behaviours** (contratos entre módulos).
+- Como o pattern matching que você já viu fica **muito mais poderoso** com guards e padrões
+  aninhados.
+- Como o Elixir lida com **erros** — e por que `{:ok, valor}` / `{:error, motivo}` quase
+  sempre vence o `try/rescue`.
+
+## 📖 O mapa do módulo
+
+Pense neste módulo em duas grandes partes que se complementam.
+
+A primeira parte é sobre **dados**: as estruturas concretas onde você guarda informação.
+Cada uma tem um formato e um custo diferente, e escolher a certa é metade do trabalho de
+modelagem.
+
+A segunda parte é sobre **abstração**: como escrever código que funciona com **vários
+formatos** de dados sem saber, de antemão, qual deles vai chegar. É aqui que entram
+`protocols` e `behaviours` — as respostas funcionais do Elixir para perguntas que, em POO,
+você responderia com interfaces e herança.
+
+:::tip[Vindo de POO]
+Em uma linguagem orientada a objetos, "estrutura de dados" e "comportamento polimórfico"
+costumam vir no **mesmo** pacote: a classe. No Elixir eles ficam **separados**. Os dados são
+valores imutáveis (maps, structs, listas); o polimorfismo vem de `protocols`; e os contratos
+entre módulos vêm de `behaviours`. Ver essas três ideias separadas é o que faz o design
+funcional "clicar".
+:::
+
+## 📖 Roteiro
+
+Siga as lições nesta ordem — cada uma assume a anterior:
+
+- **[Listas e tuplas](./listas-e-tuplas)** — as duas coleções fundamentais: a lista
+  (sequência, ótima para percorrer e crescer pela frente) e a tupla (registro fixo, base do
+  `{:ok, valor}`).
+- **[Maps e keyword lists](./maps-e-keyword)** — pares chave/valor para acesso direto, e as
+  keyword lists que aparecem em opções de funções.
+- **[Structs](./structs)** — maps com "forma" garantida e um nome, o jeito idiomático de
+  modelar uma entidade (o "tipo" dos seus dados).
+- **[Pattern matching avançado](./pattern-matching-avancado)** — guards, padrões aninhados
+  e o uso do match na cabeça das funções, levando o que você já viu ao próximo nível.
+- **[Protocols](./protocols)** — polimorfismo guiado pelo **tipo do dado**: a mesma função
+  se comporta diferente para uma lista, um map ou uma struct sua.
+- **[Behaviours](./behaviours)** — contratos que um módulo promete cumprir; o equivalente
+  funcional de uma interface.
+- **[Tratamento de erros](./tratamento-de-erros)** — `{:ok, _}` / `{:error, _}`, `with`,
+  e quando (raramente) usar `try/rescue` e o `raise`.
+- **[Mini-projeto](./mini-projeto)** — você junta tudo num exercício prático que usa
+  estruturas e abstrações de ponta a ponta.
+
+## 📖 Como aproveitar
+
+Não tente decorar a tabela de "qual estrutura usar quando" de cabeça. A intuição vem da
+prática: depois de modelar alguns dados, escolher entre uma lista e um map vira natural.
+Faça os exercícios de cada lição no IEx — eles são curtos de propósito, justamente para você
+testar e ver o resultado na hora.
+
+## 📌 Resumo
+
+- O módulo tem duas partes: **estruturas de dados** (listas, tuplas, maps, keyword lists,
+  structs) e **abstrações** (protocols, behaviours, tratamento de erros).
+- No Elixir, **dados** e **comportamento polimórfico** ficam **separados** — diferente da
+  classe de POO.
+- Escolher a estrutura certa é metade da modelagem; o resto é abstrair com `protocols` e
+  `behaviours`.
+- O módulo termina num **mini-projeto** que costura tudo.
+
+## ➡️ Próximos passos
+
+Vamos começar pelas duas coleções mais fundamentais da linguagem — as que aparecem em
+praticamente todo código Elixir.
+
+👉 [Listas e tuplas](./listas-e-tuplas)

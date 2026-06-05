@@ -1,0 +1,513 @@
+---
+sidebar_position: 4
+title: "Doctests"
+description: "Transforme os exemplos da sua documentação em testes automáticos que nunca ficam desatualizados."
+---
+
+# Doctests
+
+Toda documentação que mostra exemplos corre o mesmo risco: o código muda, o exemplo na
+documentação não acompanha, e meses depois alguém copia um trecho que **não funciona mais**.
+O Elixir resolve isso de um jeito elegante: os exemplos que você escreve dentro da
+documentação **são executados como teste**. Se o código mudar e o exemplo ficar errado, a
+suíte de testes quebra na hora. Documentação e realidade nunca mais saem de sincronia.
+
+## 🎯 O que você vai aprender
+
+- O que é um **doctest** e por que ele mantém sua documentação sempre correta.
+- Como escrever um exemplo `iex>` dentro de `@doc` para que o ExUnit o execute.
+- Como ligar tudo com a macro `doctest Modulo` no arquivo de teste e rodar com `mix test`.
+- Como escrever doctests de **múltiplas linhas** e doctests que esperam **exceções**.
+- Os tropeços de **espaços e formatação** do resultado esperado.
+
+## 📖 A ideia: o exemplo da doc vira teste
+
+Um doctest é um exemplo de IEx escrito **dentro** da documentação de uma função (no atributo
+`@doc`). O formato é simples: uma linha começa com `iex>` (o comando) e a **linha seguinte**
+mostra o **resultado esperado** — exatamente como o IEx imprimiria.
+
+```elixir
+@doc """
+Soma dois números.
+
+## Exemplos
+
+    iex> Calculadora.soma(2, 3)
+    5
+
+"""
+def soma(a, b), do: a + b
+```
+
+Quando os testes rodam, o ExUnit lê esse bloco, executa `Calculadora.soma(2, 3)` e compara
+o que voltou com a linha de resultado (`5`). Se bater, passou. Se não bater, o teste falha —
+e a falha aponta direto para o exemplo na documentação. O resultado é uma documentação
+**executável**: ela não pode mentir, porque seria pega pelos testes.
+
+:::tip[Vindo de POO]
+Em Java, C# ou Python, a documentação (Javadoc, XML docs, docstrings) é **texto morto**: os
+exemplos dentro dela nunca são executados. Você pode escrever um exemplo errado no Javadoc e
+o compilador não liga — ele só vira HTML bonito que pode estar desatualizado.
+
+Em Elixir, o exemplo na documentação **é** um teste. Não existe o problema de "a doc diz uma
+coisa e o código faz outra", porque o `mix test` reprova qualquer exemplo que não confira. É
+um conceito que praticamente não tem equivalente no dia a dia de POO — Python tem o módulo
+`doctest`, mas raramente é usado de forma idiomática; em Elixir é prática comum e incentivada.
+:::
+
+## 📖 A estrutura mínima: o módulo e o teste
+
+Doctests vivem num **projeto Mix** e são executados por `mix test`. Você precisa de duas
+peças: o módulo com `@doc` (em `lib/`) e um arquivo de teste (em `test/`) que chama a macro
+`doctest`.
+
+Se ainda não tem um projeto, crie um:
+
+```bash
+mix new calculadora
+cd calculadora
+```
+
+No arquivo `lib/calculadora.ex`, escreva o módulo com os exemplos na documentação:
+
+```elixir
+defmodule Calculadora do
+  @moduledoc """
+  Operações aritméticas simples.
+  """
+
+  @doc """
+  Soma dois números.
+
+  ## Exemplos
+
+      iex> Calculadora.soma(2, 3)
+      5
+
+      iex> Calculadora.soma(-1, 1)
+      0
+
+  """
+  def soma(a, b), do: a + b
+end
+```
+
+Repare em dois detalhes que importam:
+
+- Os exemplos ficam **indentados** dentro da string de documentação (a convenção é alinhar
+  com a seção `## Exemplos`). Essa indentação é o que faz o Markdown tratar o bloco como
+  código e o que o doctest espera.
+- Cada exemplo é um par: linha `iex>` com o comando, linha seguinte com o valor esperado.
+
+Agora o arquivo de teste. Em `test/calculadora_test.exs`, a macro `doctest Calculadora`
+**varre** a documentação do módulo e gera um teste para cada exemplo encontrado:
+
+```elixir
+defmodule CalculadoraTest do
+  use ExUnit.Case, async: true
+
+  doctest Calculadora
+end
+```
+
+Só isso. Você **não** escreve os testes à mão — `doctest Calculadora` os cria a partir dos
+`@doc`. Rode:
+
+```bash
+mix test
+```
+
+```bash
+Running ExUnit with seed: 642557, max_cases: 22
+
+..
+Finished in 0.01 seconds (0.01s async, 0.00s sync)
+2 doctests, 0 failures
+```
+
+Note o resumo: **2 doctests** — um para cada exemplo `iex>` na documentação de `soma/2`. A
+macro encontrou os dois e os transformou em testes automaticamente.
+
+## 📖 Resultados que não são números: tuplas e o estilo `{:ok, _}`
+
+O resultado esperado pode ser **qualquer** termo Elixir, escrito exatamente como o IEx o
+imprimiria. Funções no estilo idiomático `{:ok, valor}` / `{:error, motivo}` documentam-se
+muito bem com doctests:
+
+```elixir
+@doc """
+Divide `a` por `b`, devolvendo `{:ok, resultado}` ou `{:error, motivo}`.
+
+## Exemplos
+
+    iex> Calculadora.divide(10, 2)
+    {:ok, 5.0}
+
+    iex> Calculadora.divide(1, 0)
+    {:error, :divisao_por_zero}
+
+"""
+def divide(_a, 0), do: {:error, :divisao_por_zero}
+def divide(a, b), do: {:ok, a / b}
+```
+
+O doctest compara o **termo** retornado com o termo escrito. Por isso `{:ok, 5.0}` precisa do
+`5.0` (e não `5`): `10 / 2` em Elixir devolve um **float**, e o IEx imprimiria `5.0`. Escrever
+`5` aqui faria o teste falhar — o que, no fundo, é a documentação te lembrando do tipo real.
+
+:::warning[Cuidado com floats *calculados*]
+Funciona bem comparar `10 / 2` com `5.0` porque o resultado é **exato**. Mas floats que vêm de
+contas mais complexas (raízes, somas de muitos termos, divisões que não fecham) sofrem de
+**imprecisão de ponto flutuante**: `0.1 + 0.2` vale `0.30000000000000004`, não `0.3`. Para esses
+casos, **não** use doctest com `==` (nem `assert ... == 0.3` num teste comum) — o valor exato é
+imprevisível. Prefira a macro **`assert_in_delta/3`**, que compara dois números admitindo uma
+margem de erro (`delta`):
+
+```elixir
+test "média aproximada" do
+  # passa se |resultado - 0.3| <= 0.001
+  assert_in_delta(0.1 + 0.2, 0.3, 0.001)
+end
+```
+
+Ou seja: compare floats calculados por **proximidade**, não por igualdade. Para doctests, reserve
+o `==` exato para floats "redondos" como `5.0` e deixe os cálculos imprecisos para um teste comum
+com `assert_in_delta`.
+:::
+
+## 📖 Doctests de múltiplas linhas
+
+Comandos que ocupam várias linhas usam `...>` nas linhas de continuação, igual ao próprio
+IEx faz quando você abre um bloco. Veja um exemplo com uma comprehension `for`:
+
+```elixir
+@doc """
+Devolve uma lista com os quadrados de 1 até `n`.
+
+## Exemplos
+
+    iex> Calculadora.quadrados(3)
+    [1, 4, 9]
+
+    iex> for n <- 1..3 do
+    ...>   n * n
+    ...> end
+    [1, 4, 9]
+
+"""
+def quadrados(n) do
+  for i <- 1..n, do: i * i
+end
+```
+
+A regra é: a **primeira** linha do comando começa com `iex>`, as linhas **seguintes** do
+mesmo comando começam com `...>`, e o resultado esperado vem logo abaixo, sem prefixo. O
+doctest entende que o comando só terminou quando a expressão fica sintaticamente completa.
+
+## 📖 Doctests que esperam uma exceção
+
+Às vezes o comportamento documentado é justamente **levantar um erro**. Para isso, a linha
+de resultado usa o mesmo formato que o IEx imprime para exceções: `** (Modulo) mensagem`.
+
+```elixir
+@doc """
+Calcula a raiz quadrada; levanta erro para números negativos.
+
+## Exemplos
+
+    iex> Calculadora.raiz(-1)
+    ** (ArgumentError) número negativo
+
+"""
+def raiz(n) when n < 0, do: raise(ArgumentError, "número negativo")
+def raiz(n), do: :math.sqrt(n)
+```
+
+O doctest verifica que a chamada **realmente** levanta uma `ArgumentError` com aquela
+mensagem. Se você mudar a mensagem no código e esquecer de atualizar a doc, o teste reprova.
+
+## 🧪 Experimente no IEx
+
+Doctests rodam com `mix test`, mas é instrutivo ver o que acontece **dentro** do IEx primeiro
+— afinal, um doctest nada mais é do que uma sessão de IEx que você prometeu que se comporta de
+um jeito. Abra o `iex` na raiz do projeto com `iex -S mix` (assim ele carrega seu módulo) e
+reproduza os exemplos:
+
+```elixir
+# 1. O exemplo simples
+iex> Calculadora.soma(2, 3)
+5
+
+# 2. Confirmando o tipo do resultado da divisão
+iex> Calculadora.divide(10, 2)
+{:ok, 5.0}
+iex> Calculadora.divide(1, 0)
+{:error, :divisao_por_zero}
+
+# 3. Um bloco de múltiplas linhas (o IEx mostra ...> sozinho)
+iex> for n <- 1..3 do
+...>   n * n
+...> end
+[1, 4, 9]
+
+# 4. A exceção que o doctest captura
+iex> Calculadora.raiz(-1)
+** (ArgumentError) número negativo
+```
+
+A regra de ouro: **se você consegue reproduzir exatamente isso no IEx, o doctest vai passar**.
+Quando estiver na dúvida sobre como escrever o resultado esperado, rode o comando no IEx e
+**copie a saída literal** para dentro do `@doc`.
+
+Depois rode a suíte e veja os doctests serem contados:
+
+```bash
+iex> # saia do IEx e rode no terminal:
+```
+
+```bash
+mix test
+```
+
+```bash
+7 doctests, 0 failures
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**O resultado esperado precisa bater caractere a caractere com a saída do IEx.** A maioria das
+falhas de doctest vem de pequenas diferenças de formatação no resultado esperado, não de bugs
+no código.
+:::
+
+- **Espaço sobrando no resultado.** Se o código devolve `"ola "` (com espaço no fim) mas você
+  escreveu `"ola"` na doc, o teste falha:
+
+  ```bash
+  1) doctest BrokenCalc.texto/0 (2) (BrokenCalcTest)
+     Doctest failed
+     code:  BrokenCalc.texto() === "ola"
+     left:  "ola "
+     right: "ola"
+  ```
+
+  O `left` é o que o código devolveu; o `right` é o que sua doc afirmou. Ajuste a doc para o
+  valor real (ou conserte o código, se o espaço era o bug).
+
+- **Esquecer um campo do mapa.** Maps mostram **todos** os pares. Se a função devolve
+  `%{a: 1, b: 2}` e a doc só diz `%{a: 1}`, falha:
+
+  ```bash
+  left:  %{a: 1, b: 2}
+  right: %{a: 1}
+  ```
+
+- **Saída instável / ordem não garantida.** Doctests comparam a saída **caractere a
+  caractere**, então só servem para resultados **determinísticos**. Maps em Elixir **não têm
+  ordem garantida** na impressão; uma função que devolve um map grande pode imprimir os pares em
+  uma ordem hoje e em outra amanhã, fazendo um doctest "correto" falhar do nada. O mesmo vale
+  para qualquer saída que dependa do relógio, de aleatoriedade ou da ordem de um `MapSet`. Nesses
+  casos, **não use doctest**: escreva um teste comum com `assert` que verifique o que importa de
+  forma estável — por exemplo, `assert resultado[:a] == 1` em vez de comparar o map inteiro, ou
+  `assert Enum.sort(lista) == [...]` para normalizar a ordem antes de comparar.
+
+- **Indentação errada.** Os exemplos precisam estar indentados (alinhados com o bloco de
+  código da seção `## Exemplos`). Se a linha `iex>` ficar grudada na margem, o Markdown não a
+  trata como código e o doctest **não a encontra** — o exemplo é simplesmente ignorado, sem
+  erro. Você acha que tem um teste, mas não tem.
+
+- **Tipo numérico trocado.** `10 / 2` é `5.0` (float), não `5` (integer). Escrever `5` quando
+  o valor real é `5.0` reprova o teste. Use `div(10, 2)` se quiser o inteiro `5`.
+
+- **Esquecer o `doctest Modulo` no arquivo de teste.** Sem a macro `doctest Calculadora`,
+  ninguém varre a documentação e **nenhum** doctest roda. O `mix test` passa, mas seus
+  exemplos não estão sendo verificados.
+
+## ✏️ Exercícios
+
+Crie um projeto com `mix new exercicios_doctest` e resolva cada item dentro dele. Rode
+`mix test` para conferir.
+
+**1. 🟢** Em `lib/strings.ex`, crie um módulo `Strings` com a função `grita/1`, que recebe um
+texto e devolve a versão em maiúsculas. Documente-a com um doctest mostrando que
+`Strings.grita("oi")` devolve `"OI"`. Crie o teste correspondente e faça `mix test` contar
+**1 doctest**.
+
+**2. 🟢** Adicione ao módulo `Strings` a função `tamanho/1`, que devolve o número de
+caracteres de um texto. Escreva **dois** doctests: um com `"elixir"` (esperado `6`) e outro
+com `""` (esperado `0`). Confirme que `mix test` agora conta **3 doctests** no total.
+
+**3. 🟡** Crie um módulo `Conta` com a função `saca/2`, que recebe `saldo` e `valor` e
+devolve `{:ok, novo_saldo}` quando há saldo suficiente, ou `{:error, :saldo_insuficiente}`
+caso contrário. Documente os **dois** caminhos com doctests. Preste atenção no tipo do
+resultado.
+
+**4. 🟡** Adicione à `Conta` a função `saca!/2`, que faz o mesmo que `saca/2`, mas **levanta**
+um `RuntimeError` com a mensagem `"saldo insuficiente"` quando não há saldo. Escreva um
+doctest que verifique essa exceção.
+
+**5. 🔴** Crie a função `Conta.historico/1`, que recebe uma lista de valores e devolve a lista
+de saldos acumulados (por exemplo, a partir de `[1000, -300, -200]` devolve `[1000, 700, 500]`).
+Documente-a com um doctest de **múltiplas linhas** que construa a entrada com um `Enum.map`
+ou um bloco antes da chamada. Garanta que o resultado esperado bata exatamente.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+`lib/strings.ex`:
+
+```elixir
+defmodule Strings do
+  @doc """
+  Devolve o texto em maiúsculas.
+
+  ## Exemplos
+
+      iex> Strings.grita("oi")
+      "OI"
+
+  """
+  def grita(texto), do: String.upcase(texto)
+end
+```
+
+`test/strings_test.exs`:
+
+```elixir
+defmodule StringsTest do
+  use ExUnit.Case, async: true
+
+  doctest Strings
+end
+```
+
+```bash
+mix test
+# => 1 doctest, 0 failures
+```
+
+**2.**
+
+```elixir
+@doc """
+Devolve o número de caracteres do texto.
+
+## Exemplos
+
+    iex> Strings.tamanho("elixir")
+    6
+
+    iex> Strings.tamanho("")
+    0
+
+"""
+def tamanho(texto), do: String.length(texto)
+```
+
+Com o módulo `Strings` agora tendo 3 exemplos `iex>` no total (1 em `grita/1` e 2 em
+`tamanho/1`), o `mix test` reporta `3 doctests, 0 failures`.
+
+**3.**
+
+```elixir
+defmodule Conta do
+  @doc """
+  Saca `valor` de `saldo`, se houver saldo suficiente.
+
+  ## Exemplos
+
+      iex> Conta.saca(100, 30)
+      {:ok, 70}
+
+      iex> Conta.saca(100, 150)
+      {:error, :saldo_insuficiente}
+
+  """
+  def saca(saldo, valor) when valor <= saldo, do: {:ok, saldo - valor}
+  def saca(_saldo, _valor), do: {:error, :saldo_insuficiente}
+end
+```
+
+`test/conta_test.exs`:
+
+```elixir
+defmodule ContaTest do
+  use ExUnit.Case, async: true
+
+  doctest Conta
+end
+```
+
+**4.**
+
+```elixir
+@doc """
+Igual a `saca/2`, mas levanta erro quando não há saldo.
+
+## Exemplos
+
+    iex> Conta.saca!(100, 30)
+    70
+
+    iex> Conta.saca!(100, 150)
+    ** (RuntimeError) saldo insuficiente
+
+"""
+def saca!(saldo, valor) when valor <= saldo, do: saldo - valor
+def saca!(_saldo, _valor), do: raise(RuntimeError, "saldo insuficiente")
+```
+
+A linha `** (RuntimeError) saldo insuficiente` é exatamente o formato que o IEx usa ao
+imprimir uma exceção — por isso o doctest a reconhece.
+
+**5.**
+
+```elixir
+@doc """
+Devolve os saldos acumulados a partir de uma lista de movimentos.
+
+## Exemplos
+
+    iex> Conta.historico([1000, -300, -200])
+    [1000, 700, 500]
+
+    iex> movimentos = for v <- [10, 5, -3], do: v
+    ...> Conta.historico(movimentos)
+    [10, 15, 12]
+
+"""
+def historico(movimentos) do
+  movimentos
+  |> Enum.scan(&(&1 + &2))
+end
+```
+
+O segundo doctest usa múltiplas linhas: a primeira liga `movimentos` com um `for` e a
+seguinte (`...>`) chama `historico/1`. Usamos `Enum.scan/2`, que acumula da esquerda para a
+direita — exatamente o que "saldos acumulados" pede.
+
+</details>
+
+## 📎 Resumo
+
+- Um **doctest** é um exemplo `iex>` escrito dentro de `@doc`, que o ExUnit executa como
+  teste — sua documentação vira **executável** e nunca fica desatualizada.
+- Cada exemplo é um par: linha com `iex>` (o comando) e a **linha seguinte** com o resultado
+  **exatamente** como o IEx o imprimiria.
+- A macro **`doctest Modulo`**, num arquivo de teste, varre a documentação e gera um teste
+  para cada exemplo. Rode tudo com **`mix test`**.
+- Comandos de **múltiplas linhas** usam `...>` na continuação; doctests de **exceção** usam o
+  formato `** (Modulo) mensagem`.
+- A maioria das falhas vem de **formatação** do resultado esperado: espaços, campos de mapa
+  faltando, tipo numérico (`5.0` vs `5`) ou indentação errada.
+
+## ➡️ Próximos passos
+
+Já temos testes "comuns" e doctests verificando nossa documentação. O próximo passo é
+aprender a fazer a suíte rodar **mais rápido** com testes assíncronos e a **organizar** os
+testes em casos, módulos e tags conforme o projeto cresce.
+
+👉 [Testes assíncronos e organização](./async-e-organizacao)

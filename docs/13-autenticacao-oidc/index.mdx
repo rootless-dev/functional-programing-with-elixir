@@ -1,0 +1,151 @@
+---
+sidebar_position: 1
+title: "Autenticação & OIDC"
+description: "Visão geral: autenticação vs autorização, sessões, tokens, OAuth2/OpenID Connect e como proteger sua aplicação."
+---
+
+# Autenticação & OIDC
+
+Toda aplicação séria, mais cedo ou mais tarde, precisa responder duas perguntas: **quem é
+você?** e **o que você pode fazer aqui?** A primeira é **autenticação**; a segunda é
+**autorização**. Parecem a mesma coisa, mas são problemas distintos — e confundi-los é uma
+fonte clássica de falhas de segurança. Neste módulo vamos tratar das duas, do conceito até
+uma aplicação Phoenix que protege rotas REST, GraphQL e LiveView de verdade.
+
+## 🎯 O que você vai aprender
+
+- A diferença entre **autenticação** (identificar) e **autorização** (autorizar) — e por que
+  ela importa.
+- Como o Phoenix mantém o usuário "logado" entre requisições com **sessões** e **plugs**.
+- O que são **tokens** e **JWT**, e quando usar cada abordagem.
+- O padrão **OAuth2 / OpenID Connect (OIDC)** para login com terceiros (Google, GitHub etc.).
+- Como **proteger** as três portas de entrada de uma app Phoenix moderna: **REST**, **GraphQL**
+  e **LiveView**.
+- O **roteiro** do módulo, do gerador `phx.gen.auth` até um mini-projeto que junta tudo.
+
+## 📖 Autenticação não é autorização
+
+Vale fixar essa distinção logo no começo, porque ela orienta o módulo inteiro:
+
+- **Autenticação** (_authentication_, às vezes abreviada **authN**) é **identificar** quem
+  está fazendo a requisição. É o crachá na portaria: confirmar que você é quem diz ser, em
+  geral com e-mail e senha, um link mágico, ou um login via Google.
+- **Autorização** (_authorization_, **authZ**) é decidir **o que aquela identidade pode
+  fazer**. Já dentro do prédio, é a chave que abre umas portas e não abre outras: um usuário
+  comum não acessa o painel de administração; o dono de um post pode editá-lo, os outros não.
+
+A ordem é sempre essa: primeiro autentica, depois autoriza. Um erro comum é checar só a
+primeira ("o usuário está logado") e esquecer a segunda ("mas ele tem permissão para **este**
+recurso?"). Boa parte das brechas de segurança mora exatamente nessa lacuna.
+
+:::tip[Vindo de POO]
+Se você já usou Spring Security, ASP.NET Identity ou Devise (no Rails), a separação é a mesma:
+o _authentication provider_ confirma a identidade e popula um "principal" ou "current user",
+enquanto regras de autorização (papéis, _policies_, anotações como `@PreAuthorize` ou
+`[Authorize(Roles = ...)]`) decidem o acesso.
+
+A diferença de filosofia em Elixir/Phoenix é que **não há um framework de segurança monolítico
+e cheio de mágica** por baixo. O fluxo é montado com **plugs** — funções explícitas que
+transformam a conexão — e o "usuário atual" é só um dado guardado na `conn`. Você vê e controla
+cada etapa, do mesmo jeito explícito que viu no Ecto e nos pipelines funcionais.
+:::
+
+## 📖 O problema do HTTP: lembrar quem é quem
+
+O HTTP é **stateless**: cada requisição chega "do zero", sem memória da anterior. Então, depois
+que o usuário faz login, como o servidor lembra dele na próxima página? Existem duas grandes
+respostas, e este módulo cobre as duas.
+
+- **Sessões com cookie** — após o login, o servidor guarda um identificador no **cookie** do
+  navegador. A cada requisição o cookie volta, e o servidor reconhece o usuário. É o caminho
+  natural para aplicações web que renderizam HTML (incluindo LiveView), e é o que o gerador
+  do Phoenix usa por padrão.
+- **Tokens** — em vez de uma sessão no servidor, o cliente recebe um **token** assinado (muitas
+  vezes um **JWT**) e o envia em cada requisição, normalmente no cabeçalho `Authorization`. É
+  o caminho típico para **APIs** consumidas por aplicativos móveis, SPAs e outros serviços, onde
+  não há um navegador guardando cookies.
+
+Nenhuma das duas é "a certa": elas resolvem cenários diferentes, e uma mesma aplicação pode
+usar as duas (sessão para o site, token para a API). Você vai entender os _trade-offs_ de cada
+uma nas lições dedicadas.
+
+## 📖 Login com terceiros: OAuth2 e OpenID Connect
+
+Pedir senha não é a única forma de autenticar. O botão "Entrar com o Google" que você vê em
+todo lugar usa um padrão chamado **OAuth2**, e a camada de identidade construída sobre ele é o
+**OpenID Connect (OIDC)**.
+
+A ideia é delegar a autenticação a um **provedor de identidade** confiável (Google, GitHub,
+Microsoft, Auth0, Keycloak...). Em vez de a sua aplicação guardar senhas, ela recebe do
+provedor a confirmação de que aquele usuário é legítimo — e, com OIDC, um **token de identidade**
+descrevendo quem ele é. Menos senhas para você proteger, e uma experiência de login que o
+usuário já conhece.
+
+:::note
+Uma confusão clássica que vamos desfazer no módulo: **OAuth2 é sobre autorização** (dar a um
+app acesso limitado a recursos), enquanto **OpenID Connect é a camada de autenticação** que
+roda em cima dele. Quando alguém diz "fiz login com OAuth", quase sempre o que está em jogo é,
+na verdade, OIDC. No ecossistema Elixir, bibliotecas como **Assent** e **Ueberauth** cuidam do
+trabalho pesado desses fluxos.
+:::
+
+## 📖 Três portas para proteger
+
+Uma aplicação Phoenix moderna costuma expor o acesso por mais de um caminho — e cada um se
+protege de um jeito ligeiramente diferente. Por isso o módulo dedica atenção aos três:
+
+- **REST (controllers)** — protegidos com **plugs** no _router_, que barram a requisição antes
+  de chegar ao controller se o usuário não estiver autenticado/autorizado.
+- **GraphQL (Absinthe)** — aqui a autenticação entra no **contexto** da resolução, e cada
+  campo pode checar permissões na hora de resolver.
+- **LiveView** — processos de longa duração precisam de cuidado extra: a verificação acontece
+  no `mount` (e em `on_mount` _hooks_), porque a conexão fica viva, recebendo eventos, depois
+  do carregamento inicial.
+
+A boa notícia é que tudo isso se apoia nas **mesmas** ideias de identidade e permissão — só
+muda **onde**, no ciclo de vida da requisição, você aplica a verificação.
+
+## 📖 Roteiro do módulo
+
+Vamos do conceito para a prática, e da prática para os casos mais avançados. Primeiro firmamos
+o vocabulário; depois deixamos o gerador do Phoenix montar uma base sólida; em seguida abrimos
+cada peça (sessões, plugs, tokens) para entender como funciona; e fechamos com login federado
+e a proteção de cada porta da aplicação.
+
+- **[Fundamentos de autenticação](./fundamentos-autenticacao)** — authN vs authZ, sessões,
+  tokens e o vocabulário que sustenta o módulo todo.
+- **[mix phx.gen.auth](./phx-gen-auth)** — gerando um sistema de cadastro e login completo,
+  com senhas seguras, e entendendo o código que ele cria.
+- **[Sessões e plugs](./sessoes-e-plugs)** — como o "usuário atual" é mantido na `conn` e como
+  os plugs barram ou liberam o acesso às rotas.
+- **[Tokens e JWT](./tokens-e-jwt)** — autenticando APIs sem sessão, com tokens assinados, e os
+  cuidados ao usar JWT.
+- **[OAuth2 e OIDC](./oauth2-oidc)** — login com provedores externos (Google, GitHub) usando
+  OpenID Connect e bibliotecas como Assent/Ueberauth.
+- **[Protegendo API, GraphQL e LiveView](./protegendo-api-graphql-liveview)** — aplicando
+  autenticação e autorização nas três portas de entrada.
+- **[Segurança web (hardening)](./hardening-web)** — rate limiting, CORS, headers/CSP,
+  mass-assignment e HTTPS.
+- **[Mini-projeto](./mini-projeto)** — juntando tudo numa aplicação com login, API protegida e
+  controle de acesso.
+
+## 📎 Resumo
+
+- **Autenticação** identifica **quem** é o usuário; **autorização** decide **o que** ele pode
+  fazer — são problemas diferentes e a ordem é sempre authN antes de authZ.
+- O HTTP é **stateless**; para lembrar o usuário entre requisições usamos **sessões com cookie**
+  (típico de web/LiveView) ou **tokens/JWT** (típico de APIs).
+- **OAuth2** trata de autorização e **OpenID Connect (OIDC)** é a camada de autenticação sobre
+  ele — a base do "Entrar com o Google" e do login federado.
+- Em Phoenix, a segurança é montada com **plugs** explícitos, e o "usuário atual" é só um dado
+  na `conn` — sem framework monolítico escondendo o fluxo.
+- Cada porta de entrada — **REST**, **GraphQL** e **LiveView** — se protege em um ponto diferente
+  do ciclo da requisição, mas com as mesmas ideias de identidade e permissão.
+
+## ➡️ Próximos passos
+
+Antes de gerar código ou plugar provedores externos, vamos firmar o vocabulário: o que
+exatamente é uma sessão, um token, um JWT, e como autenticação e autorização se encaixam no
+fluxo de uma requisição. Com essa base, todo o resto do módulo faz sentido.
+
+👉 [Fundamentos de autenticação](./fundamentos-autenticacao)

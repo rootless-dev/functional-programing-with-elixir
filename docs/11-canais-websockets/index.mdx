@@ -1,0 +1,103 @@
+---
+sidebar_position: 1
+title: "Canais & WebSockets"
+description: "Visão geral: comunicação bidirecional em tempo real com Sockets, Channels, PubSub e Presence."
+---
+
+# Canais & WebSockets
+
+Até agora, quase tudo o que fizemos no Phoenix seguiu o ritmo clássico da web: o cliente
+**pergunta** (faz uma requisição), o servidor **responde** e a conexão se encerra. Isso é
+ótimo para muita coisa, mas e quando o **servidor** precisa avisar o cliente de algo que
+acabou de acontecer — uma nova mensagem de chat, uma notificação, o placar de um jogo? É aí
+que entram os **Channels** do Phoenix, a abstração para comunicação **bidirecional** e em
+**tempo real** sobre **WebSockets**.
+
+## 🎯 O que você vai aprender
+
+- O que é um **WebSocket** e por que ele resolve um problema que requisições HTTP comuns
+  não resolvem bem.
+- O que são **Sockets** e **Channels** no Phoenix, e como eles organizam mensagens em
+  **tópicos**.
+- Como usar o **Phoenix.PubSub** para difundir mensagens entre processos e nós do cluster.
+- Como o **Presence** rastreia, de forma distribuída, **quem** está conectado a cada tópico.
+- Como falar com tudo isso a partir de um **cliente JavaScript** — com qualquer front-end.
+
+## 📖 Por que Channels?
+
+Uma requisição HTTP tradicional é como mandar uma carta: você envia, espera, recebe a
+resposta e o ciclo acaba. Para o servidor empurrar uma novidade, o cliente teria que ficar
+**perguntando sem parar** ("já chegou? já chegou?") — o famoso _polling_, que desperdiça
+banda e fica sempre atrasado.
+
+Um **WebSocket** é diferente: ele abre **uma** conexão e a mantém **viva**, como uma linha
+telefônica aberta. Pelos dois lados, a qualquer momento, mensagens podem ir e vir. Os
+**Channels** do Phoenix são a camada que organiza essa conversa em **tópicos** (por exemplo,
+`"sala:lobby"` ou `"notificacoes:user:42"`), de modo que cada cliente assine apenas o que lhe
+interessa e o servidor difunda eventos para todos os interessados de uma vez.
+
+E aqui o BEAM brilha: cada conexão é um **processo** leve. Um único servidor Phoenix segura
+**centenas de milhares** de conexões simultâneas sem suar — exatamente o tipo de carga que
+chat, notificações e jogos exigem.
+
+## 📖 Channels não é LiveView
+
+Você acabou de estudar **LiveView**, que também usa WebSockets por baixo dos panos. Então
+qual é a diferença?
+
+- **LiveView renderiza a UI por você.** Ele mantém o estado no servidor, calcula o HTML e
+  manda só o que mudou — você quase não escreve JavaScript. É a escolha natural quando o
+  Phoenix é dono da interface.
+- **Channels é um canal de mensagens, e só.** Ele transporta eventos nos dois sentidos e
+  **não** sabe nada sobre HTML. Você decide o que fazer com cada mensagem no front-end. Isso
+  o torna ideal para integrar com **qualquer** cliente: um SPA em React/Vue, um app mobile
+  nativo, uma extensão de navegador ou um jogo em Canvas.
+
+Em resumo: se o Phoenix desenha a tela, pense em **LiveView**; se você só precisa de um cano
+confiável de eventos em tempo real para um front-end que **já existe**, pense em **Channels**.
+
+:::tip[Vindo de POO]
+Se você já montou tempo real no mundo Spring ou Rails, provavelmente recorreu a STOMP sobre
+SockJS, ao Action Cable ou a uma biblioteca como Socket.IO — quase sempre com cuidado extra
+para escalar entre várias instâncias (um Redis no meio, configuração de _sticky sessions_ e
+afins). Nos Channels, a difusão entre nós já vem **embutida** via PubSub, e cada conexão é um
+processo isolado e barato em vez de uma _thread_ cara. O modelo de atores do BEAM faz o
+"tempo real distribuído" parecer quase trivial.
+:::
+
+## 📖 Roteiro do módulo
+
+Vamos construir esse conhecimento em camadas, da base até um mini-projeto que junta tudo:
+
+1. **[WebSockets e Sockets](./websockets-e-sockets)** — o transporte: o que é um WebSocket, o
+   que é o `Socket` no Phoenix e como ele autentica e roteia as conexões.
+2. **[Channels](./channels)** — a peça central: `join`, `handle_in`, `handle_info`, `push`,
+   `broadcast` e o conceito de **tópicos**.
+3. **[PubSub](./pubsub)** — como o `Phoenix.PubSub` difunde mensagens entre processos e entre
+   **nós** do cluster, sem você precisar de um broker externo.
+4. **[Presence](./presence)** — rastreamento distribuído de presença: saber, em tempo real,
+   **quem** está online em cada tópico.
+5. **[Cliente JS](./cliente-js)** — o outro lado da linha: conectar, entrar em tópicos e
+   trocar mensagens a partir do navegador com a biblioteca oficial do Phoenix.
+6. **[Mini-projeto](./mini-projeto)** — um **chat em tempo real** que costura Sockets,
+   Channels, PubSub, Presence e o cliente JavaScript em uma aplicação de verdade.
+
+## 📎 Resumo
+
+- **Channels** são a abstração do Phoenix para comunicação **bidirecional** em **tempo real**
+  sobre **WebSockets** — ideal para chat, notificações, jogos e qualquer cenário com muitos
+  clientes conectados ao mesmo tempo.
+- Diferente de uma requisição HTTP, um WebSocket mantém **uma conexão aberta** pela qual
+  mensagens fluem nos **dois sentidos** a qualquer instante.
+- **Channels não é LiveView**: LiveView **renderiza a UI**; Channels é um **canal de
+  mensagens** que serve a qualquer front-end (SPA, mobile, jogos).
+- O BEAM torna isso natural: cada conexão é um **processo leve**, e **PubSub** e **Presence**
+  já entregam difusão e rastreamento **distribuídos** de fábrica.
+
+## ➡️ Próximos passos
+
+Vamos começar pela fundação de tudo: entender o **transporte**. O que é, de fato, um
+WebSocket e como o Phoenix o representa com o `Socket` — a porta de entrada por onde toda
+conexão em tempo real passa.
+
+👉 [WebSockets e Sockets](./websockets-e-sockets)

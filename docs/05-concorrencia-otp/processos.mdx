@@ -1,0 +1,634 @@
+---
+sidebar_position: 2
+title: "Processos"
+description: "A unidade de concorrência da BEAM: spawn, send, receive, isolamento e a base do deixe quebrar."
+---
+
+# Processos
+
+Aqui começa, de verdade, a parte que torna o Elixir famoso: a concorrência. E a peça
+central de tudo é o **processo**. Cuidado com o nome: ele **não** é um processo do seu
+sistema operacional. É algo muito mais leve — e é a partir dele que a BEAM (a máquina
+virtual do Elixir) constrói sistemas que rodam milhões de tarefas ao mesmo tempo sem
+travar.
+
+## 🎯 O que você vai aprender
+
+- O que é um **processo da BEAM** e por que ele não é um processo (nem uma thread) do SO.
+- Como criar processos com **`spawn/1`** e descobrir o PID atual com **`self/0`**.
+- Como cada processo tem um **mailbox** e como **`send`** e **`receive`** trocam mensagens.
+- Por que processos são **isolados**: não compartilham memória, só trocam mensagens.
+- Como **`spawn_link`** e **`Process.monitor`** detectam falhas — a base do **"deixe quebrar"**.
+
+## 📖 O que é um processo da BEAM
+
+Um **processo da BEAM** é uma unidade de execução **independente e isolada**. Ele tem o seu
+próprio espaço de memória, é gerenciado pela máquina virtual (não pelo SO) e é
+**ridiculamente barato**: criar um custa microssegundos e ocupa pouquíssima memória. É
+comum um sistema Elixir ter **centenas de milhares** de processos vivos ao mesmo tempo.
+
+Compare com threads do SO, que são "pesadas" — você não cria um milhão delas. Em Elixir, um
+processo por conexão, um processo por usuário, um processo por tarefa é o **padrão normal**,
+não um exagero.
+
+Três propriedades definem um processo e valem a pena guardar desde já:
+
+1. Ele é **isolado**: não enxerga nem altera a memória de nenhum outro processo.
+2. Ele tem um **mailbox** (caixa de mensagens): a única forma de falar com ele é **enviar
+   mensagens**.
+3. Ele é identificado por um **PID** (_Process IDentifier_), algo como `#PID<0.94.0>`.
+
+## 📖 `self/0` e `spawn/1`: descobrir-se e criar processos
+
+Todo código Elixir **roda dentro de algum processo**. Mesmo o IEx é um processo. Para saber
+o PID do processo atual, use `self/0`:
+
+```elixir
+self()
+# => #PID<0.94.0>
+
+is_pid(self())
+# => true
+```
+
+Para **criar** um novo processo, use `spawn/1`, passando uma função de zero argumentos. O
+`spawn` executa essa função **em um processo separado** e devolve o **PID** do recém-criado
+imediatamente — sem esperar a função terminar:
+
+```elixir
+filho = spawn(fn -> IO.puts("oi do processo filho") end)
+# oi do processo filho
+filho
+# => #PID<0.97.0>
+```
+
+O processo filho roda **em paralelo** com quem o criou. Quando a função dele acaba, o
+processo **morre** (de forma normal). Podemos confirmar com `Process.alive?/1`:
+
+```elixir
+filho = spawn(fn -> :ok end)
+Process.sleep(50)          # dá tempo de o filho terminar
+Process.alive?(filho)
+# => false
+```
+
+Um processo vive **enquanto a função dele estiver rodando**. Terminou a função, terminou o
+processo. Para mantê-lo vivo, ele precisa ficar **esperando mensagens** — é o que veremos a
+seguir.
+
+## 📖 O mailbox: `send` e `receive`
+
+Como os processos são isolados, eles **não** se comunicam por variáveis compartilhadas. Eles
+trocam **mensagens**. Cada processo tem um **mailbox**: uma fila onde as mensagens recebidas
+ficam guardadas até serem lidas.
+
+- **`send(pid, mensagem)`** coloca `mensagem` no mailbox do processo `pid`. A mensagem pode
+  ser **qualquer termo** (um átomo, uma tupla, um map...). O `send` **não espera** nada: só
+  entrega e segue em frente.
+- **`receive`** retira do mailbox a **primeira** mensagem que casa com um dos **padrões** —
+  e aqui o pattern matching que você já estudou volta a brilhar.
+
+Veja um exemplo completo. Criamos um processo "servidor" que espera um `{:ping, remetente}`
+e responde `{:pong, ...}` de volta para quem perguntou:
+
+```elixir
+servidor =
+  spawn(fn ->
+    receive do
+      {:ping, remetente} ->
+        send(remetente, {:pong, self()})
+    end
+  end)
+
+# Mandamos um ping, dizendo QUEM somos (self()) para ele poder responder
+send(servidor, {:ping, self()})
+
+# Agora esperamos a resposta no NOSSO mailbox
+receive do
+  {:pong, de} -> IO.inspect(de, label: "recebi pong de")
+after
+  1000 -> IO.puts("timeout")
+end
+# recebi pong de: #PID<0.97.0>
+```
+
+Repare em dois detalhes essenciais:
+
+- O `receive` usa **padrões**, exatamente como `case`. A mensagem `{:ping, remetente}`
+  desestrutura a tupla e liga `remetente` ao PID que veio dentro dela.
+- Para o servidor **responder**, ele precisa saber para **quem** mandar. Por isso enviamos
+  `self()` dentro da mensagem: é o nosso "endereço de retorno". Sem ele, o servidor receberia
+  o ping mas **não teria como responder**.
+
+O `after` é uma cláusula opcional de **tempo limite** (em milissegundos): se nada casar
+dentro do prazo, ela é executada. Voltaremos a ela na seção de erros comuns.
+
+### Mantendo um processo vivo com recursão
+
+Um `receive` lê **uma** mensagem e termina. Para um processo que atende **várias** mensagens
+ao longo do tempo, usamos o truque mais importante de toda a concorrência em Elixir:
+**chamar a si mesmo de novo** (recursão) depois de tratar a mensagem.
+
+```elixir
+defmodule Eco do
+  def loop do
+    receive do
+      {:msg, remetente, texto} ->
+        send(remetente, {:eco, texto})
+        loop()                 # <- volta a esperar a PRÓXIMA mensagem
+    end
+  end
+end
+
+eco = spawn(&Eco.loop/0)
+
+send(eco, {:msg, self(), "ola"})
+send(eco, {:msg, self(), "mundo"})
+
+receive do {:eco, t} -> IO.inspect(t, label: "1") end
+receive do {:eco, t} -> IO.inspect(t, label: "2") end
+# 1: "ola"
+# 2: "mundo"
+
+Process.alive?(eco)
+# => true
+```
+
+Esse "loop recursivo em volta de um `receive`" é o **coração** de um servidor de longa
+duração. Guarde bem este padrão: na próxima lição veremos que ele é exatamente o que um
+**GenServer** faz por baixo dos panos, só que pronto e sem boilerplate.
+
+## 📖 Isolamento: o crash de um não derruba os outros
+
+A propriedade mais poderosa dos processos é o **isolamento**. Se um processo quebrar, ele
+morre **sozinho** — sem corromper memória de ninguém, sem deixar metade de uma estrutura
+escrita, sem derrubar quem o criou (a menos que você peça por isso explicitamente, com
+links, veremos já).
+
+```elixir
+pai = self()
+
+spawn(fn -> raise "boom" end)     # esse filho explode
+
+Process.sleep(100)
+IO.puts("pai ainda vivo: #{Process.alive?(pai)}")
+IO.puts("continuei normalmente")
+# 12:18:21.767 [error] Process #PID<0.97.0> raised an exception
+# ** (RuntimeError) boom
+#     ...
+# pai ainda vivo: true
+# continuei normalmente
+```
+
+O filho gerou um erro barulhento no log e **morreu**. Mas o pai **continuou** como se nada
+fosse. Cada processo é uma "ilha": a falha de um fica **contida** dentro dele.
+
+:::tip[Vindo de POO]
+Em Java, C# ou C++, threads **compartilham a mesma memória** do processo. Para duas threads
+mexerem no mesmo objeto sem se atrapalharem, você precisa de **locks**, `synchronized`,
+`mutex`, `volatile`... e ainda assim convive com o terror das **condições de corrida** (dois
+threads lendo/escrevendo a mesma variável "ao mesmo tempo") e dos **deadlocks** (dois locks
+esperando um pelo outro para sempre).
+
+Em Elixir, processos **não compartilham memória nenhuma**. A única forma de comunicação é
+**enviar mensagens**, e o mailbox é processado **uma mensagem por vez**. Como ninguém escreve
+na memória de ninguém, **condições de corrida sobre dados compartilhados simplesmente não
+existem** — não há dado compartilhado para corromper. Você troca a complexidade de locks pela
+simplicidade de mensagens.
+:::
+
+## 📖 Links: propagando a falha com `spawn_link`
+
+O isolamento é ótimo, mas às vezes você **quer** que processos relacionados "afundem juntos".
+Se um trabalhador essencial morre, talvez seu coordenador deva morrer também (para depois ser
+reiniciado limpo). Para isso existem os **links**.
+
+Um **link** é uma ligação **bidirecional** entre dois processos: se um morre de forma
+anormal, ele envia um **sinal de saída** (_exit signal_) que, por padrão, **derruba** o outro
+junto. Você cria um processo já linkado com **`spawn_link/1`**.
+
+Por padrão, o sinal mataria o processo atual também. Para **observar** o sinal em vez de
+morrer, ligamos a flag `:trap_exit`, que transforma o sinal em uma **mensagem comum** no
+mailbox:
+
+```elixir
+Process.flag(:trap_exit, true)
+
+spawn_link(fn -> exit(:boom) end)
+
+receive do
+  msg -> IO.inspect(msg, label: "recebi sinal de EXIT")
+after
+  1000 -> IO.puts("nada")
+end
+# recebi sinal de EXIT: {:EXIT, #PID<0.97.0>, :boom}
+```
+
+A mensagem `{:EXIT, pid, motivo}` diz **qual** processo morreu e **por quê**. Sem o
+`trap_exit`, esse mesmo sinal teria **derrubado** o processo atual em vez de virar mensagem.
+
+Links são a base de como árvores de supervisão funcionam: quando algo dá errado lá embaixo, o
+sinal sobe pelos links até alguém preparado para reagir.
+
+## 📖 Monitors: observar sem morrer junto
+
+E se você quiser apenas **saber** que um processo morreu, sem nenhum risco de ser derrubado
+por ele? Use um **monitor**. Diferente do link, o monitor é **unidirecional** (só você
+observa o outro) e **nunca** derruba você — ele apenas **avisa**.
+
+`Process.monitor(pid)` devolve uma **referência** (`ref`) e, quando o processo monitorado
+morre, você recebe uma mensagem `{:DOWN, ref, :process, pid, motivo}`:
+
+```elixir
+pid = spawn(fn -> Process.sleep(20) end)
+ref = Process.monitor(pid)
+
+receive do
+  {:DOWN, ^ref, :process, ^pid, motivo} ->
+    IO.inspect(motivo, label: "DOWN motivo")
+after
+  1000 -> IO.puts("sem DOWN")
+end
+# DOWN motivo: :normal
+```
+
+O `motivo` foi `:normal` porque o processo simplesmente terminou sua função. Se ele tivesse
+explodido, viria, por exemplo, um `{%RuntimeError{...}, ...}`. Repare no uso do **pin** `^ref`
+e `^pid`: queremos casar **exatamente** com a referência e o PID que estamos monitorando.
+
+A regra prática:
+
+- **Link** (`spawn_link`): "vivemos e morremos juntos" — propaga falha.
+- **Monitor** (`Process.monitor`): "me avise quando ele morrer" — só observa, não propaga.
+
+## 📖 Registrar um processo por nome: `Process.register/2`
+
+Até aqui, para falar com um processo precisávamos do seu **PID** — um valor que muda toda
+vez que o processo nasce e que é chato de carregar pelo código. Existe uma alternativa: dar
+ao processo um **nome** (um átomo) registrado na VM. Depois disso, qualquer um envia
+mensagens **pelo nome**, sem conhecer o PID.
+
+```elixir
+servidor = spawn(fn ->
+  receive do
+    {:ola, quem} -> send(quem, {:oi, "de volta"})
+  end
+end)
+
+# associa o átomo :meu_servidor ao PID
+Process.register(servidor, :meu_servidor)
+
+# agora dá para enviar pelo NOME, sem o PID na mão
+send(:meu_servidor, {:ola, self()})
+
+receive do
+  {:oi, msg} -> IO.inspect(msg, label: "resposta")
+end
+# resposta: "de volta"
+```
+
+Dois ajudantes andam junto com o registro:
+
+- **`Process.whereis(:nome)`** faz o caminho inverso: dado o nome, devolve o **PID** atual (ou
+  `nil` se ninguém estiver registrado sob aquele átomo).
+- **`Process.registered/0`** lista todos os nomes registrados na VM.
+
+```elixir
+Process.whereis(:meu_servidor)
+# => #PID<0.97.0>
+
+Process.whereis(:nao_existe)
+# => nil
+```
+
+O detalhe importante: o nome é **liberado quando o processo morre**. Se outro processo nascer
+e for registrado sob o mesmo átomo, `Process.whereis/1` passa a devolver o **novo** PID. É
+exatamente esse mecanismo que está por trás do `name: __MODULE__` que você vai usar no
+**Agent** e no **GenServer**, e do `Process.whereis(Contador)` que aparecerá nas lições de
+**Supervisor** e **Application** — lá o supervisor reinicia o processo e **reassocia** o nome
+ao novo PID, então o resto do código continua falando com `Contador` sem perceber a troca.
+
+:::tip[Vindo de POO]
+Registrar um processo por um átomo lembra um **registro global por nome** — algo como um JNDI,
+um _service registry_ ou um _singleton_ acessível por uma chave bem conhecida. A diferença é
+que aqui o "ponteiro" se **autolimpa**: quando o processo morre, o nome fica livre, então você
+nunca acaba com um nome apontando para um objeto morto.
+:::
+
+## 📖 A filosofia "deixe quebrar" (_let it crash_)
+
+Tudo isso leva a uma mudança de mentalidade que costuma chocar quem vem de POO. Em vez de
+encher cada função de `try/catch` para tratar **toda** falha possível, em Elixir você
+frequentemente **deixa o processo quebrar**.
+
+A ideia é: se um processo entrou num estado inesperado, a coisa **mais segura** é deixá-lo
+morrer e **reiniciá-lo limpo**, em vez de tentar consertar um estado que você nem entende
+direito. Como os processos são isolados e baratos, perder um e criar outro é trivial — e o
+estado novo, "do zero", costuma ser exatamente o que conserta o problema.
+
+Mas "deixe quebrar" só funciona se **alguém estiver observando** para reiniciar. É aí que
+entram links, monitors e, principalmente, os **Supervisores**, que automatizam esse ciclo
+"morreu → reinicia". Nesta lição você viu os **mecanismos** (link, monitor, sinais de exit);
+o **Supervisor** vai juntá-los numa estratégia pronta de tolerância a falhas — é assunto de
+uma lição mais à frente.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e vá digitando. O IEx é, ele próprio, um processo — então `self()` aqui
+devolve o PID **da sua sessão**.
+
+```elixir
+# 1. Quem sou eu?
+iex> self()
+#PID<0.110.0>
+
+# 2. Criar um processo que só imprime e morre
+iex> spawn(fn -> IO.puts("rodei!") end)
+rodei!
+#PID<0.113.0>
+
+# 3. Mandar uma mensagem para MIM MESMO e lê-la
+iex> send(self(), {:ola, 42})
+{:ola, 42}
+iex> receive do
+...>   {:ola, n} -> "recebi o número #{n}"
+...> end
+"recebi o número 42"
+
+# 4. O mailbox guarda mensagens que não casam; o `after` evita travar
+iex> send(self(), {:foo, 1})
+{:foo, 1}
+iex> receive do
+...>   {:bar, x} -> "casou bar: #{x}"
+...> after
+...>   300 -> "timeout: nada casou {:bar, x}"
+...> end
+"timeout: nada casou {:bar, x}"
+
+# 5. Espiar o próprio mailbox no IEx (mostra a {:foo, 1} ainda lá)
+iex> flush()
+{:foo, 1}
+:ok
+```
+
+No passo 4 a mensagem `{:foo, 1}` **não** casava com `{:bar, x}`, então o `receive` esperou e
+caiu no `after`. A mensagem **continuou** no mailbox — e foi por isso que o `flush()` (um
+ajudante exclusivo do IEx que esvazia e mostra o mailbox) ainda a encontrou no passo 5.
+
+## ⚠️ Erros comuns
+
+:::warning
+**`receive` sem `after` bloqueia para SEMPRE se nada casar.** Esse é o erro número um. Se
+nenhuma mensagem no mailbox combina com algum padrão, o processo fica **parado**, esperando,
+sem consumir CPU — mas também sem nunca prosseguir. Sintomas: "meu processo travou e não dá
+erro nenhum".
+
+```elixir
+# trava indefinidamente se nunca chegar {:nunca, _}
+receive do
+  {:nunca, _} -> :ok
+end
+```
+
+Soluções: garanta que **alguém realmente envia** a mensagem esperada, **e/ou** adicione um
+`after` com tempo limite para o processo não ficar refém de uma mensagem que pode nunca vir.
+:::
+
+:::warning
+**Mensagens que nunca casam se acumulam no mailbox — um vazamento silencioso.** O `receive`
+não descarta o que não casa: a mensagem **continua na fila** (foi por isso que o `flush()` lá
+em cima ainda encontrou a `{:foo, 1}`). Se o seu processo recebe, de tempos em tempos,
+mensagens que **nenhuma** cláusula trata, elas vão se **empilhando para sempre**. O resultado
+é duplo e desagradável: o uso de memória **cresce sem parar** e cada `receive` fica mais
+lento, porque a VM precisa **varrer a fila inteira** procurando algo que case (isso é o
+chamado _selective receive_).
+
+Diferente de uma fila de POO que **descarta** o que não interessa, aqui ninguém joga fora por
+você. A boa prática é ter uma cláusula **catch-all** que consome (e, em geral, ignora ou
+loga) o inesperado:
+
+```elixir
+receive do
+  {:esperado, dado} -> trata(dado)
+  outra -> IO.inspect(outra, label: "mensagem inesperada (descartada)")
+end
+```
+
+No mundo da OTP, esse catch-all é o `handle_info/2` do GenServer (próximas lições): vale ter
+sempre uma cláusula final `def handle_info(_msg, estado), do: {:noreply, estado}` para drenar
+mensagens cruas que você não previu, em vez de deixá-las entupir o mailbox.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o PID de resposta.** Se o processo que recebe precisa **responder**, quem envia
+  tem que mandar o próprio `self()` **dentro** da mensagem. Sem esse "endereço de retorno", o
+  receptor lê a mensagem mas **não tem para quem** mandar a resposta. Padrão idiomático:
+  `send(servidor, {:pedido, self(), dados})`.
+- **Confundir o `self()` de cada lado.** Dentro da função passada ao `spawn`, `self()` é o PID
+  **do filho**, não o seu. Se você precisa do PID do pai lá dentro, **capture-o numa variável
+  antes** do `spawn` (ex.: `pai = self()`) e use a variável.
+- **Achar que `send` espera resposta.** `send` é **fogo e esqueça**: ele entrega a mensagem e
+  retorna na hora. Se você quer uma resposta, precisa de um `receive` separado depois.
+- **Esperar ordem entre processos diferentes.** Mensagens **de um mesmo remetente** chegam na
+  ordem em que foram enviadas, mas mensagens **de remetentes diferentes** podem se intercalar
+  de qualquer jeito. Não conte com uma ordem global.
+
+## ✏️ Exercícios
+
+Tente cada um em um arquivo `.exs` (rode com `elixir nome.exs`) ou no IEx **antes** de abrir
+a solução.
+
+**1. 🟢** Use `spawn/1` para criar um processo que imprime `"Trabalho concluído!"`. Em
+seguida, espere um pouco com `Process.sleep(50)` e verifique com `Process.alive?/1` que ele
+**já morreu** (deve devolver `false`).
+
+**2. 🟢** Mande uma mensagem `{:soma, 3, 4}` para **você mesmo** com `send(self(), ...)` e use
+um `receive` que case com `{:soma, a, b}` e devolva a soma dos dois números.
+
+**3. 🟡** Crie um processo "calculadora" que receba `{:somar, a, b, remetente}`, calcule
+`a + b` e envie o resultado de volta como `{:resultado, valor}` para o `remetente`. No
+processo principal, peça `5 + 7` e imprima o resultado recebido. Não esqueça do **PID de
+resposta**.
+
+**4. 🟡** Escreva um processo "contador" que mantenha um número em um **loop recursivo**. Ele
+deve aceitar duas mensagens: `{:incrementar}` (aumenta o número em 1) e `{:valor, remetente}`
+(envia o valor atual de volta). Mande dois `:incrementar` e depois consulte o valor — deve
+ser `2`. Dica: passe o número atual como argumento da função de loop, ex.: `loop(n)`.
+
+**5. 🔴** Crie um processo com `spawn` (sem link) que **explode** com `raise "falhei"`. Use
+`Process.monitor/1` para detectar a morte dele e imprima o `motivo` recebido na mensagem
+`{:DOWN, ...}`. Depois, mostre que o processo **principal continua vivo** (`Process.alive?`
+do seu próprio `self()` deve ser `true`). Explique em uma frase por que ele não foi derrubado
+junto.
+
+**6. 🟡** Crie um processo "eco" com `spawn` e **registre-o** sob o nome `:eco` com
+`Process.register/2`. Mande uma mensagem **pelo nome** (`send(:eco, ...)`) embutindo o seu
+`self()`, e confirme a resposta. Em seguida, use `Process.whereis(:eco)` para descobrir o PID
+associado ao nome.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+pid = spawn(fn -> IO.puts("Trabalho concluído!") end)
+Process.sleep(50)
+Process.alive?(pid)
+# Trabalho concluído!
+# => false
+```
+
+O processo terminou a função e morreu de forma normal; por isso `Process.alive?` devolve
+`false`.
+
+**2.**
+
+```elixir
+send(self(), {:soma, 3, 4})
+
+receive do
+  {:soma, a, b} -> a + b
+end
+# => 7
+```
+
+A mensagem foi parar no nosso próprio mailbox e o `receive` a desestruturou com pattern
+matching.
+
+**3.**
+
+```elixir
+calculadora =
+  spawn(fn ->
+    receive do
+      {:somar, a, b, remetente} ->
+        send(remetente, {:resultado, a + b})
+    end
+  end)
+
+send(calculadora, {:somar, 5, 7, self()})
+
+receive do
+  {:resultado, valor} -> IO.inspect(valor, label: "resultado")
+end
+# resultado: 12
+```
+
+O segredo é mandar `self()` dentro do `{:somar, ...}` para a calculadora saber **para quem**
+responder.
+
+**4.**
+
+```elixir
+defmodule Contador do
+  def loop(n) do
+    receive do
+      {:incrementar} ->
+        loop(n + 1)
+
+      {:valor, remetente} ->
+        send(remetente, {:valor_atual, n})
+        loop(n)
+    end
+  end
+end
+
+contador = spawn(fn -> Contador.loop(0) end)
+
+send(contador, {:incrementar})
+send(contador, {:incrementar})
+send(contador, {:valor, self()})
+
+receive do
+  {:valor_atual, n} -> IO.inspect(n, label: "valor")
+end
+# valor: 2
+```
+
+O estado (`n`) "vive" como argumento da recursão: cada mensagem trata e chama `loop/1` de
+novo com o número atualizado. Essa é, em essência, a ideia de **estado em um processo** — o
+tema exato da próxima lição.
+
+**5.**
+
+```elixir
+eu = self()
+
+pid = spawn(fn -> raise "falhei" end)
+ref = Process.monitor(pid)
+
+receive do
+  {:DOWN, ^ref, :process, ^pid, motivo} ->
+    IO.inspect(motivo, label: "DOWN motivo")
+after
+  1000 -> IO.puts("sem DOWN")
+end
+
+IO.inspect(Process.alive?(eu), label: "principal vivo")
+# (log de erro do processo que explodiu)
+# DOWN motivo: {%RuntimeError{message: "falhei"}, [...]}
+# principal vivo: true
+```
+
+O processo principal não foi derrubado porque um **monitor é unidirecional**: ele apenas
+**observa** o outro e recebe um `:DOWN`, sem propagar a falha (diferente de um **link**, que
+afundaria os dois juntos).
+
+**6.**
+
+```elixir
+eco =
+  spawn(fn ->
+    receive do
+      {:eco, quem, texto} -> send(quem, {:eco_resposta, texto})
+    end
+  end)
+
+Process.register(eco, :eco)
+
+send(:eco, {:eco, self(), "ola"})   # enviado pelo NOME, não pelo PID
+
+receive do
+  {:eco_resposta, texto} -> IO.inspect(texto, label: "eco")
+end
+# eco: "ola"
+
+Process.whereis(:eco)
+# => #PID<0.97.0>  (o mesmo PID do `eco`, enquanto ele estiver vivo)
+```
+
+Depois de `Process.register(eco, :eco)`, o átomo `:eco` vira um "apelido" para aquele PID:
+`send(:eco, ...)` entrega a mensagem ao processo certo e `Process.whereis(:eco)` recupera o
+PID. Esse é, em miniatura, o mecanismo que o `name:` do GenServer automatiza.
+
+</details>
+
+## 📎 Resumo
+
+- Um **processo da BEAM** é leve, isolado e gerenciado pela VM — **não** é uma thread nem um
+  processo do SO. Criar centenas de milhares deles é normal.
+- **`spawn/1`** cria um processo e devolve seu **PID**; **`self/0`** dá o PID do processo
+  atual; **`Process.alive?/1`** diz se ele ainda vive.
+- Processos **não compartilham memória**: comunicam-se por **mensagens** num **mailbox**, com
+  **`send`** (fogo e esqueça) e **`receive`** (lê por **pattern matching**).
+- Um processo de longa duração se mantém vivo com um **loop recursivo** em volta do `receive`
+  — a semente do GenServer.
+- **`spawn_link`** cria um **link** (falha **propaga**, bidirecional); **`Process.monitor`**
+  cria um **monitor** (só **observa**, unidirecional, com mensagem `{:DOWN, ...}`).
+- **`Process.register(pid, :nome)`** dá um **nome** (átomo) a um processo, para enviar por ele
+  (`send(:nome, msg)`) e descobrir o PID com **`Process.whereis(:nome)`** — a base do `name:`
+  que o Agent/GenServer usam.
+- Mensagens que **não casam** ficam no mailbox para sempre (vazamento e lentidão): tenha uma
+  cláusula **catch-all** para drená-las (no GenServer, um `handle_info/2` final).
+- O isolamento sustenta a filosofia **"deixe quebrar"**: deixe um processo morrer e
+  reinicie-o limpo, em vez de tratar toda falha na mão — com supervisão por trás.
+
+## ➡️ Próximos passos
+
+Você já viu, no exercício do contador, que um processo pode **guardar estado** se carregá-lo
+como argumento do seu loop recursivo. Na próxima lição vamos transformar esse truque em um
+padrão completo: como modelar **estado mutável de forma segura** usando processos.
+
+👉 [Estado com processos](./estado-com-processos)

@@ -1,0 +1,116 @@
+---
+sidebar_position: 1
+title: "Mix & ecossistema"
+description: "Visão geral: estrutura de projeto, dependências com Hex, configuração por ambiente, documentação e tarefas."
+---
+
+# Mix & ecossistema
+
+Até aqui você aprendeu a **linguagem**: pattern matching, funções, estruturas de dados,
+processos e OTP. Agora vamos dar um passo para fora do código e olhar para o **ferramental**
+que existe ao redor dele — o que transforma um punhado de arquivos `.ex` soltos em um
+**projeto** de verdade, com dependências, configuração, documentação e tarefas automatizadas.
+
+Esse ferramental é tão parte do dia a dia quanto a própria sintaxe. Quando você for trabalhar
+em Elixir profissionalmente, é com essas ferramentas que vai conviver o tempo todo: criar o
+projeto, adicionar bibliotecas, separar configuração de desenvolvimento da de produção, gerar
+documentação e empacotar tudo. Este módulo é o seu "kit de sobrevivência" prático.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Mix**, a ferramenta de _build_ oficial do Elixir, e como ele organiza um
+  projeto do início ao fim.
+- Como o **Hex**, o gerenciador de pacotes, traz **bibliotecas de terceiros** para o seu
+  projeto — e como funciona o controle de versões com o arquivo de _lock_.
+- Como separar **configuração por ambiente** (desenvolvimento, teste e produção) sem
+  espalhar `if` pelo código.
+- Como gerar **documentação navegável** automaticamente a partir dos seus comentários, com o
+  **ExDoc**.
+- Como escrever suas próprias **tarefas Mix** e empacotar um programa de linha de comando com
+  **escript**.
+- Como **medir desempenho** com `:timer.tc/1` e a biblioteca **Benchee**, para decidir
+  otimizações com dados em vez de palpites.
+
+## 📖 O Mix é o centro de tudo
+
+Em quase toda linguagem moderna existe uma ferramenta que cuida do "redor" do código:
+compilar, baixar dependências, rodar testes, empacotar. No mundo JavaScript isso se espalha
+entre `npm`, `webpack` e companhia; em Java, é o Maven ou o Gradle; em Rust, o Cargo. No
+Elixir, **uma única ferramenta** faz tudo isso: o **Mix**.
+
+O Mix vem junto com o Elixir — você não instala nada à parte. É ele que cria o esqueleto de
+um projeto, compila o código, gerencia dependências (conversando com o Hex por baixo),
+executa os testes, roda tarefas e muito mais. Praticamente todo comando que você digita para
+"operar" um projeto Elixir começa com `mix`.
+
+:::tip[Vindo de POO]
+Se você vem de Java, pense no Mix como o **Maven/Gradle** do Elixir; se vem de C#, como o
+**dotnet CLI**; de Node, como o **npm/pnpm**. A diferença é que o Mix é **único e oficial** —
+não há uma guerra de ferramentas concorrentes nem dezenas de plugins obrigatórios para tarefas
+básicas. Isso deixa a experiência muito mais consistente: qualquer projeto Elixir que você
+abrir vai usar os mesmos comandos (`mix deps.get`, `mix test`, `mix compile`).
+:::
+
+## 📖 As peças do ecossistema
+
+Vale ter um mapa mental de como as ferramentas se encaixam antes de mergulhar em cada uma.
+
+O **Mix** é o maestro: ele lê um arquivo central, o `mix.exs`, que descreve o seu projeto. A
+partir desse arquivo, o Mix sabe quais **dependências** buscar — e para isso conversa com o
+**Hex**, o repositório público de pacotes Elixir e Erlang. As versões exatas de cada
+dependência ficam travadas em um arquivo de _lock_, garantindo que todos na equipe usem
+exatamente os mesmos pacotes.
+
+A **configuração** entra para ajustar o comportamento do sistema conforme o **ambiente** em
+que ele roda: você não quer o mesmo banco de dados em desenvolvimento e em produção, por
+exemplo. A **documentação** é gerada pelo **ExDoc** a partir dos seus `@moduledoc` e `@doc`,
+virando um site HTML navegável. E as **tarefas Mix** permitem automatizar trabalhos repetitivos,
+enquanto o **escript** empacota seu projeto num executável de linha de comando.
+
+## 📖 Roteiro do módulo
+
+Siga as lições nesta ordem — cada uma se apoia na anterior e vai construindo o seu domínio do
+ferramental:
+
+- **[Estrutura de um projeto](./estrutura-projeto)** — como o Mix monta o esqueleto de um
+  projeto, o que faz cada pasta e arquivo (`mix.exs`, `lib/`, `test/`, `config/`) e como rodar
+  os comandos do dia a dia.
+- **[Dependências com Hex](./dependencias-hex)** — como declarar bibliotecas no `mix.exs`,
+  buscá-las com `mix deps.get`, entender o arquivo de _lock_ e ler o versionamento semântico.
+- **[Configuração por ambiente](./config-ambientes)** — como separar os ajustes de
+  desenvolvimento, teste e produção, e por que configuração de tempo de execução é diferente
+  de configuração de compilação.
+- **[Documentação com ExDoc](./documentacao-exdoc)** — como escrever `@moduledoc` e `@doc` e
+  gerar um site de documentação profissional a partir deles.
+- **[Tarefas Mix e escript](./tarefas-mix-e-escript)** — como criar suas próprias tarefas
+  `mix` e empacotar o projeto num executável de linha de comando.
+- **[Medindo desempenho](./benchmark)** — como cronometrar funções e usar o **Benchee** para
+  comparar implementações com números confiáveis, em vez de adivinhar.
+- **[Mini-projeto](./mini-projeto)** — você junta tudo num projeto completo, com dependências,
+  configuração e documentação, do zero ao empacotamento.
+
+## 📖 Como aproveitar
+
+Diferente dos módulos anteriores, aqui boa parte do aprendizado é **fazer**: criar projetos
+de verdade, rodar comandos no terminal e ver o resultado. Tenha um terminal aberto enquanto
+lê e digite os comandos junto — o ferramental só "gruda" na memória depois que você o usa
+algumas vezes. Não tem problema bagunçar: crie projetos descartáveis para experimentar à
+vontade.
+
+## 📌 Resumo
+
+- O **Mix** é a ferramenta de _build_ oficial e única do Elixir: cria projetos, compila,
+  testa, roda tarefas e gerencia dependências.
+- O **Hex** é o gerenciador de pacotes que traz bibliotecas de terceiros, com versões travadas
+  por um arquivo de _lock_.
+- A **configuração por ambiente** separa os ajustes de desenvolvimento, teste e produção sem
+  poluir o código.
+- O **ExDoc** gera documentação navegável a partir dos seus comentários de código.
+- Você pode estender o Mix com **tarefas próprias** e empacotar um executável com **escript**.
+
+## ➡️ Próximos passos
+
+Vamos começar pelo começo de qualquer projeto: o esqueleto que o Mix gera para você. Você vai
+entender o papel de cada arquivo e pasta e aprender os comandos que vai repetir todos os dias.
+
+👉 [Estrutura de um projeto](./estrutura-projeto)

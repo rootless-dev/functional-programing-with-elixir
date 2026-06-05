@@ -1,0 +1,619 @@
+---
+sidebar_position: 3
+title: "Jobs com Oban"
+description: "Trabalho assíncrono robusto e persistente usando o Postgres como fila, com retries e agendamento."
+---
+
+# Jobs com Oban
+
+Quase toda aplicação web precisa, em algum momento, fazer trabalho **fora** do ciclo
+requisição/resposta: enviar um e-mail de boas-vindas, gerar um relatório pesado, chamar uma
+API de terceiros, processar um upload. Você **não** quer fazer isso enquanto o usuário espera
+o navegador carregar. A solução é uma **fila de jobs em background**, e no ecossistema Elixir
+a biblioteca mais usada para isso é o **Oban**.
+
+O detalhe que torna o Oban especial: ele usa o **próprio Postgres** como fila. Não há um
+broker separado para instalar e manter — os jobs são **linhas numa tabela**. Isso traz uma
+garantia poderosa: se o servidor reiniciar (deploy, crash, falta de energia), os jobs
+**continuam lá**, persistidos no banco, e voltam a ser processados. Nada se perde.
+
+## 🎯 O que você vai aprender
+
+- Por que rodar trabalho **em background** com uma fila **persistente** em vez de uma `Task`
+  solta.
+- Como **instalar e configurar** o Oban: dependência, filas, migration e supervisão.
+- Como definir um **Worker** com `use Oban.Worker` e o callback `perform/1`.
+- Como **enfileirar** jobs com `MeuWorker.new(...) |> Oban.insert()`.
+- **Retries** automáticos, `max_attempts`, **prioridades** e **agendamento** (`scheduled_at`
+  e cron).
+- Como evitar jobs duplicados com **unique jobs** e observar tudo no **Oban Web**.
+
+## 📖 Por que não usar só uma `Task`?
+
+Em Elixir, a forma mais simples de fazer algo "em paralelo" é uma `Task`:
+
+```elixir
+Task.start(fn -> EnviadorDeEmail.boas_vindas(usuario) end)
+```
+
+Isso funciona para coisas triviais, mas tem um problema sério: a `Task` vive **só na
+memória do nó**. Se o servidor reiniciar no meio do envio, o job **evapora** — ninguém
+nunca saberá que aquele e-mail não foi enviado. Não há retry, não há histórico, não há
+visibilidade. Para qualquer trabalho que **importa**, isso é inaceitável.
+
+O Oban resolve cada um desses pontos:
+
+- **Persistência**: o job é gravado no Postgres antes de rodar. Reiniciou? Ele continua na
+  fila.
+- **Retries**: se o job falhar, o Oban tenta de novo, com _backoff_ exponencial.
+- **Histórico**: você vê jobs concluídos, falhos e na fila — direto no banco ou no dashboard.
+- **Controle**: filas separadas, limites de concorrência, prioridades, agendamento.
+
+:::tip[Vindo de POO]
+Se você vem de Ruby, o Oban é o equivalente direto do **Sidekiq** — com a diferença de que o
+Sidekiq usa Redis e o Oban usa Postgres. No mundo .NET, é o papel do **Hangfire** (que
+também persiste jobs num banco SQL) ou do **Quartz.NET** para agendamento. No Java, pense em
+**Quartz** ou em filas sobre **JMS/RabbitMQ**.
+
+A vantagem do Oban frente a muitos desses é não precisar de uma peça de infraestrutura nova:
+se você já tem Postgres (e numa app Phoenix você quase sempre tem), já tem onde guardar sua
+fila. Um componente a menos para operar em produção.
+:::
+
+## 📖 Na prática: instalando o Oban
+
+### 1. Adicione a dependência
+
+No `mix.exs`, acrescente o Oban à lista de dependências:
+
+```elixir
+defp deps do
+  [
+    # ... outras deps
+    {:oban, "~> 2.19"}
+  ]
+end
+```
+
+E rode:
+
+```bash
+mix deps.get
+```
+
+### 2. Gere a migration
+
+O Oban precisa de tabelas no Postgres (`oban_jobs` e companhia). Ele já traz uma migration
+pronta — você só cria um arquivo que chama a versão atual do schema:
+
+```bash
+mix ecto.gen.migration add_oban_jobs_table
+```
+
+Edite a migration gerada para delegar ao Oban:
+
+```elixir
+defmodule MinhaApp.Repo.Migrations.AddObanJobsTable do
+  use Ecto.Migration
+
+  def up, do: Oban.Migration.up(version: 12)
+
+  def down, do: Oban.Migration.down(version: 1)
+end
+```
+
+Aqui pedimos a versão `12` do schema (a mais recente do Oban 2.19). O `down` desce até a
+versão `1`, removendo tudo. Aplique com:
+
+```bash
+mix ecto.migrate
+```
+
+### 3. Configure as filas
+
+No `config/config.exs`, declare o `Repo` que o Oban vai usar e as **filas** com seus limites
+de concorrência:
+
+```elixir
+config :minha_app, Oban,
+  repo: MinhaApp.Repo,
+  queues: [
+    default: 10,
+    emails: 20,
+    relatorios: 2
+  ]
+```
+
+Cada chave é o **nome de uma fila** e o número é quantos jobs daquela fila podem rodar **em
+paralelo**. Aqui `emails` processa até 20 de uma vez, mas `relatorios` (que é pesado) fica
+limitado a 2 — assim relatórios não esgotam o banco nem a CPU.
+
+:::warning[Concorrência x `pool_size` do Repo]
+Cuidado ao somar os limites das filas. Cada job que toca o banco **pega uma conexão** do pool
+do Ecto (o `DBConnection`), e esse pool tem um tamanho fixo — `pool_size` na config do `Repo`,
+**10 por padrão**. Se a soma das suas filas (`default: 10` + `emails: 20` + `relatorios: 2` =
+32) puder rodar mais jobs ao mesmo tempo do que há conexões, os jobs excedentes ficam
+**esperando** uma conexão livre e podem estourar com **timeout de checkout** (`DBConnection.ConnectionError`).
+A regra prática: dimensione a concorrência total das filas **junto** com o `pool_size`. Se vai
+rodar muitos jobs concorrentes que escrevem no banco, **aumente o `pool_size`** na mesma
+proporção — ou baixe os limites das filas.
+:::
+
+:::note
+Para os testes, é comum desligar o processamento em `config/test.exs` com `config :minha_app,
+Oban, testing: :inline` (executa o job na hora, no mesmo processo) ou `:manual` (você dispara
+manualmente). Assim os testes não dependem de filas rodando em background.
+:::
+
+### 4. Coloque o Oban na árvore de supervisão
+
+Por fim, adicione o Oban à árvore de supervisão da sua aplicação, em
+`lib/minha_app/application.ex`:
+
+```elixir
+defmodule MinhaApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      MinhaApp.Repo,
+      # ... outros filhos (Endpoint, PubSub, etc.)
+      {Oban, Application.fetch_env!(:minha_app, Oban)}
+    ]
+
+    opts = [strategy: :one_for_one, name: MinhaApp.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+A partir daqui, o Oban é um processo **supervisionado** como qualquer outro: ele inicia com a
+app, é reiniciado se cair e fica observando o Postgres em busca de jobs para executar.
+
+## 📖 Definindo um Worker
+
+Um **Worker** é o módulo que sabe **o que fazer** com um job. Você usa `use Oban.Worker` e
+implementa o callback `perform/1`, que recebe um `%Oban.Job{}`. Os dados que você enfileirou
+ficam no campo `args`:
+
+```elixir
+defmodule MinhaApp.Workers.EmailBoasVindas do
+  use Oban.Worker, queue: :emails, max_attempts: 5
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"usuario_id" => usuario_id}}) do
+    usuario = MinhaApp.Contas.get_usuario!(usuario_id)
+    MinhaApp.Mailer.enviar_boas_vindas(usuario)
+    :ok
+  end
+end
+```
+
+Três pontos importantes:
+
+- **`queue: :emails`** liga este worker à fila `emails` que configuramos. **`max_attempts:
+  5`** diz que, se falhar, o Oban tentará até 5 vezes antes de marcar o job como _descartado_.
+- O `perform/1` usa **pattern matching** direto na cabeça da função para extrair os `args`.
+  Note as chaves entre **aspas**: os args são serializados para JSON, então as chaves
+  voltam como **strings**, não átomos. Falaremos disso nos erros comuns.
+- O **valor de retorno importa**. Devolver `:ok` (ou uma tupla `{:ok, _}`) marca o job como
+  concluído. Devolver uma tupla de erro `{:error, motivo}` marca como falho e agenda um retry.
+  Se a função lançar uma exceção, o Oban também trata como falha e tenta de novo.
+
+:::note[Quem serializa os args para JSON?]
+Os `args` viram **JSON** para serem gravados na coluna do Postgres — é daí que vem a regra das
+chaves **string**. Quem faz essa (de)serialização é um **encoder JSON configurável** do Oban.
+Por padrão ele usa o **Jason**, a biblioteca de JSON mais comum no ecossistema, que você
+declara nas deps com `{:jason, "~> 1.4"}` (um app Phoenix novo já a traz). No Elixir recente
+(1.18+) existe também o módulo **`JSON` nativo** da linguagem, que pode ser usado como
+alternativa via a opção de config do encoder. Para a maioria dos projetos, o padrão Jason já
+está pronto — basta saber **de onde** vem esse JSON que aparece nos exemplos.
+:::
+
+:::tip[Vindo de POO]
+No Sidekiq você escreveria uma classe com `include Sidekiq::Job` e um método `perform`. No
+Hangfire, um método comum decorado com atributos. O `use Oban.Worker` é o equivalente: ele
+**injeta** o comportamento necessário no seu módulo (gera a função `new/2`, registra o
+worker, configura a fila). A diferença filosófica é que aqui o "objeto job" é só um **mapa de
+dados** (`args`) — não há estado de instância nem dependências escondidas dentro do objeto.
+:::
+
+## 📖 Enfileirando jobs
+
+Para colocar um job na fila, você cria um _changeset_ com `new/1` e o insere com
+`Oban.insert/1`:
+
+```elixir
+%{usuario_id: usuario.id}
+|> MinhaApp.Workers.EmailBoasVindas.new()
+|> Oban.insert()
+# => {:ok, %Oban.Job{id: 123, state: "available", ...}}
+```
+
+O `new/1` recebe os **args** (o mapa que chegará no `perform/1`) e produz um changeset do
+Ecto. O `Oban.insert/1` grava esse job no Postgres e devolve uma tupla de sucesso `{:ok, job}`
+ou uma de erro `{:error, changeset}`. A partir desse insert, o job está **persistido**: mesmo
+que o servidor caia no microssegundo seguinte, ele será processado quando a app voltar.
+
+Como `Oban.insert/1` é só um insert no banco, ele participa de **transações Ecto**. Isso é
+ouro: você pode criar um registro e enfileirar o job que depende dele **na mesma transação**,
+de forma que ou os dois acontecem, ou nenhum:
+
+```elixir
+Ecto.Multi.new()
+|> Ecto.Multi.insert(:usuario, Usuario.changeset(%Usuario{}, params))
+|> Oban.insert(:email, fn %{usuario: usuario} ->
+  MinhaApp.Workers.EmailBoasVindas.new(%{usuario_id: usuario.id})
+end)
+|> MinhaApp.Repo.transaction()
+```
+
+Se a criação do usuário der erro, o job de e-mail **não** é enfileirado. Sem fila externa,
+isso seria muito mais difícil de garantir.
+
+## 📖 Retries, max_attempts e prioridades
+
+Quando um `perform/1` devolve `{:error, _}` ou lança uma exceção, o Oban **não desiste**: ele
+reagenda o job com _backoff_ exponencial (a espera entre tentativas cresce a cada falha). O
+job só é considerado **descartado** (`discarded`) depois de esgotar o `max_attempts`.
+
+Você pode controlar quanto tempo esperar entre tentativas sobrescrevendo o callback
+`backoff/1`:
+
+```elixir
+defmodule MinhaApp.Workers.ChamadaApi do
+  use Oban.Worker, queue: :default, max_attempts: 10
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"url" => url}}) do
+    case MinhaApp.HttpClient.get(url) do
+      {:ok, _resposta} -> :ok
+      {:error, motivo} -> {:error, motivo}
+    end
+  end
+
+  # backoff customizado: espera = 30s * número da tentativa
+  @impl Oban.Worker
+  def backoff(%Oban.Job{attempt: attempt}) do
+    30 * attempt
+  end
+end
+```
+
+### Prioridade
+
+Dentro de uma mesma fila, jobs têm **prioridade** de `0` (mais alta) a `9` (mais baixa). O
+padrão é `0`. Para empurrar um job para o fim da fila, baixe a prioridade no `new/1`:
+
+```elixir
+%{relatorio_id: id}
+|> MinhaApp.Workers.GerarRelatorio.new(priority: 3)
+|> Oban.insert()
+```
+
+Jobs com prioridade `0` são pegos antes dos de prioridade `3`, mesmo que tenham entrado
+depois.
+
+## 📖 Agendamento: rodar mais tarde e cron
+
+Nem todo job deve rodar **agora**. O Oban tem duas formas de adiar trabalho.
+
+### Agendar para um instante específico
+
+Use `schedule_in` (segundos no futuro) ou `scheduled_at` (um `DateTime`):
+
+```elixir
+# Daqui a 1 hora
+%{usuario_id: id}
+|> MinhaApp.Workers.LembreteCarrinho.new(schedule_in: 3600)
+|> Oban.insert()
+
+# Daqui a 24 horas
+amanha = DateTime.add(DateTime.utc_now(), 1, :day)
+
+%{usuario_id: id}
+|> MinhaApp.Workers.Newsletter.new(scheduled_at: amanha)
+|> Oban.insert()
+```
+
+O job fica no estado `scheduled` no banco e só se torna `available` (pronto para execução)
+quando a hora chega.
+
+### Tarefas recorrentes com o plugin Cron
+
+Para jobs que rodam **periodicamente** (todo dia à meia-noite, a cada 15 minutos), use o
+plugin `Oban.Plugins.Cron`. Ele lê uma lista de pares **expressão cron + worker** na config:
+
+```elixir
+config :minha_app, Oban,
+  repo: MinhaApp.Repo,
+  queues: [default: 10, emails: 20, relatorios: 2],
+  plugins: [
+    {Oban.Plugins.Cron,
+     crontab: [
+       {"0 0 * * *", MinhaApp.Workers.LimpezaDiaria},
+       {"*/15 * * * *", MinhaApp.Workers.SincronizarEstoque},
+       {"0 9 * * 1", MinhaApp.Workers.RelatorioSemanal, args: %{tipo: "completo"}}
+     ]}
+  ]
+```
+
+A sintaxe é a do cron clássico do Unix. O exemplo acima roda a limpeza **todo dia à
+meia-noite**, sincroniza estoque **a cada 15 minutos** e dispara o relatório **toda
+segunda-feira às 9h** já com `args` definidos. O Oban garante o enfileiramento mesmo em
+ambientes com **vários nós** — ele não dispara o mesmo job duas vezes.
+
+## 📖 Unique jobs: evitando duplicados
+
+Imagine que um usuário clica num botão duas vezes e você enfileira o mesmo job de cobrança
+duas vezes. Cobrar duas vezes seria um desastre. O Oban resolve isso com **unique jobs**:
+você declara o que torna um job "único" e, durante uma janela de tempo, inserts duplicados
+são **ignorados** em vez de criar um novo job.
+
+```elixir
+defmodule MinhaApp.Workers.Cobranca do
+  use Oban.Worker,
+    queue: :default,
+    unique: [period: 60, fields: [:worker, :args], keys: [:fatura_id]]
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"fatura_id" => fatura_id}}) do
+    MinhaApp.Financeiro.cobrar(fatura_id)
+  end
+end
+```
+
+A opção `unique` aqui diz: "durante **60 segundos**, considere dois jobs iguais se forem do
+**mesmo worker** e tiverem o **mesmo `fatura_id`** nos args". Se um segundo insert chegar
+nessa janela, o Oban devolve o **job já existente** em vez de criar outro:
+
+```elixir
+{:ok, job1} = MinhaApp.Workers.Cobranca.new(%{fatura_id: 99}) |> Oban.insert()
+{:ok, job2} = MinhaApp.Workers.Cobranca.new(%{fatura_id: 99}) |> Oban.insert()
+
+job1.id == job2.id  # => true (foi o mesmo job; o segundo insert foi deduplicado)
+```
+
+Há uma quarta opção que costuma pegar quem está começando: **`states`**. Ela define **contra
+quais estados** a deduplicação acontece. Por padrão, o Oban considera os estados ativos
+(`available`, `scheduled`, `executing`, `retryable`) **e** `completed` durante o `period`. Ou
+seja: um insert duplicado pode ser deduplicado contra um job que **já terminou** (se ainda
+está dentro da janela), e **não** será deduplicado contra um job que já saiu desses estados.
+Se você só quer impedir duplicatas **enquanto o job ainda está na fila**, restrinja os estados:
+
+```elixir
+unique: [
+  period: 60,
+  fields: [:worker, :args],
+  keys: [:fatura_id],
+  states: [:available, :scheduled, :executing, :retryable]
+]
+```
+
+A pegadinha clássica: confiar no `unique` para impedir "cobrar duas vezes" mesmo **depois** do
+job ter rodado. Se a primeira cobrança já completou e saiu da janela, o segundo insert **não**
+é deduplicado. Para garantia forte de "uma vez só", combine o `unique` com a **idempotência**
+do `perform/1` (checar "já foi feito?" antes de agir) — os dois se complementam.
+
+## 📖 Oban Web: o dashboard
+
+Operar uma fila às cegas é desconfortável. O **Oban Web** é um painel (montável dentro do
+roteador Phoenix, ao lado do LiveDashboard) onde você **vê e age** sobre os jobs: quantos
+estão na fila, quais falharam, reexecutar um job manualmente, pausar uma fila, inspecionar os
+`args` de um job específico.
+
+O Oban Web é **open-source** (o pacote `oban_web`, que se tornou gratuito); o que continua
+comercial é o **Oban Pro** (com plugins avançados como `Workflow`, `Batch` e afins). Você
+instala o Web como uma dependência à parte e o **monta no roteador**, ao lado do LiveDashboard:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:oban, "~> 2.19"},
+    {:oban_web, "~> 2.11"}
+  ]
+end
+```
+
+```elixir
+# lib/minha_app_web/router.ex
+import Oban.Web.Router
+
+scope "/" do
+  pipe_through [:browser, :admin]  # proteja com sua autenticação de admin
+
+  oban_dashboard("/oban")
+end
+```
+
+Ele transforma o Oban de "caixa-preta no banco" em algo que toda a equipe consegue observar —
+algo na linha do dashboard do Sidekiq ou do Hangfire. Como o painel dá poder de **pausar
+filas** e **reexecutar jobs**, monte-o **atrás de autenticação** (um `pipe_through` de admin),
+nunca exposto publicamente.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Args não são átomos do outro lado.** Você enfileira `new(%{usuario_id: 7})` (chave átomo),
+mas no `perform/1` o args chega como `%{"usuario_id" => 7}` (chave **string**). Isso acontece
+porque os args são serializados em **JSON** para ir ao Postgres. Se você fizer pattern
+matching com `%{usuario_id: id}` no `perform/1`, **nunca vai casar** e o job vai falhar com
+`FunctionClauseError`. Sempre use **strings** nas chaves ao desestruturar os args.
+:::
+
+Outros tropeços frequentes:
+
+- **Job não idempotente.** Como o Oban **repete** jobs em caso de falha (e, em cenários
+  raros, pode rodar um job mais de uma vez), seu `perform/1` precisa ser **idempotente**:
+  rodar duas vezes deve ter o mesmo efeito que rodar uma. Se o job "envia e-mail" pode
+  reenviar; se ele "cobra cartão", pode cobrar duas vezes. Projete o trabalho para ser
+  seguro em repetições (por exemplo, checando "essa fatura já foi cobrada?" antes de cobrar).
+
+- **Não tratar a falha.** Engolir o erro com um `try/rescue` que devolve `:ok` faz o Oban
+  achar que o job **deu certo** e nunca tentar de novo. Deixe a exceção propagar ou devolva
+  `{:error, motivo}` — é assim que o Oban sabe que precisa reagendar.
+
+- **Args não serializáveis.** Os args precisam virar JSON. Tuplas, structs, PIDs, funções e
+  átomos como **valores** não sobrevivem à serialização. Passe **IDs e dados primitivos** (o
+  `usuario_id`, não o `%Usuario{}` inteiro) e recarregue o que precisar dentro do
+  `perform/1`.
+
+- **Esquecer de declarar a fila.** Se um worker usa `queue: :relatorios` mas você não listou
+  `relatorios` na config de `queues`, ninguém vai processar aqueles jobs — eles ficam
+  acumulando como `available` para sempre.
+
+## ✏️ Exercícios
+
+Para estes exercícios, assuma uma app Phoenix com Postgres e o Oban já instalado e
+supervisionado.
+
+**1. 🟢** Crie um worker `MinhaApp.Workers.Logger` na fila `:default` com `max_attempts: 3`.
+No `perform/1`, extraia uma `"mensagem"` dos args e imprima-a com `IO.puts/1`. Depois mostre
+o código para enfileirar um job com a mensagem `"olá fila"`.
+
+**2. 🟢** Você tem um worker `Newsletter` e quer que um job dele rode **daqui a 30 minutos**,
+para o usuário de `id` 42. Escreva a linha de enfileiramento usando `schedule_in`.
+
+**3. 🟡** Configure o plugin Cron para rodar o worker `MinhaApp.Workers.Backup` **todo dia
+às 3h da manhã**. Mostre o trecho de config relevante.
+
+**4. 🟡** Um worker `Cobranca` recebe `%{"pedido_id" => id}`. Torne-o **único** por 5 minutos
+considerando o worker e o `pedido_id`, de modo que dois cliques seguidos não gerem duas
+cobranças. Mostre apenas o cabeçalho `use Oban.Worker, ...`.
+
+**5. 🔴** O worker abaixo está **errado** em dois pontos. Encontre os dois bugs e corrija.
+
+```elixir
+defmodule MinhaApp.Workers.Importador do
+  use Oban.Worker, queue: :importacoes, max_attempts: 5
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{usuario: usuario}}) do
+    try do
+      MinhaApp.Importacao.processar(usuario)
+    rescue
+      _ -> :ok
+    end
+  end
+end
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule MinhaApp.Workers.Logger do
+  use Oban.Worker, queue: :default, max_attempts: 3
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"mensagem" => mensagem}}) do
+    IO.puts(mensagem)
+    :ok
+  end
+end
+
+# Enfileirando:
+%{mensagem: "olá fila"}
+|> MinhaApp.Workers.Logger.new()
+|> Oban.insert()
+```
+
+Note que enfileiramos com a chave **átomo** (`mensagem:`), mas desestruturamos com a chave
+**string** (`"mensagem"`), porque os args passam por JSON.
+
+**2.**
+
+```elixir
+%{usuario_id: 42}
+|> MinhaApp.Workers.Newsletter.new(schedule_in: 30 * 60)
+|> Oban.insert()
+```
+
+`schedule_in` é em **segundos**, então 30 minutos são `30 * 60 = 1800`.
+
+**3.**
+
+```elixir
+config :minha_app, Oban,
+  repo: MinhaApp.Repo,
+  queues: [default: 10],
+  plugins: [
+    {Oban.Plugins.Cron,
+     crontab: [
+       {"0 3 * * *", MinhaApp.Workers.Backup}
+     ]}
+  ]
+```
+
+A expressão `"0 3 * * *"` significa "minuto 0 da hora 3, todos os dias".
+
+**4.**
+
+```elixir
+defmodule MinhaApp.Workers.Cobranca do
+  use Oban.Worker,
+    queue: :default,
+    unique: [period: 300, fields: [:worker, :args], keys: [:pedido_id]]
+
+  # ...
+end
+```
+
+`period: 300` são os 5 minutos (em segundos), e `keys: [:pedido_id]` faz a unicidade olhar
+apenas esse campo dos args.
+
+**5.** Os dois bugs:
+
+1. O pattern `%{usuario: usuario}` usa chave **átomo**, mas os args chegam com chave
+   **string**. O `perform/1` nunca vai casar.
+2. O `rescue _ -> :ok` **engole** qualquer erro e devolve `:ok`, fazendo o Oban achar que o
+   job deu certo. Falhas nunca serão reexecutadas.
+
+Versão corrigida:
+
+```elixir
+defmodule MinhaApp.Workers.Importador do
+  use Oban.Worker, queue: :importacoes, max_attempts: 5
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"usuario" => usuario}}) do
+    MinhaApp.Importacao.processar(usuario)
+  end
+end
+```
+
+Deixamos a exceção (ou o `{:error, _}` que `processar/1` retornar) **propagar**, para o Oban
+poder reagendar. Se você realmente precisa de um `try/rescue`, devolva `{:error, motivo}` no
+`rescue`, não `:ok`.
+
+</details>
+
+## 📎 Resumo
+
+- O **Oban** é a biblioteca de jobs em background mais usada no Elixir; ele usa o **próprio
+  Postgres** como fila, então jobs **sobrevivem a reinícios** do servidor.
+- Setup: dependência `{:oban, ...}`, **migration** (`Oban.Migration.up/down`), config de
+  **filas** com limites de concorrência e o Oban na **árvore de supervisão**.
+- Um **Worker** usa `use Oban.Worker` e implementa `perform/1`, que recebe um `%Oban.Job{}`;
+  os dados ficam em `args` (com chaves **string**, por causa do JSON).
+- Enfileira-se com `MeuWorker.new(args) |> Oban.insert()` — e como é um insert, participa de
+  **transações Ecto**.
+- O Oban faz **retries** automáticos com backoff até `max_attempts`, suporta **prioridades**,
+  **agendamento** (`schedule_in`/`scheduled_at`) e tarefas recorrentes via
+  **`Oban.Plugins.Cron`**.
+- **Unique jobs** evitam duplicados; o **Oban Web** dá visibilidade e controle em produção.
+- Cuidados de ouro: deixe o `perform/1` **idempotente**, **não engula** falhas e passe só
+  args **serializáveis** (IDs, não structs).
+
+## ➡️ Próximos passos
+
+O Oban é perfeito para jobs **discretos e persistentes**. Mas e quando você precisa processar
+**fluxos contínuos** de dados — uma torrente de mensagens de uma fila externa, um stream do
+Kafka ou do RabbitMQ, com lotes (_batching_), controle de vazão e back-pressure? Para isso o
+ecossistema tem uma ferramenta dedicada.
+
+👉 [Broadway](./broadway)

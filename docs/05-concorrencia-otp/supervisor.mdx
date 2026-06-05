@@ -1,0 +1,544 @@
+---
+sidebar_position: 7
+title: "Supervisor e o \"deixe quebrar\""
+description: "Árvores de supervisão que reiniciam processos com falha, deixando o sistema se curar sozinho."
+---
+
+# Supervisor e o "deixe quebrar"
+
+Até agora vimos como criar processos (`GenServer`, `Task`, `Agent`) que mantêm estado e
+respondem a mensagens. Mas processos **falham** — um dado inesperado chega, uma cláusula não
+casa, uma conexão cai. A pergunta natural de quem vem de POO é: "como eu blindo cada função
+com `try/catch` para nada quebrar?". A resposta do Elixir é surpreendente: **não blinde**.
+Deixe quebrar — e tenha alguém pronto para reiniciar o que quebrou em um estado limpo. Esse
+"alguém" é o **Supervisor**.
+
+## 🎯 O que você vai aprender
+
+- O que é um **Supervisor** e como ele monta uma **árvore de supervisão**.
+- Como declarar uma **lista de filhos** (_child specs_) e escolher uma **estratégia**
+  (`:one_for_one`, `:one_for_all`, `:rest_for_one`).
+- As opções de **restart** (`:permanent`, `:temporary`, `:transient`) e quando usar cada uma.
+- Por que `max_restarts` impede um ciclo infinito de reinícios.
+- Como montar **árvores de vários andares** (Supervisor como filho de Supervisor) e o que
+  significa "o problema subir um nível".
+- A filosofia **"let it crash"** ("deixe quebrar") e por que ela leva a sistemas
+  **auto-recuperáveis**.
+
+## 📖 A ideia central: "deixe quebrar"
+
+Em muitos sistemas, tratamos cada erro improvável com um `try/catch` ou um `if` defensivo. O
+problema é que isso espalha lógica de tratamento por todo o código, e — pior — quando um erro
+realmente acontece, muitas vezes ficamos com um objeto **meio atualizado**, um estado
+**corrompido**, difícil de raciocinar.
+
+A BEAM (a máquina virtual do Elixir/Erlang) propõe outra abordagem. Cada processo é
+**isolado**: se ele quebra, não derruba os outros nem corrompe a memória de ninguém. Então,
+em vez de tentar prever e remendar todo erro improvável, deixamos o processo **morrer** e
+delegamos a um **Supervisor** a tarefa de iniciá-lo de novo, do zero, em um estado conhecido
+e saudável.
+
+A consequência é poderosa: o "caminho feliz" do seu código fica **limpo**, sem dezenas de
+`try/catch`, e a recuperação fica concentrada em um lugar — a árvore de supervisão.
+
+:::tip[Vindo de POO]
+Em Java/C#, a defesa contra falhas costuma ser `try/catch` **onipresente**: cada chamada que
+pode falhar vem embrulhada, e o programador precisa decidir, ali mesmo, como "consertar" o
+objeto. Quando uma exceção escapa no meio de uma operação, o objeto pode ficar com metade dos
+campos atualizados — um **estado corrompido** que vai dar problema mais tarde, longe da causa.
+
+Em Elixir, a unidade de falha é o **processo**, não o objeto. Quando algo dá errado, o
+processo inteiro morre e o Supervisor o **substitui por um novo**, que começa do `init` em um
+estado limpo. Não existe "meio atualizado": ou o processo está vivo e consistente, ou foi
+reposto por outro consistente. Você troca "prever e remendar cada erro" por "isolar e
+reiniciar".
+:::
+
+## 📖 Um filho: child spec
+
+Um Supervisor precisa saber **como iniciar** cada processo que vai cuidar. Essa receita é a
+**child spec** (especificação de filho): um mapa com, no mínimo, um `:id` e uma função de
+`:start`. Você quase nunca escreve esse mapa na mão — ao fazer `use GenServer`, o Elixir gera
+uma `child_spec/1` padrão para você:
+
+```elixir
+defmodule Contador do
+  use GenServer
+
+  def start_link(inicial) do
+    GenServer.start_link(__MODULE__, inicial, name: __MODULE__)
+  end
+
+  @impl true
+  def init(inicial), do: {:ok, inicial}
+end
+
+Contador.child_spec(0)
+# => %{id: Contador, start: {Contador, :start_link, [0]}}
+```
+
+Lê-se: "o filho de `:id` `Contador` é iniciado chamando `Contador.start_link(0)`". É por isso
+que, na lista de filhos, basta escrever a tupla `{Contador, 0}` — o Supervisor sabe expandir
+isso para a child spec completa.
+
+## 📖 Montando o Supervisor
+
+Um Supervisor recebe uma **lista de filhos** e uma **estratégia**. Vamos supervisionar nosso
+`Contador`:
+
+```elixir
+children = [
+  {Contador, 0}   # inicia Contador.start_link(0)
+]
+
+{:ok, sup} = Supervisor.start_link(children, strategy: :one_for_one)
+```
+
+Pronto: o Supervisor iniciou o `Contador` e agora **vigia** esse processo. Se o `Contador`
+morrer, o Supervisor o reinicia automaticamente, conforme a estratégia escolhida.
+
+## 📖 Estratégias de reinício
+
+A **estratégia** diz o que fazer com os **outros** filhos quando **um** deles morre:
+
+- **`:one_for_one`** — reinicia **apenas** o filho que morreu. Os demais continuam intocados.
+  É a estratégia mais comum: use quando os filhos são **independentes** entre si.
+- **`:one_for_all`** — se um filho morre, o Supervisor **derruba e reinicia todos**. Use
+  quando os filhos são **interdependentes** e um estado parcial não faz sentido (por exemplo,
+  um cache que precisa estar em sincronia com um conector).
+- **`:rest_for_one`** — reinicia o filho que morreu **e todos os que foram iniciados depois
+  dele** na lista (a "cauda"). Use quando há uma **ordem de dependência**: os filhos
+  seguintes dependem dos anteriores.
+
+A ordem dos filhos na lista importa para `:one_for_all` e `:rest_for_one`, porque ela define
+quem vem "depois" de quem.
+
+## 📖 Opções de restart: quando reiniciar de fato
+
+Cada filho também carrega uma política de **restart**, que decide se ele deve ser reiniciado
+**dependendo de como morreu**:
+
+- **`:permanent`** (padrão) — **sempre** reinicia, não importa o motivo da saída. É o caso de
+  serviços que devem estar **sempre no ar** (um servidor, um cache).
+- **`:temporary`** — **nunca** reinicia. Se morrer, fica morto. Útil para trabalho
+  descartável: se falhou, não há por que repetir automaticamente.
+- **`:transient`** — reinicia **apenas se a saída foi anormal** (um crash). Se o processo
+  terminou **normalmente** (saída `:normal` ou `:shutdown`), o Supervisor o deixa em paz. É
+  ótimo para tarefas que devem rodar até concluir, mas precisam ser repetidas se quebrarem.
+
+Você define isso na child spec. Com `use GenServer`, dá para passar a opção direto:
+
+```elixir
+defmodule Tarefa do
+  use GenServer, restart: :transient
+  # ...
+end
+```
+
+## 📖 O Supervisor reiniciando na prática
+
+Aqui está o ponto alto: vamos iniciar o `Contador`, **mexer no seu estado**, depois
+**matá-lo** de propósito e ver o Supervisor trazê-lo de volta — em estado **limpo**.
+
+```elixir
+defmodule Contador do
+  use GenServer
+
+  def start_link(inicial) do
+    GenServer.start_link(__MODULE__, inicial, name: __MODULE__)
+  end
+
+  def incrementar, do: GenServer.cast(__MODULE__, :incrementar)
+  def valor, do: GenServer.call(__MODULE__, :valor)
+
+  @impl true
+  def init(inicial), do: {:ok, inicial}
+
+  @impl true
+  def handle_cast(:incrementar, estado), do: {:noreply, estado + 1}
+
+  @impl true
+  def handle_call(:valor, _from, estado), do: {:reply, estado, estado}
+end
+
+{:ok, _sup} = Supervisor.start_link([{Contador, 0}], strategy: :one_for_one)
+
+# Mexemos no estado: três incrementos
+Contador.incrementar()
+Contador.incrementar()
+Contador.incrementar()
+Contador.valor()   # => 3
+
+# Quem é o processo agora?
+pid_antigo = Process.whereis(Contador)   # => #PID<0.102.0>
+
+# Matamos o processo de propósito
+Process.exit(pid_antigo, :kill)
+Process.sleep(50)   # dá um instante para o Supervisor reagir
+
+# (sobre o :kill, veja a nota logo abaixo do código)
+
+# O Supervisor já reiniciou: é um processo NOVO, com PID diferente
+pid_novo = Process.whereis(Contador)     # => #PID<0.103.0>
+pid_antigo == pid_novo                    # => false
+
+# E o estado? Voltou ao inicial — limpo, vindo do init
+Contador.valor()   # => 0
+```
+
+Repare em dois fatos:
+
+1. O **PID mudou** (`#PID<0.102.0>` para `#PID<0.103.0>`): é literalmente outro processo. O
+   nome `Contador` foi **reassociado** ao novo processo, então o resto do código continua
+   chamando `Contador.valor()` sem nem perceber a troca.
+2. O **estado voltou a 0**. Os três incrementos se perderam — e isso é **esperado**. O
+   Supervisor não restaura o estado antigo (que podia estar corrompido); ele cria um processo
+   **novo a partir do `init`**, em um estado conhecido e saudável.
+
+Esse é o cerne do "deixe quebrar": em vez de proteger cada incremento contra todo erro
+imaginável, deixamos o processo morrer e renascer íntegro. O sistema **se cura sozinho**.
+
+:::note[Por que `:kill` e não outro motivo de saída?]
+Usamos `Process.exit(pid, :kill)` de propósito porque `:kill` é um **sinal especial e
+incondicional**: ele **não pode ser trapeado** (nem mesmo com `Process.flag(:trap_exit,
+true)`, que você viu na lição de [Processos](./processos)) e mata o processo **na hora**,
+faça ele o que fizer. É o jeito mais garantido de forçar a morte numa demonstração. Sinais de
+saída "normais" (como `exit(:algum_motivo)`) **podem** ser interceptados e tratados; o `:kill`,
+não. E o reinício acontece aqui porque o filho é `:permanent` (o padrão): com `:permanent`, o
+Supervisor repõe o processo **independentemente** do motivo da morte.
+:::
+
+:::note
+Se o seu estado **não pode** ser perdido em um reinício, ele não deveria viver só na memória
+de um processo — guarde-o em um lugar durável (banco, ETS, etc.) e recarregue-o no `init`.
+Supervisão recupera a **disponibilidade** do processo, não a persistência do dado.
+:::
+
+## 📖 `max_restarts`: evitando o ciclo infinito
+
+E se um filho quebra **imediatamente** toda vez que reinicia? Reiniciar para sempre não
+ajudaria — só queimaria CPU. Por isso o Supervisor tem um **limite de intensidade**: por
+padrão, ele tolera no máximo **3 reinícios em 5 segundos** (`max_restarts: 3`,
+`max_seconds: 5`). Se esse limite for estourado, o **próprio Supervisor desiste e morre** —
+passando o problema para o supervisor **acima** dele na árvore.
+
+```elixir
+# Tolera no máximo 2 reinícios a cada 5 segundos
+Supervisor.start_link(children,
+  strategy: :one_for_one,
+  max_restarts: 2,
+  max_seconds: 5
+)
+```
+
+Isso parece duro, mas é saudável: se algo quebra sem parar, **insistir não resolve**. Subir o
+problema na árvore permite que um nível mais alto tome uma decisão mais drástica (reiniciar um
+subsistema inteiro, por exemplo).
+
+## 📖 Árvores de verdade: Supervisor dentro de Supervisor
+
+Falamos várias vezes que "o problema sobe para o supervisor **acima** na árvore". Mas todos os
+exemplos até aqui têm **um só nível**. Onde está esse nível de cima? A resposta é que **um
+filho de um Supervisor também pode ser outro Supervisor** — e é assim que árvores reais são
+montadas: vários andares.
+
+A child spec de um Supervisor é gerada do mesmo jeito que a de um GenServer, então basta
+colocar o módulo do supervisor-filho na lista de filhos do supervisor-pai. Imagine um sistema
+com dois **subsistemas** independentes — um de pagamentos, outro de notificações — cada um com
+seus próprios processos:
+
+```elixir
+defmodule Pagamentos.Supervisor do
+  use Supervisor
+
+  def start_link(_), do: Supervisor.start_link(__MODULE__, :ok, name: __MODULE__)
+
+  @impl true
+  def init(:ok) do
+    children = [
+      {Contador, 0}
+      # ... outros processos do subsistema de pagamentos
+    ]
+
+    Supervisor.init(children, strategy: :one_for_one)
+  end
+end
+
+defmodule Notificacoes.Supervisor do
+  use Supervisor
+
+  def start_link(_), do: Supervisor.start_link(__MODULE__, :ok, name: __MODULE__)
+
+  @impl true
+  def init(:ok) do
+    children = [
+      {Contador, 100}
+    ]
+
+    Supervisor.init(children, strategy: :one_for_one)
+  end
+end
+
+# O supervisor RAIZ tem, como filhos, OUTROS supervisores (as subárvores):
+children = [
+  Pagamentos.Supervisor,
+  Notificacoes.Supervisor
+]
+
+{:ok, _raiz} = Supervisor.start_link(children, strategy: :one_for_one)
+```
+
+Agora a frase "o problema sobe um nível" fica concreta. Quando um `Contador` lá dentro de
+`Pagamentos.Supervisor` crasha repetidamente e estoura o `max_restarts`, é o
+**`Pagamentos.Supervisor`** que desiste e morre — e essa morte é um sinal que sobe para o
+**supervisor raiz**, que então decide o que fazer com a subárvore inteira de pagamentos
+(reiniciá-la, por exemplo), **sem tocar** na subárvore de notificações. Cada andar contém a
+falha no menor escopo possível e só promove o problema quando aquele escopo não dá conta.
+
+:::tip
+Repare no padrão `use Supervisor` + `Supervisor.init/2` dentro do `init/1`. É a forma de
+escrever um Supervisor **como módulo** (em vez da chamada solta `Supervisor.start_link(children,
+opts)`), exatamente o formato que você vai reaproveitar dentro de uma `Application` na próxima
+lição — onde o supervisor raiz é, justamente, o topo dessa árvore de vários andares.
+:::
+
+## 🧪 Experimente no IEx
+
+Salve o módulo abaixo em um arquivo `contador.exs` e abra com `iex contador.exs`:
+
+```elixir
+# contador.exs
+defmodule Contador do
+  use GenServer
+  def start_link(i), do: GenServer.start_link(__MODULE__, i, name: __MODULE__)
+  def incrementar, do: GenServer.cast(__MODULE__, :incrementar)
+  def valor, do: GenServer.call(__MODULE__, :valor)
+  @impl true
+  def init(i), do: {:ok, i}
+  @impl true
+  def handle_cast(:incrementar, n), do: {:noreply, n + 1}
+  @impl true
+  def handle_call(:valor, _from, n), do: {:reply, n, n}
+end
+```
+
+Agora, no IEx:
+
+```elixir
+# 1. Sobe a árvore de supervisão
+iex> {:ok, sup} = Supervisor.start_link([{Contador, 0}], strategy: :one_for_one)
+{:ok, #PID<0.140.0>}
+
+# 2. Mexe no estado
+iex> Contador.incrementar()
+:ok
+iex> Contador.incrementar()
+:ok
+iex> Contador.valor()
+2
+
+# 3. Quem é o processo atual?
+iex> pid = Process.whereis(Contador)
+#PID<0.141.0>
+
+# 4. Mata o processo de propósito
+iex> Process.exit(pid, :kill)
+true
+
+# 5. O Supervisor já repôs: PID novo, estado limpo
+iex> Process.whereis(Contador)
+#PID<0.142.0>
+iex> Contador.valor()
+0
+
+# 6. Contabilidade da árvore
+iex> Supervisor.count_children(sup)
+%{active: 1, workers: 1, supervisors: 0, specs: 1}
+```
+
+Entre o passo 3 e o passo 5, o PID muda — prova de que é um processo **novo**. E o valor
+voltou a `0`: o estado nasceu de novo do `init`.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Usar `start_link` em vez de `start` dentro do GenServer e mesmo assim achar que o crash vai
+derrubar quem chamou.** Um GenServer supervisionado está **linkado ao Supervisor**, não ao
+seu IEx. Quando ele crasha, é o Supervisor que recebe o sinal e reage — seu shell continua
+vivo. Já se você iniciar o processo **diretamente linkado ao IEx** (sem Supervisor), o crash
+**derruba a sessão**.
+:::
+
+Outros tropeços frequentes:
+
+- **`:id` duplicado na lista de filhos.** Cada filho precisa de um `:id` único. Dois
+  `{Contador, ...}` na mesma lista geram erro, porque ambos usam `:id` `Contador`. Para rodar
+  várias instâncias do mesmo módulo, dê `:id`s distintos (ou use `DynamicSupervisor`, na
+  próxima lição).
+- **Esperar que o estado sobreviva ao reinício.** Não sobrevive — o processo renasce do
+  `init`. Se o dado precisa durar, persista-o fora do processo.
+- **Ignorar o `max_restarts`.** Se um filho crasha em loop, o Supervisor **desiste** depois de
+  poucos reinícios e morre junto. Isso não é um bug: é o sinal subindo na árvore. Conserte a
+  **causa** do crash, não aumente o limite às cegas.
+- **Programar defensivamente "por garantia".** Embrulhar tudo em `try/rescue` para erros
+  improváveis vai contra a filosofia: você esconde a falha, mantém um estado talvez corrompido
+  e perde o reinício limpo. Deixe quebrar o que é **excepcional**; trate com `case`/`with`
+  apenas o que é **esperado** (como `{:error, motivo}`).
+
+## ✏️ Exercícios
+
+Tente cada um em um arquivo `.exs` (rodado com `elixir arquivo.exs` ou `iex arquivo.exs`)
+**antes** de abrir a solução.
+
+**1. 🟢** Crie um GenServer `Pilha` que guarda uma lista, com `push/1` e `pop/0`. Coloque-o
+sob um `Supervisor` com estratégia `:one_for_one`. Dê dois `push`, confirme o estado, **mate**
+o processo com `Process.exit(pid, :kill)` e mostre que, após o reinício, a pilha voltou ao
+estado inicial.
+
+**2. 🟢** Sem rodar, **explique** a diferença entre `:one_for_one`, `:one_for_all` e
+`:rest_for_one` para uma árvore com três filhos `[A, B, C]` quando **B** morre: quais
+processos são reiniciados em cada estratégia?
+
+**3. 🟡** Para um GenServer `Trabalho` que apenas executa uma tarefa e termina com saída
+**normal**, qual opção de `restart` você usaria para que ele **não** seja reiniciado quando
+terminar normalmente, **mas seja** reiniciado se crashar? Justifique e mostre como declará-la
+com `use GenServer`.
+
+**4. 🟡** Monte um Supervisor com `max_restarts: 1` e `max_seconds: 5` cuidando de um
+GenServer cujo `init/1` **sempre** crasha (por exemplo, com `raise "boom"`). Descreva (e
+verifique) o que acontece com o Supervisor depois que o limite é estourado.
+
+**5. 🔴** Você tem um `Conector` (abre uma conexão) e um `Cache` que **só faz sentido** se o
+`Conector` estiver vivo, e o `Cache` é iniciado **depois** do `Conector`. Qual estratégia de
+supervisão escolher para que, se o `Conector` morrer, o `Cache` também seja reiniciado — mas,
+se o `Cache` morrer, o `Conector` **não** seja afetado? Justifique e escreva a chamada
+`Supervisor.start_link/2`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Pilha do
+  use GenServer
+  def start_link(i), do: GenServer.start_link(__MODULE__, i, name: __MODULE__)
+  def push(v), do: GenServer.cast(__MODULE__, {:push, v})
+  def pop, do: GenServer.call(__MODULE__, :pop)
+  def estado, do: GenServer.call(__MODULE__, :estado)
+
+  @impl true
+  def init(i), do: {:ok, i}
+  @impl true
+  def handle_cast({:push, v}, lista), do: {:noreply, [v | lista]}
+  @impl true
+  def handle_call(:pop, _from, [topo | resto]), do: {:reply, topo, resto}
+  def handle_call(:estado, _from, lista), do: {:reply, lista, lista}
+end
+
+{:ok, _} = Supervisor.start_link([{Pilha, []}], strategy: :one_for_one)
+
+Pilha.push(1)
+Pilha.push(2)
+Pilha.estado()                 # => [2, 1]
+
+pid = Process.whereis(Pilha)
+Process.exit(pid, :kill)
+Process.sleep(50)
+
+Process.whereis(Pilha) == pid  # => false
+Pilha.estado()                 # => []  (voltou ao inicial)
+```
+
+**2.** Quando **B** morre:
+
+- **`:one_for_one`** — reinicia **apenas B**. A e C continuam vivos e intocados.
+- **`:one_for_all`** — derruba e reinicia **A, B e C** (todos), porque trata os filhos como
+  um conjunto que deve subir junto.
+- **`:rest_for_one`** — reinicia **B e os que vêm depois dele** na lista, ou seja, **B e C**.
+  A (que veio antes) não é afetado.
+
+**3.** Use `restart: :transient`. Ele **não** reinicia em saída normal (`:normal` ou
+`:shutdown`), mas **reinicia** quando a saída é anormal (um crash). Assim, o trabalho que
+concluiu fica concluído, mas uma falha é repetida.
+
+```elixir
+defmodule Trabalho do
+  use GenServer, restart: :transient
+  def start_link(arg), do: GenServer.start_link(__MODULE__, arg)
+  @impl true
+  def init(arg), do: {:ok, arg}
+end
+```
+
+**4.**
+
+```elixir
+defmodule Bomba do
+  use GenServer
+  def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+  @impl true
+  def init(_), do: raise "boom"
+end
+
+ref = Process.monitor(self())  # apenas ilustrativo
+
+{:ok, sup} =
+  Supervisor.start_link([{Bomba, []}],
+    strategy: :one_for_one,
+    max_restarts: 1,
+    max_seconds: 5
+  )
+```
+
+O `init/1` crasha na primeira inicialização e a cada reinício. Como o limite é **1 reinício
+em 5 segundos**, ele é estourado quase imediatamente: o **Supervisor desiste e morre** com
+motivo `:shutdown`, encerrando também os demais filhos. Em uma árvore real, esse `:shutdown`
+sobe para o supervisor de nível acima, que decide o próximo passo. (Em um script `.exs`, isso
+derruba o processo principal com `** (EXIT from ...) shutdown` — sinal de que o limite foi
+atingido.)
+
+**5.** Use **`:rest_for_one`**, com `Conector` **antes** do `Cache` na lista. Em
+`:rest_for_one`, se um filho morre, ele e **todos os iniciados depois dele** são reiniciados.
+Como o `Conector` vem primeiro, se ele morrer, o `Cache` (que veio depois) também reinicia —
+exatamente o desejado. E se o `Cache` morrer, só ele reinicia, porque não há ninguém depois
+dele que dependa dele, e o `Conector` (antes) não é tocado.
+
+```elixir
+children = [
+  {Conector, []},
+  {Cache, []}
+]
+
+Supervisor.start_link(children, strategy: :rest_for_one)
+```
+
+</details>
+
+## 📎 Resumo
+
+- O **Supervisor** monta uma **árvore de supervisão**: ele inicia processos filhos e os
+  **reinicia** quando falham, em um estado limpo vindo do `init`.
+- Cada filho é descrito por uma **child spec** (`:id` + `:start`), geralmente gerada
+  automaticamente por `use GenServer` — por isso basta `{Modulo, arg}` na lista.
+- A **estratégia** define o efeito de uma falha sobre os outros filhos: `:one_for_one` (só o
+  que morreu), `:one_for_all` (todos) e `:rest_for_one` (o que morreu e os seguintes).
+- As opções de **restart** decidem **se** reiniciar: `:permanent` (sempre), `:temporary`
+  (nunca) e `:transient` (só em saída anormal).
+- **`max_restarts`/`max_seconds`** limitam reinícios: estourado o limite, o **Supervisor
+  desiste** e o problema sobe na árvore.
+- Um Supervisor pode ter **outros Supervisores como filhos**: assim nascem as **subárvores**,
+  e a falha que estoura o limite de um andar sobe para o andar de cima, contida no menor
+  escopo possível.
+- `:kill` é um sinal **incondicional e não trapeável**, usado de propósito para forçar a morte
+  numa demonstração — diferente dos exits "normais", que podem ser interceptados.
+- A filosofia **"deixe quebrar"** troca `try/catch` onipresente e estados corrompidos por
+  **isolamento + reinício limpo**, resultando em sistemas que **se curam sozinhos**.
+
+## ➡️ Próximos passos
+
+Vimos um Supervisor com uma lista **fixa** de filhos, conhecida em tempo de compilação. Mas e
+quando você precisa iniciar processos **sob demanda** — um por conexão, um por usuário — e
+encontrá-los depois pelo nome? Para isso existem o **Registry** e o **DynamicSupervisor**.
+
+👉 [Registry e DynamicSupervisor](./registry-dynamic-supervisor)

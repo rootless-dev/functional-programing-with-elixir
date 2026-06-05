@@ -1,0 +1,403 @@
+---
+sidebar_position: 3
+title: "Configuração em runtime e segredos"
+description: "Configurar a aplicação no momento em que ela inicia, lendo segredos de variáveis de ambiente."
+---
+
+# Configuração em runtime e segredos
+
+Sua aplicação já roda na sua máquina. Mas, em produção, ela precisa saber a senha do banco,
+o domínio público, a porta da web e uma chave secreta para assinar cookies — **sem** que nada
+disso esteja escrito no código. Como entregar esses valores para a app **só quando ela liga**,
+no servidor de verdade? A resposta tem nome e sobrenome: `config/runtime.exs`.
+
+## 🎯 O que você vai aprender
+
+- A diferença entre configuração de **compile-time** (`config/config.exs`) e de **runtime**
+  (`config/runtime.exs`), e por que ela é crucial num **release**.
+- Por que `config/runtime.exs` é o lugar **certo** para segredos e config de produção.
+- Como ler variáveis de ambiente com `System.fetch_env!/1` e amigos.
+- Os clássicos `SECRET_KEY_BASE`, `DATABASE_URL`, `PHX_HOST` e `PORT`.
+- Por que você **nunca** deve commitar segredos — e o que fazer no lugar.
+
+## 📖 Compile-time vs. runtime: a distinção que muda tudo
+
+Um projeto Phoenix nasce com (pelo menos) estes arquivos de configuração:
+
+```bash
+config/
+├── config.exs        # compile-time, comum a todos os ambientes
+├── dev.exs           # compile-time, ambiente :dev
+├── test.exs          # compile-time, ambiente :test
+├── prod.exs          # compile-time, ambiente :prod
+└── runtime.exs       # RUNTIME — avaliado quando a app INICIA
+```
+
+Os quatro primeiros são avaliados **durante a compilação** (`mix compile`, ou quando você
+monta o release). O valor que eles produzem fica **gravado no artefato compilado**. Já o
+`config/runtime.exs` é diferente: ele é avaliado **toda vez que a aplicação inicia**, já no
+servidor onde vai rodar.
+
+Isso muda tudo para segredos. Veja o problema de colocar uma senha num arquivo de
+compile-time:
+
+```elixir
+# config/prod.exs — compile-time. NÃO faça isto!
+config :minha_app, MinhaApp.Repo,
+  url: "postgres://user:senha_secreta@db.interno:5432/prod"
+```
+
+Esse valor é "queimado" no release no momento do build. Para trocar a senha, você teria que
+**recompilar** e **redeployar**. Pior: a senha agora vive no seu histórico de Git, visível
+para qualquer pessoa com acesso ao repositório. Segredo nenhum sobrevive a isso.
+
+Agora a mesma config, no lugar certo:
+
+```elixir
+# config/runtime.exs — avaliado quando a app LIGA, no servidor.
+import Config
+
+if config_env() == :prod do
+  database_url =
+    System.fetch_env!("DATABASE_URL")
+
+  config :minha_app, MinhaApp.Repo, url: database_url
+end
+```
+
+A senha **não está no código** — ela vem da variável de ambiente `DATABASE_URL`, definida no
+servidor. Trocou a senha? Basta atualizar a variável e **reiniciar** a app. Nenhuma
+recompilação, nenhum segredo no Git.
+
+:::tip[Vindo de POO]
+Esse princípio não é exclusivo do Elixir: é o terceiro fator da metodologia **12-Factor App**
+— _"guarde a configuração no ambiente"_. Em Spring você usa `application.properties` +
+variáveis de ambiente; em .NET, `appsettings.json` + `IConfiguration`; em Node, `process.env`.
+A ideia é sempre a mesma: **o mesmo artefato** (jar, container, release) roda em dev, staging e
+produção, mudando só o que vem de fora. O `System.fetch_env!/1` do Elixir é o equivalente direto
+do `System.getenv` do Java ou do `process.env.X` do Node — e ferramentas de **secrets manager**
+(AWS Secrets Manager, Vault, Doppler) costumam injetar os segredos justamente como variáveis de
+ambiente, que o `runtime.exs` lê.
+:::
+
+## 📖 Lendo variáveis de ambiente
+
+O módulo `System` é a porta de entrada. Há duas formas principais de ler uma variável, e a
+escolha entre elas comunica intenção:
+
+```elixir
+# Obrigatória: se faltar, explode AGORA com mensagem clara.
+secret = System.fetch_env!("SECRET_KEY_BASE")
+
+# Opcional, com valor padrão: nunca explode.
+port = System.get_env("PORT", "4000")
+```
+
+A diferença é importante para produção:
+
+- **`System.fetch_env!/1`** levanta um erro se a variável **não existir**. Use para tudo que
+  é **obrigatório** (segredos, URL do banco). É melhor a app **se recusar a iniciar** do que
+  subir num estado quebrado e só falhar mais tarde, em produção, na cara do usuário.
+- **`System.get_env/2`** devolve o valor ou um **padrão** se faltar. Use para coisas
+  **opcionais** com um default razoável (porta, número de pools).
+
+Como variáveis de ambiente são **sempre strings**, valores numéricos precisam de conversão:
+
+```elixir
+# "4000" (string) -> 4000 (inteiro)
+port = String.to_integer(System.get_env("PORT", "4000"))
+```
+
+## 📖 Os quatro clássicos de um Phoenix em produção
+
+Quase todo `runtime.exs` de Phoenix lê estas quatro variáveis. Vale conhecer cada uma:
+
+| Variável | Para quê serve |
+| --- | --- |
+| `SECRET_KEY_BASE` | Chave para assinar/criptografar cookies de sessão e tokens. Longa e aleatória. |
+| `DATABASE_URL` | URL completa do Postgres: usuário, senha, host, porta e nome do banco. |
+| `PHX_HOST` | O domínio público da app (ex.: `app.exemplo.com`), usado para montar URLs e checar a origem. |
+| `PORT` | A porta TCP em que o servidor web vai escutar. |
+
+Você gera um `SECRET_KEY_BASE` novo com o próprio Phoenix:
+
+```bash
+mix phx.gen.secret
+# => imprime uma string aleatória de 64 caracteres. Guarde-a como variável de ambiente.
+```
+
+## 📖 Um `runtime.exs` realista (ilustrativo)
+
+Juntando tudo, este é o formato de um `config/runtime.exs` típico de um projeto Phoenix 1.7+
+gerado com `mix phx.new`. Os valores entre variáveis são **ilustrativos**; nenhum segredo real
+aparece no arquivo.
+
+```elixir
+import Config
+
+# Este bloco roda em TODOS os ambientes (dev, test, prod), mas só quando a app
+# inicia. Útil, por exemplo, para ligar o servidor web via variável de ambiente.
+if System.get_env("PHX_SERVER") do
+  config :minha_app, MinhaAppWeb.Endpoint, server: true
+end
+
+# Daqui para baixo: somente em produção.
+if config_env() == :prod do
+  # --- Banco de dados ---
+  database_url =
+    System.get_env("DATABASE_URL") ||
+      raise """
+      A variável de ambiente DATABASE_URL não foi definida.
+      Exemplo: ecto://USUARIO:SENHA@HOST/NOME_DO_BANCO
+      """
+
+  config :minha_app, MinhaApp.Repo,
+    url: database_url,
+    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
+    socket_options: if(System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: [])
+
+  # --- Chave de assinatura de cookies/sessão (segredo obrigatório) ---
+  secret_key_base =
+    System.get_env("SECRET_KEY_BASE") ||
+      raise """
+      A variável de ambiente SECRET_KEY_BASE não foi definida.
+      Gere uma com: mix phx.gen.secret
+      """
+
+  # --- Host público e porta ---
+  host = System.get_env("PHX_HOST") || "exemplo.com"
+  port = String.to_integer(System.get_env("PORT") || "4000")
+
+  config :minha_app, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
+
+  config :minha_app, MinhaAppWeb.Endpoint,
+    url: [host: host, port: 443, scheme: "https"],
+    http: [
+      # Escuta em IPv4 e IPv6 em todas as interfaces.
+      ip: {0, 0, 0, 0, 0, 0, 0, 0},
+      port: port
+    ],
+    secret_key_base: secret_key_base
+end
+```
+
+Repare em alguns detalhes que valem ouro:
+
+- Todo o bloco de produção está dentro de `if config_env() == :prod do`. Em dev e test, esse
+  código nem roda — você continua usando `dev.exs` e `test.exs` no dia a dia.
+- Quando um segredo falta, usamos `... || raise "mensagem explicativa"`. A app **não inicia**
+  e quem está fazendo o deploy lê **exatamente** o que faltou. Esse é o comportamento que você
+  quer: falhar cedo, alto e claro.
+- `config_env()` (e não `Mix.env()`) é o jeito correto de ler o ambiente em `runtime.exs`,
+  porque **o `Mix` não existe** dentro de um release rodando. Mais sobre isso nos erros comuns.
+
+:::note
+Por que `config/runtime.exs` e não `config/prod.exs`? Quando você empacota a app num **release**
+(o `mix release` da próxima lição), só o `runtime.exs` é levado e avaliado no servidor. Os
+arquivos `config.exs`, `dev.exs`, `prod.exs` já foram "consumidos" na compilação e **não viajam**
+com o release. Por isso, tudo que depende do ambiente de execução **precisa** estar em
+`runtime.exs`.
+:::
+
+## 📖 Por que NUNCA commitar segredos
+
+Um segredo no Git é um segredo vazado — mesmo que você o apague depois, ele continua no
+**histórico**. Qualquer pessoa que clone o repositório, hoje ou daqui a três anos, consegue
+recuperá-lo com `git log`. Em repositórios públicos, bots varrem o GitHub atrás de chaves
+expostas em **minutos**.
+
+A regra prática:
+
+- **No código (versionado):** só a **estrutura** — qual variável é lida, qual o padrão, o que é
+  obrigatório. É o que vimos no `runtime.exs` acima.
+- **Fora do código (não versionado):** os **valores** reais — vêm do ambiente do servidor, de um
+  secrets manager, ou de um arquivo `.env` local **listado no `.gitignore`**.
+
+Garanta que arquivos de segredos estejam ignorados:
+
+```bash
+# .gitignore
+.env
+.env.*
+*.secret.exs
+```
+
+Em desenvolvimento, é comum definir variáveis num arquivo `.env` (carregado por uma ferramenta
+como `direnv`) ou exportá-las na sua sessão antes de subir o servidor:
+
+```bash
+export SECRET_KEY_BASE="$(mix phx.gen.secret)"
+export DATABASE_URL="ecto://postgres:postgres@localhost/minha_app_dev"
+export PHX_HOST="localhost"
+mix phx.server
+```
+
+## 🛠️ Na prática: testando a config de produção localmente
+
+Você pode exercitar o caminho de produção sem nenhum servidor remoto. Rode tudo com
+`MIX_ENV=prod` na sua máquina:
+
+```bash
+# 1. Defina as variáveis obrigatórias na sessão atual do shell.
+export SECRET_KEY_BASE="$(mix phx.gen.secret)"
+export DATABASE_URL="ecto://postgres:postgres@localhost/minha_app_prod"
+export PHX_HOST="localhost"
+export PORT="4000"
+
+# 2. Compile os assets e o projeto no ambiente de produção.
+MIX_ENV=prod mix assets.deploy
+MIX_ENV=prod mix compile
+
+# 3. Inicie o servidor lendo a config de runtime.
+PHX_SERVER=true MIX_ENV=prod mix phx.server
+```
+
+Agora **apague** uma das variáveis obrigatórias e tente subir de novo, só para ver o
+`runtime.exs` cumprir seu papel de portão:
+
+```bash
+unset SECRET_KEY_BASE
+PHX_SERVER=true MIX_ENV=prod mix phx.server
+# A aplicação se recusa a iniciar, com a mensagem:
+# ** (RuntimeError) A variável de ambiente SECRET_KEY_BASE não foi definida.
+```
+
+É exatamente esse comportamento que você quer no deploy: um erro **imediato** e **legível**, em
+vez de uma app que sobe meia-quebrada.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Colocar segredo em compile-time.** Se você escrever `config :minha_app, secret: "abc123"` em
+`config.exs` ou `prod.exs`, o valor é gravado no release e vaza no Git. Segredos e qualquer
+config que dependa do servidor **devem** estar em `config/runtime.exs`, lidos de variáveis de
+ambiente.
+:::
+
+Outros tropeços frequentes:
+
+- **Usar `Mix.env()` ou funções do `Mix` dentro de `runtime.exs`.** Um release **não inclui**
+  o `Mix`, então `Mix.env()` quebra no servidor. Use **`config_env()`** para o ambiente e
+  **`System.fetch_env!/1`** / `System.get_env/2` para as variáveis.
+- **Faltar uma variável no boot.** Se você ler com `System.get_env("DATABASE_URL")` (sem o `!`
+  e sem `|| raise`), uma variável ausente vira `nil`, e o erro só aparece **bem mais tarde**,
+  com uma mensagem confusa. Prefira `System.fetch_env!/1` ou `... || raise "..."` para falhar
+  no exato momento do boot, com texto claro.
+- **Esquecer de converter tipos.** `System.get_env("PORT")` devolve `"4000"` (string). Passar
+  isso onde se espera um inteiro causa erro. Converta com `String.to_integer/1`.
+- **Achar que `runtime.exs` roda só em produção.** Ele roda em **todos** os ambientes, sempre no
+  boot. Por isso isolamos a config de produção dentro de `if config_env() == :prod do`.
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Você pode testar no IEx (`iex`) e exportando variáveis
+no seu shell.
+
+**1. 🟢** No IEx, leia uma variável **obrigatória** chamada `API_TOKEN` de duas formas: uma que
+**explode** se ela faltar e outra que devolve `nil` em vez de explodir. Teste com a variável
+ausente e depois definindo-a.
+
+**2. 🟢** A porta vem da variável `PORT` como string. Escreva uma linha que leia `PORT`, use
+`"4000"` como padrão quando ela faltar, e devolva um **inteiro**.
+
+**3. 🟡** Escreva um trecho de `config/runtime.exs` que, **somente em produção**, leia
+`DATABASE_URL` e a configure em `MinhaApp.Repo`. Se a variável faltar, a app deve se recusar a
+iniciar com uma mensagem explicativa.
+
+**4. 🟡** Explique, em uma frase cada, por que **não** podemos usar `Mix.env()` dentro de
+`runtime.exs` e o que usamos no lugar.
+
+**5. 🔴** Você herdou um projeto onde `config/prod.exs` tem a linha
+`config :minha_app, :stripe_key, "sk_live_abc123"`. Liste, em passos, o que está errado e como
+corrigir — incluindo o que fazer com a chave que **já** está no histórico do Git.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+# Explode se faltar:
+System.fetch_env!("API_TOKEN")
+# ** (System.EnvError) could not fetch environment variable "API_TOKEN" because it is not set
+
+# Devolve nil se faltar:
+System.get_env("API_TOKEN")
+# => nil
+
+# Depois de definir (no shell, antes de abrir o iex):
+#   export API_TOKEN="abc"
+System.fetch_env!("API_TOKEN") # => "abc"
+```
+
+**2.**
+
+```elixir
+port = String.to_integer(System.get_env("PORT", "4000"))
+# Sem PORT definida: => 4000
+# Com PORT="8080":    => 8080
+```
+
+**3.**
+
+```elixir
+import Config
+
+if config_env() == :prod do
+  database_url =
+    System.get_env("DATABASE_URL") ||
+      raise """
+      A variável de ambiente DATABASE_URL não foi definida.
+      Exemplo: ecto://USUARIO:SENHA@HOST/NOME_DO_BANCO
+      """
+
+  config :minha_app, MinhaApp.Repo, url: database_url
+end
+```
+
+**4.**
+
+Não podemos usar `Mix.env()` porque um **release** não inclui o `Mix`, então a chamada
+quebraria no servidor. No lugar, usamos `config_env()`, que está disponível dentro de qualquer
+arquivo de configuração avaliado em runtime.
+
+**5.**
+
+1. **O problema:** a chave está em `config/prod.exs`, que é **compile-time** — ela é gravada no
+   release e fica versionada no Git, exposta a todo mundo com acesso ao repositório.
+2. **Mover a leitura para runtime:** em `config/runtime.exs`, dentro de
+   `if config_env() == :prod do`, ler `System.fetch_env!("STRIPE_KEY")` (ou
+   `... || raise "..."`) e configurar a partir daí. Remover a linha de `prod.exs`.
+3. **Definir o valor fora do código:** colocar a chave real como variável de ambiente no
+   servidor (ou num secrets manager), nunca em arquivo versionado. Garantir que `.env` e
+   afins estejam no `.gitignore`.
+4. **Tratar o vazamento:** a chave `sk_live_abc123` deve ser considerada **comprometida**. Há
+   que **revogá-la/rotacioná-la** no painel do provedor (Stripe) e emitir uma nova. Apagar a
+   linha do código **não basta**, porque ela continua no histórico do Git — só a rotação
+   elimina o risco.
+
+</details>
+
+## 📎 Resumo
+
+- Config de **compile-time** (`config.exs`, `dev.exs`, `prod.exs`) é "queimada" no artefato;
+  config de **runtime** (`config/runtime.exs`) é avaliada **quando a app inicia** no servidor.
+- Num **release**, só o `runtime.exs` viaja e é avaliado lá — por isso ele é o lugar de tudo que
+  depende do ambiente de execução, **incluindo segredos**.
+- Leia variáveis com **`System.fetch_env!/1`** (obrigatórias, explode se faltar) e
+  **`System.get_env/2`** (opcionais, com padrão). Variáveis são sempre **strings** — converta
+  tipos.
+- Os quatro clássicos do Phoenix: **`SECRET_KEY_BASE`**, **`DATABASE_URL`**, **`PHX_HOST`** e
+  **`PORT`**. Gere a chave com `mix phx.gen.secret`.
+- Use **`config_env()`**, nunca `Mix.env()`, dentro de `runtime.exs` — o `Mix` não existe num
+  release.
+- **Nunca** commite segredos: versione só a **estrutura** que lê variáveis; os **valores** ficam
+  no ambiente/secrets manager. Faça a app **falhar no boot** quando um segredo obrigatório faltar.
+
+## ➡️ Próximos passos
+
+Agora que sua app lê config e segredos do ambiente em runtime, o passo natural é **empacotá-la**
+num formato portátil que injeta essas variáveis de forma limpa e roda igual em qualquer lugar.
+É o que faz um **container Docker**.
+
+👉 [Docker](./docker)

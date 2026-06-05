@@ -1,0 +1,615 @@
+---
+sidebar_position: 3
+title: "Migrations"
+description: "Versionar o schema do banco com migrations: criar e alterar tabelas, colunas e índices."
+---
+
+# Migrations
+
+Banco de dados também tem "código", e esse código precisa evoluir junto com a aplicação:
+hoje a tabela de usuários tem três colunas, amanhã ganha um campo de telefone, depois um
+índice para acelerar buscas. Como garantir que **todo mundo** — você, seu colega, o
+servidor de produção — aplique exatamente as mesmas mudanças, na mesma ordem? A resposta do
+Ecto são as **migrations**: arquivos versionados que descrevem cada alteração na estrutura
+do banco.
+
+## 🎯 O que você vai aprender
+
+- O que é uma **migration** e por que versionar o schema do banco com elas.
+- Como **gerar** uma migration com `mix ecto.gen.migration` e o que vai dentro dela.
+- A função `change/0` e quando trocá-la pelo par `up/0` e `down/0`.
+- Como **criar e alterar tabelas** com `create table`, `add`, `modify` e `remove`.
+- **Tipos de coluna** e opções como `null:`, `default:` e o atalho `timestamps()`.
+- Como criar **índices** (`create index`) e índices únicos (`create unique_index`).
+- Como definir **chaves estrangeiras** com `references`.
+- Como **aplicar** com `mix ecto.migrate` e **reverter** com `mix ecto.rollback`.
+
+## 📖 O que é uma migration
+
+Uma migration é um **arquivo Elixir** que descreve uma mudança na estrutura do banco: criar
+uma tabela, adicionar uma coluna, criar um índice. Cada arquivo recebe um **carimbo de
+tempo** no nome (algo como `20260604120000_create_usuarios.exs`), e o Ecto guarda numa
+tabela especial do próprio banco (`schema_migrations`) **quais** migrations já rodaram.
+
+Assim o Ecto sabe a diferença entre o que **já** foi aplicado e o que ainda **falta**. Você
+pode clonar o projeto numa máquina nova, rodar um comando e ter o banco montado do zero, na
+ordem certa, sem ninguém precisar lembrar a sequência de `ALTER TABLE` na mão.
+
+:::tip[Vindo de POO]
+Se você vem do mundo Java/.NET, isso é exatamente o papel do **Flyway**, do **Liquibase**
+ou das **EF Migrations** do Entity Framework. A ideia é a mesma: versionar o schema em
+arquivos que rodam em ordem, com um histórico do que já foi aplicado.
+
+A diferença principal é que, no Ecto, a migration é **código Elixir** usando uma DSL
+(`create table`, `add`, `create index`), não XML nem SQL puro. E, como você vai ver, muitas
+migrations sabem se **desfazer sozinhas** — algo que no Flyway costuma exigir um script
+`undo` escrito à parte.
+:::
+
+## 📖 Setup: o que você precisa ter rodando
+
+As migrations do Ecto convertem a DSL em comandos SQL e os enviam para um banco **real**.
+Para acompanhar a lição você precisa de:
+
+- **PostgreSQL** rodando (local, Docker, ou um serviço gerenciado).
+- As dependências **`ecto_sql`** e **`postgrex`** no `mix.exs`.
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:ecto_sql, "~> 3.12"},
+    {:postgrex, "~> 0.19"}
+  ]
+end
+```
+
+Esta lição **continua o mesmo projeto** da [Introdução ao Ecto](./introducao-ecto): assume que
+você já criou o `MeuApp.Repo` (em `lib/meu_app/repo.ex`), já configurou a conexão em
+`config/config.exs` e já adicionou o `MeuApp.Repo` à **árvore de supervisão**. Se você seguiu
+aquela lição, está tudo pronto — siga em frente:
+
+```bash
+mix deps.get
+
+# Cria o banco definido na config (precisa do Postgres no ar)
+mix ecto.create
+```
+
+Confirme que o `MeuApp.Repo` está na lista `ecto_repos` da sua aplicação (em
+`config/config.exs`), para que os comandos `mix ecto.*` saibam qual repositório usar:
+
+```elixir
+# config/config.exs
+config :meu_app, ecto_repos: [MeuApp.Repo]
+```
+
+:::note[Começando um projeto novo do zero?]
+Se você **não** passou pela Introdução e quer gerar o Repo e a configuração de uma vez, existe o
+atalho `mix ecto.gen.repo -r MeuApp.Repo` — ele cria `lib/meu_app/repo.ex` e o bloco de config.
+Mas atenção a dois pontos: (1) **não** rode esse comando se você **já criou** o Repo na
+Introdução, ou vai duplicar arquivo e configuração; e (2) o `ecto.gen.repo` **não** adiciona o
+Repo à árvore de supervisão — você ainda precisa incluir `MeuApp.Repo` nos `children` do
+`application.ex` na mão (o Passo 4 da Introdução), senão o Repo nunca inicia e as consultas
+falham com "could not lookup Ecto repo".
+:::
+
+Com o Postgres no ar e o banco criado, estamos prontos para a primeira migration.
+
+## 📖 Gerando uma migration
+
+Você quase nunca cria o arquivo na mão. O comando abaixo gera um esqueleto já com o carimbo
+de tempo e o módulo correto:
+
+```bash
+mix ecto.gen.migration create_usuarios
+```
+
+Saída:
+
+```
+* creating priv/repo/migrations/20260604120000_create_usuarios.exs
+```
+
+O arquivo gerado vem praticamente vazio, só com a estrutura:
+
+```elixir
+defmodule MeuApp.Repo.Migrations.CreateUsuarios do
+  use Ecto.Migration
+
+  def change do
+  end
+end
+```
+
+Três coisas valem destaque:
+
+- O **nome do arquivo** começa com um carimbo de tempo. É ele que define a **ordem** de
+  execução — migrations rodam em ordem crescente desse número.
+- `use Ecto.Migration` traz a DSL (`create`, `table`, `add`, `index`...).
+- A função `change/0` é onde você descreve a mudança. É nela que mais vamos trabalhar.
+
+## 📖 `change/0`: descrevendo a mudança
+
+Vamos preencher a migration para criar a tabela `usuarios`:
+
+```elixir
+defmodule MeuApp.Repo.Migrations.CreateUsuarios do
+  use Ecto.Migration
+
+  def change do
+    create table(:usuarios) do
+      add :nome, :string, null: false
+      add :email, :string, null: false
+      add :idade, :integer
+      add :ativo, :boolean, default: true, null: false
+
+      timestamps()
+    end
+  end
+end
+```
+
+Lendo de cima para baixo:
+
+- `create table(:usuarios) do ... end` cria a tabela `usuarios`. Por padrão, o Ecto já
+  adiciona uma coluna `id` como **chave primária** auto-incrementável — você não precisa
+  declará-la.
+- `add :nome, :string, null: false` adiciona a coluna `nome` do tipo texto e **proíbe**
+  valores nulos (vira `NOT NULL` no banco).
+- `add :idade, :integer` adiciona uma coluna numérica que **aceita** nulo (o padrão).
+- `add :ativo, :boolean, default: true, null: false` define um valor **padrão** no nível do
+  banco: linhas inseridas sem informar `ativo` recebem `true`.
+- `timestamps()` é um atalho que adiciona **duas** colunas: `inserted_at` e `updated_at`,
+  ambas do tipo data/hora. O Ecto preenche e atualiza essas colunas automaticamente quando
+  você usa schemas (assunto da próxima lição).
+
+:::warning[Tipo de `timestamps()`: naive vs UTC]
+Por padrão, o `timestamps()` cria as colunas como **`:naive_datetime`** (data/hora **sem** fuso).
+Se o resto do seu modelo trabalha com **UTC** — por exemplo, colunas declaradas como
+`:utc_datetime` —, você deve pedir explicitamente o mesmo tipo no `timestamps()`, **tanto na
+migration quanto no schema**:
+
+```elixir
+# na migration:
+timestamps(type: :utc_datetime)
+```
+
+Misturar os dois (coluna `:utc_datetime` no schema com `timestamps()` naive na migration, ou
+vice-versa) gera **erro de cast** ao gravar/ler. Decida cedo se o projeto é UTC ou naive e seja
+consistente. Neste curso, sempre que usarmos `:utc_datetime` nas colunas, usaremos também
+`timestamps(type: :utc_datetime)`.
+:::
+
+A grande sacada da `change/0` é que o Ecto sabe **inverter** o que você descreveu. Se a
+migration cria uma tabela, reverter significa **derrubar** a tabela — e o Ecto deduz isso
+sozinho, sem você escrever nada a mais.
+
+## 📖 Tipos de coluna mais comuns
+
+O segundo argumento de `add` é o **tipo** da coluna. Os mais usados:
+
+| Tipo Ecto      | Vira no Postgres        | Para quê                          |
+| -------------- | ----------------------- | --------------------------------- |
+| `:string`      | `varchar(255)`          | textos curtos (nome, email)       |
+| `:text`        | `text`                  | textos longos (descrição, corpo)  |
+| `:integer`     | `integer`               | números inteiros                  |
+| `:bigint`      | `bigint`                | inteiros grandes                  |
+| `:float`       | `float`                 | números com ponto flutuante       |
+| `:decimal`     | `numeric`               | valores monetários (sem erro de arredondamento) |
+| `:boolean`     | `boolean`               | verdadeiro/falso                  |
+| `:date`        | `date`                  | só a data                         |
+| `:utc_datetime`| `timestamp`             | data e hora                       |
+| `:map`         | `jsonb`                 | dados estruturados/JSON           |
+| `:binary_id`   | `uuid`                  | identificadores UUID              |
+
+Para dinheiro, prefira `:decimal` com precisão definida — `add :preco, :decimal, precision:
+10, scale: 2` — em vez de `:float`, que sofre de erros de arredondamento.
+
+## 📖 Alterando uma tabela existente: `add`, `modify`, `remove`
+
+Nunca edite uma migration **já aplicada** em produção para mudar uma tabela. O caminho é
+gerar uma **nova** migration que descreve a alteração. Vamos adicionar um telefone e tornar
+o email único de tamanho maior:
+
+```bash
+mix ecto.gen.migration add_telefone_to_usuarios
+```
+
+```elixir
+defmodule MeuApp.Repo.Migrations.AddTelefoneToUsuarios do
+  use Ecto.Migration
+
+  def change do
+    alter table(:usuarios) do
+      add :telefone, :string
+      modify :email, :string, size: 320
+      remove :idade
+    end
+  end
+end
+```
+
+- `alter table(:usuarios)` abre a tabela existente para mudanças.
+- `add :telefone, :string` adiciona uma coluna nova.
+- `modify :email, :string, size: 320` **altera** o tipo/tamanho de uma coluna existente.
+- `remove :idade` **derruba** a coluna `idade`.
+
+:::warning
+`remove :idade` (sem mais argumentos) **não é reversível** com `change/0`: para recriar a
+coluna o Ecto precisaria saber qual era o tipo dela, e essa informação se perdeu. O mesmo
+vale para `modify` sem a forma de três valores. Em casos assim, ou você usa a versão com
+tipo — `remove :idade, :integer` — ou parte para o par `up/0` e `down/0`, que veremos a
+seguir.
+:::
+
+## 📖 `up/0` e `down/0`: controle total
+
+`change/0` é ótima quando o Ecto consegue **deduzir** o inverso. Mas algumas operações são
+**ambíguas** ou **destrutivas** — converter dados, executar SQL bruto, preencher uma coluna
+nova. Nesses casos, você escreve **duas** funções:
+
+- `up/0` — o que acontece ao **aplicar** (`mix ecto.migrate`).
+- `down/0` — o que acontece ao **reverter** (`mix ecto.rollback`).
+
+```elixir
+defmodule MeuApp.Repo.Migrations.RenomearColunaNome do
+  use Ecto.Migration
+
+  def up do
+    rename table(:usuarios), :nome, to: :nome_completo
+  end
+
+  def down do
+    rename table(:usuarios), :nome_completo, to: :nome
+  end
+end
+```
+
+Aqui você diz explicitamente como ir e como voltar. Use `up/0`/`down/0` sempre que a
+reversão não for óbvia, ou quando precisar rodar SQL diretamente com `execute/1`:
+
+```elixir
+def up do
+  execute "UPDATE usuarios SET ativo = true WHERE ativo IS NULL"
+end
+
+def down do
+  execute "UPDATE usuarios SET ativo = NULL WHERE ativo = true"
+end
+```
+
+Existe ainda `execute/2`, que recebe o comando de `up` e o de `down` numa só chamada — útil
+para manter o par junto:
+
+```elixir
+def change do
+  execute(
+    "CREATE EXTENSION IF NOT EXISTS citext",
+    "DROP EXTENSION IF EXISTS citext"
+  )
+end
+```
+
+## 📖 Índices: acelerando buscas
+
+Um **índice** faz o banco encontrar linhas rapidamente por uma coluna, em vez de varrer a
+tabela inteira. Se você busca usuários por `email` o tempo todo, um índice nessa coluna vale
+ouro.
+
+```elixir
+defmodule MeuApp.Repo.Migrations.AddIndicesUsuarios do
+  use Ecto.Migration
+
+  def change do
+    create index(:usuarios, [:nome])
+    create unique_index(:usuarios, [:email])
+    create index(:usuarios, [:ativo, :inserted_at])
+  end
+end
+```
+
+- `create index(:usuarios, [:nome])` cria um índice comum na coluna `nome`.
+- `create unique_index(:usuarios, [:email])` cria um índice **único**: o banco passa a
+  **proibir** dois usuários com o mesmo email. É a forma correta de garantir unicidade — a
+  validação no schema, sozinha, não é à prova de condições de corrida.
+- `create index(:usuarios, [:ativo, :inserted_at])` cria um índice **composto**, sobre duas
+  colunas — ótimo para consultas que filtram por `ativo` e ordenam por data.
+
+Índices também aceitam um nome customizado e a opção de criação concorrente (sem travar a
+tabela) em bancos grandes:
+
+```elixir
+create index(:usuarios, [:email], name: :usuarios_email_idx)
+```
+
+## 📖 Chaves estrangeiras com `references`
+
+Para ligar uma tabela a outra — por exemplo, cada `post` pertence a um `usuario` — usamos
+`references`, que cria a coluna **e** a restrição de chave estrangeira:
+
+```elixir
+defmodule MeuApp.Repo.Migrations.CreatePosts do
+  use Ecto.Migration
+
+  def change do
+    create table(:posts) do
+      add :titulo, :string, null: false
+      add :corpo, :text
+      add :usuario_id, references(:usuarios, on_delete: :delete_all), null: false
+
+      timestamps()
+    end
+
+    create index(:posts, [:usuario_id])
+  end
+end
+```
+
+- `references(:usuarios, ...)` cria a coluna `usuario_id` apontando para a `id` da tabela
+  `usuarios`. O banco passa a **garantir** que todo `usuario_id` aponta para um usuário que
+  existe.
+- `on_delete: :delete_all` define o que acontece quando o usuário é apagado: aqui, seus
+  posts são apagados junto. Outras opções comuns são `:nilify_all` (zera a referência) e
+  `:nothing` (o padrão — impede apagar o usuário se houver posts).
+- O `create index(:posts, [:usuario_id])` é quase sempre necessário: o Postgres **não** cria
+  índice automaticamente para a coluna de chave estrangeira, e sem ele as buscas e os
+  `on_delete` ficam lentos.
+
+:::tip[Vindo de POO]
+Em um ORM como o Entity Framework, a chave estrangeira costuma "aparecer" a partir de uma
+propriedade de navegação na sua entidade. No Ecto, a separação é mais explícita e isso é
+proposital: a **migration** cuida da estrutura do banco (a coluna e a restrição), enquanto a
+**associação** entre os dados fica no **schema** (próxima lição). Estrutura e mapeamento são
+camadas distintas.
+:::
+
+## 📖 Rodando e revertendo
+
+Com as migrations escritas, dois comandos comandam o show:
+
+```bash
+# Aplica todas as migrations pendentes, em ordem
+mix ecto.migrate
+
+# Desfaz a ÚLTIMA migration aplicada
+mix ecto.rollback
+
+# Desfaz as 3 últimas
+mix ecto.rollback --step 3
+
+# Volta o banco ao zero (desfaz tudo)
+mix ecto.rollback --all
+```
+
+O `mix ecto.migrate` olha a tabela `schema_migrations`, descobre o que ainda **não** rodou e
+aplica na ordem dos carimbos de tempo. O `mix ecto.rollback` faz o caminho inverso: chama o
+`down/0` (ou o inverso deduzido pelo `change/0`) da última migration aplicada.
+
+Para inspecionar o estado a qualquer momento:
+
+```bash
+mix ecto.migrations
+```
+
+```
+Status    Migration ID    Migration Name
+--------------------------------------------------
+  up      20260604120000  create_usuarios
+  up      20260604130000  add_indices_usuarios
+  down    20260604140000  create_posts
+```
+
+`up` significa "aplicada"; `down`, "ainda não aplicada". Esse comando é seu mapa quando algo
+parece fora de sincronia.
+
+## 🧪 Experimente no IEx
+
+Boa parte do trabalho com migrations é via terminal, mas você pode disparar e inspecionar
+pelo **IEx** também. Abra com `iex -S mix` (assim a aplicação e o `Repo` ficam carregados):
+
+```elixir
+# 1. Aplica as migrations pendentes a partir do IEx
+iex> Ecto.Migrator.run(MeuApp.Repo, :up, all: true)
+[20260604120000, 20260604130000]   # => lista das versões aplicadas agora
+
+# 2. Quais versões já estão no banco?
+iex> Ecto.Migrator.migrations(MeuApp.Repo)
+# => [{:up, 20260604120000, "create_usuarios"}, {:up, 20260604130000, "add_indices_usuarios"}]
+
+# 3. Reverte a última (uma versão para baixo)
+iex> Ecto.Migrator.run(MeuApp.Repo, :down, step: 1)
+[20260604130000]   # => versão revertida
+
+# 4. Rodar SQL direto para conferir a estrutura criada
+iex> MeuApp.Repo.query!("SELECT column_name FROM information_schema.columns WHERE table_name = 'usuarios'")
+# => %Postgrex.Result{rows: [["id"], ["nome"], ["email"], ["ativo"], ["inserted_at"], ["updated_at"]], ...}
+```
+
+No dia a dia você vai usar `mix ecto.migrate` no terminal; o `Ecto.Migrator` é útil quando
+precisa controlar migrations dentro de código (em testes, releases ou tarefas).
+
+## ⚠️ Erros comuns
+
+:::warning
+**Migration não reversível.** Se você usar uma operação que o Ecto não sabe inverter dentro
+de `change/0`, o `mix ecto.rollback` falha com `Ecto.MigrationError`:
+
+```
+** (Ecto.MigrationError) cannot reverse migration command: remove :idade
+You will need to explicitly define up/0 and down/0 in your migration
+```
+
+A correção é uma das duas: usar a forma com tipo (`remove :idade, :integer`) ou escrever
+`up/0` e `down/0` na mão.
+:::
+
+Outros tropeços frequentes:
+
+- **Ordem de dependências.** Uma tabela com `references(:usuarios, ...)` precisa que a tabela
+  `usuarios` **já exista**. Como as migrations rodam por carimbo de tempo, gere a migration
+  da tabela referenciada **antes** — ou coloque ambas as criações na ordem certa dentro de
+  uma só migration. Inverter isso gera erro de "relação não existe".
+- **Editar uma migration já aplicada.** Depois que uma migration rodou em produção, ela está
+  "congelada". Mudar o arquivo **não** reaplica nada — o Ecto já a marcou como `up`. Gere uma
+  **nova** migration para a alteração.
+- **Esquecer o índice na chave estrangeira.** O Postgres não cria índice para a coluna de FK
+  automaticamente. Sem ele, deletes em cascata e joins ficam lentos. Adicione `create
+  index(:posts, [:usuario_id])`.
+- **Garantir unicidade só no schema.** Validar unicidade apenas com `unique_constraint` no
+  changeset não basta: sob concorrência, dois inserts simultâneos passam. A garantia real é o
+  `create unique_index` na migration.
+- **Rodar `change/0` com `execute` de SQL irreversível.** Se você chama `execute/1` (uma
+  string só) dentro de `change/0`, o Ecto não sabe revertê-lo. Use `execute/2` (ida e volta)
+  ou `up/0`/`down/0`.
+
+## ✏️ Exercícios
+
+Tente cada um **antes** de abrir a solução. Você pode gerar as migrations de verdade com
+`mix ecto.gen.migration` e rodá-las contra um Postgres local.
+
+**1. 🟢** Escreva o corpo de uma migration que cria a tabela `categorias` com uma coluna
+`nome` (texto, não nula) e os timestamps automáticos. Use `change/0`.
+
+**2. 🟢** Em uma nova migration, crie um **índice único** sobre a coluna `nome` da tabela
+`categorias`, de forma que não existam duas categorias com o mesmo nome.
+
+**3. 🟡** Escreva uma migration que cria a tabela `produtos` com: `nome` (texto, não nulo),
+`preco` (decimal com 10 dígitos e 2 casas), `disponivel` (booleano, padrão `true`, não nulo)
+e uma chave estrangeira `categoria_id` referenciando `categorias`. Não esqueça o índice da
+FK.
+
+**4. 🟡** Você adicionou por engano a coluna `idade` em `produtos` e quer removê-la. Escreva
+uma migration **reversível** que remova essa coluna (lembre: `remove` sem tipo não é
+reversível).
+
+**5. 🔴** Crie uma migration que adiciona a coluna `slug` (texto) à tabela `produtos` e, no
+mesmo arquivo, **preenche** o slug das linhas já existentes com uma versão do nome em
+minúsculas. A migration precisa ser **reversível**: ao reverter, a coluna deve sumir. Use
+`up/0` e `down/0`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule MeuApp.Repo.Migrations.CreateCategorias do
+  use Ecto.Migration
+
+  def change do
+    create table(:categorias) do
+      add :nome, :string, null: false
+
+      timestamps()
+    end
+  end
+end
+```
+
+**2.**
+
+```elixir
+defmodule MeuApp.Repo.Migrations.AddUniqueIndexToCategorias do
+  use Ecto.Migration
+
+  def change do
+    create unique_index(:categorias, [:nome])
+  end
+end
+```
+
+**3.**
+
+```elixir
+defmodule MeuApp.Repo.Migrations.CreateProdutos do
+  use Ecto.Migration
+
+  def change do
+    create table(:produtos) do
+      add :nome, :string, null: false
+      add :preco, :decimal, precision: 10, scale: 2, null: false
+      add :disponivel, :boolean, default: true, null: false
+      add :categoria_id, references(:categorias, on_delete: :nilify_all)
+
+      timestamps()
+    end
+
+    create index(:produtos, [:categoria_id])
+  end
+end
+```
+
+**4.**
+
+```elixir
+defmodule MeuApp.Repo.Migrations.RemoveIdadeFromProdutos do
+  use Ecto.Migration
+
+  def change do
+    alter table(:produtos) do
+      # informar o tipo torna o remove reversível:
+      # ao reverter, o Ecto recria a coluna :idade como :integer
+      remove :idade, :integer
+    end
+  end
+end
+```
+
+**5.**
+
+```elixir
+defmodule MeuApp.Repo.Migrations.AddSlugToProdutos do
+  use Ecto.Migration
+
+  def up do
+    alter table(:produtos) do
+      add :slug, :string
+    end
+
+    # garante que a coluna existe antes do UPDATE
+    flush()
+
+    execute "UPDATE produtos SET slug = lower(nome)"
+  end
+
+  def down do
+    alter table(:produtos) do
+      remove :slug
+    end
+  end
+end
+```
+
+Usamos `up/0`/`down/0` porque há um `execute` de SQL que o Ecto não saberia reverter
+sozinho. O `flush()` força o Ecto a aplicar o `add :slug` **antes** de rodar o `UPDATE` que
+depende dessa coluna. No `down/0`, basta remover a coluna — e como demos o passo de volta
+explicitamente, a migration é totalmente reversível.
+
+</details>
+
+## 📎 Resumo
+
+- **Migrations** versionam a estrutura do banco em arquivos Elixir com carimbo de tempo; o
+  Ecto registra o que já rodou em `schema_migrations`.
+- Gere com `mix ecto.gen.migration nome`; descreva a mudança em `change/0`, que o Ecto sabe
+  **inverter** automaticamente na maioria dos casos.
+- Use `create table` + `add` para criar; `alter table` com `add`, `modify` e `remove` para
+  alterar. Opções importantes: `null:`, `default:` e o atalho `timestamps()`.
+- Quando a reversão é ambígua ou você precisa de SQL bruto, escreva `up/0` e `down/0` (ou
+  `execute/2`).
+- **Índices** aceleram buscas: `create index` para comuns e `create unique_index` para
+  garantir unicidade no nível do banco.
+- **Chaves estrangeiras** vêm de `references`, com `on_delete:` controlando o comportamento —
+  e quase sempre acompanhadas de um índice na coluna de FK.
+- Aplique com `mix ecto.migrate`, reverta com `mix ecto.rollback`, e inspecione com `mix
+  ecto.migrations`.
+
+## ➡️ Próximos passos
+
+A migration cuida da **estrutura** do banco — as colunas, os tipos, as restrições. Mas como
+o seu código Elixir enxerga essas tabelas como dados que dá para validar e manipular? É aí
+que entram os **schemas**, que mapeiam tabelas para structs e trazem os changesets para
+validar dados antes de gravar.
+
+👉 [Schemas](./schemas)

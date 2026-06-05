@@ -1,0 +1,580 @@
+---
+sidebar_position: 3
+title: "Estado com processos"
+description: "Como um processo guarda estado com um loop recursivo de receive: o servidor feito à mão que motiva o GenServer."
+---
+
+# Estado com processos
+
+Se tudo em Elixir é **imutável**, como um programa guarda algo que **muda com o tempo** —
+um contador que sobe, um carrinho que ganha itens, uma configuração que é atualizada? A
+resposta é elegante e vai parecer mágica no começo: o estado vive **dentro de um processo**,
+preso em um **loop recursivo**. Nesta lição vamos construir esse mecanismo do zero, à mão.
+No fim você vai entender exatamente o que o `GenServer` (próxima lição) faz por baixo.
+
+## 🎯 O que você vai aprender
+
+- Por que **imutabilidade não impede estado**: o estado vive como argumento de um loop.
+- Como um processo mantém estado com um **loop recursivo** de `receive`.
+- O padrão **request/response**: o cliente envia `{pedido, self()}` e espera a resposta.
+- Por que escrever isso à mão é **trabalhoso** — e por que o `GenServer` existe.
+
+## 📖 O paradoxo: estado sem mutação
+
+Em Elixir você não consegue "mudar" uma variável no sentido de POO. Se você faz `n = n + 1`,
+você não alterou o `n` antigo — criou um **valor novo** e religou o nome a ele. Então como
+manter um contador que precisa lembrar do valor entre uma chamada e outra?
+
+A pista está na **recursão**. Pense numa função que chama a si mesma passando o "estado
+atual" como argumento. A cada volta, ela calcula um **novo** estado e chama a si mesma com
+esse novo valor:
+
+```elixir
+defp loop(estado) do
+  # ... faz algo, calcula um novo_estado ...
+  loop(novo_estado)
+end
+```
+
+O `estado` nunca é mutado. Ele é simplesmente **passado adiante** para a próxima chamada. O
+"valor atual" do contador é o argumento da chamada recursiva que está rodando **agora**.
+
+Falta uma peça: o loop não pode só girar sozinho — ele precisa **esperar instruções** de
+fora (incrementa? consulta?). Essa peça é o `receive`, que faz o processo **bloquear** até
+chegar uma mensagem. Juntando recursão com `receive`, nasce um **servidor com estado**.
+
+## 📖 O ciclo de vida de um servidor à mão
+
+A ideia, em três passos que se repetem para sempre:
+
+1. **Esperar** uma mensagem com `receive`.
+2. **Calcular** o novo estado a partir da mensagem e do estado atual.
+3. **Chamar a si mesmo** (`loop/1`) com esse novo estado, voltando ao passo 1.
+
+Vamos construir um **contador**. Primeiro o coração — o loop:
+
+```elixir
+defmodule Contador do
+  defp loop(estado) do
+    receive do
+      :incrementar ->
+        loop(estado + 1)
+    end
+  end
+end
+```
+
+Leia com calma: o processo fica parado em `receive` até chegar `:incrementar`. Quando chega,
+ele calcula `estado + 1` e chama `loop/1` de novo com esse valor. O processo volta a ficar
+parado, agora "lembrando" do número maior. O estado vive **só** na pilha de chamadas desse
+processo — ninguém de fora consegue tocá-lo diretamente.
+
+Para **dar a partida** no processo, usamos `spawn`, que cria um processo e devolve o `pid`:
+
+```elixir
+def start(inicial \\ 0) do
+  spawn(fn -> loop(inicial) end)
+end
+```
+
+## 📖 Request/response: como conversar com o servidor
+
+Incrementar é fácil: basta mandar uma mensagem e seguir a vida — não precisamos de resposta.
+Isso é um **cast** (envio sem retorno):
+
+```elixir
+def incrementar(pid) do
+  send(pid, :incrementar)
+  :ok
+end
+```
+
+Mas e **consultar** o valor atual? Aqui está o pulo do gato. O servidor não pode simplesmente
+"retornar" algo — ele só sabe receber mensagens. Então o **cliente** precisa dizer ao
+servidor **para onde** mandar a resposta. E o cliente conhece o próprio endereço: `self()`,
+que é o `pid` de **quem está chamando**.
+
+O padrão é: o cliente envia `{:valor, self()}`, e logo em seguida fica em um `receive`
+esperando a resposta voltar.
+
+```elixir
+def valor(pid) do
+  send(pid, {:valor, self()})
+
+  receive do
+    {:resposta, valor} -> valor
+  after
+    1_000 -> {:error, :timeout}
+  end
+end
+```
+
+Repare no `after 1_000`: se a resposta não chegar em 1 segundo, desistimos com um erro de
+_timeout_. Sem isso, o cliente ficaria **travado para sempre** caso o servidor morresse ou
+nunca respondesse. Esperar resposta sem _timeout_ é pedir para o programa congelar.
+
+Do lado do servidor, o loop ganha uma nova cláusula para esse pedido. Ela manda a resposta
+de volta para `quem` pediu e continua o loop **sem mudar** o estado:
+
+```elixir
+defp loop(estado) do
+  receive do
+    :incrementar ->
+      loop(estado + 1)
+
+    {:valor, quem} ->
+      send(quem, {:resposta, estado})
+      loop(estado)
+  end
+end
+```
+
+Esse é o **request/response** completo: o cliente embute o próprio `pid` no pedido, o
+servidor responde para esse `pid`, e o cliente — que estava esperando em `receive` — pega a
+resposta. Juntando tudo:
+
+```elixir
+defmodule Contador do
+  # ---- API do cliente (roda no processo de quem chama) ----
+  def start(inicial \\ 0) do
+    spawn(fn -> loop(inicial) end)
+  end
+
+  def incrementar(pid) do
+    send(pid, :incrementar)
+    :ok
+  end
+
+  def valor(pid) do
+    send(pid, {:valor, self()})
+
+    receive do
+      {:resposta, valor} -> valor
+    after
+      1_000 -> {:error, :timeout}
+    end
+  end
+
+  # ---- O servidor (roda dentro do processo criado por spawn) ----
+  defp loop(estado) do
+    receive do
+      :incrementar ->
+        loop(estado + 1)
+
+      {:valor, quem} ->
+        send(quem, {:resposta, estado})
+        loop(estado)
+    end
+  end
+end
+```
+
+Salve isso em `contador.exs` e rode com `elixir contador.exs` adicionando umas chamadas no
+fim, ou cole no IEx. O comportamento real:
+
+```elixir
+pid = Contador.start()
+Contador.valor(pid)        # => 0
+Contador.incrementar(pid)  # => :ok
+Contador.incrementar(pid)  # => :ok
+Contador.incrementar(pid)  # => :ok
+Contador.valor(pid)        # => 3
+```
+
+:::tip[Vindo de POO]
+Esse processo se parece muito com um **objeto vivo**: ele tem um estado interno (o número),
+e você interage com ele mandando "mensagens" (`incrementar`, `valor`), que lembram chamadas
+de método. Mas há diferenças fundamentais:
+
+- O estado é **realmente privado**: não existe um `contador.valor` para ler por fora.
+  A **única** forma de tocar no estado é enviar uma mensagem e deixar o servidor processá-la.
+- O servidor processa **uma mensagem de cada vez**, em ordem de chegada. Não existe
+  concorrência **dentro** do processo — logo, **não há _race condition_** sobre esse estado,
+  e você nunca precisa de `synchronized`, `lock` ou `mutex`. A serialização vem de graça.
+- Em vez de uma thread compartilhando memória, cada "objeto" é um processo isolado que só
+  conversa por mensagens. É o modelo de **atores**, e é o que torna o Elixir tão bom em
+  concorrência.
+
+Pense nele como um objeto onde **todo método é, na prática, uma mensagem enfileirada**.
+:::
+
+## 📖 Trocando o contador por um armazenamento chave-valor
+
+O mesmo esqueleto serve para guardar **qualquer** estado — basta trocar o tipo do estado e
+as cláusulas do `receive`. Aqui o estado é um **map**, e temos `put` (cast) e `get`
+(request/response):
+
+```elixir
+defmodule KV do
+  def start do
+    spawn(fn -> loop(%{}) end)
+  end
+
+  def put(pid, chave, valor) do
+    send(pid, {:put, chave, valor})
+    :ok
+  end
+
+  def get(pid, chave) do
+    send(pid, {:get, chave, self()})
+
+    receive do
+      {:resposta, valor} -> valor
+    after
+      1_000 -> {:error, :timeout}
+    end
+  end
+
+  defp loop(estado) do
+    receive do
+      {:put, chave, valor} ->
+        loop(Map.put(estado, chave, valor))
+
+      {:get, chave, quem} ->
+        send(quem, {:resposta, Map.get(estado, chave)})
+        loop(estado)
+    end
+  end
+end
+```
+
+E em ação:
+
+```elixir
+pid = KV.start()
+KV.put(pid, :nome, "Ana")    # => :ok
+KV.put(pid, :cidade, "Recife")  # => :ok
+KV.get(pid, :nome)           # => "Ana"
+KV.get(pid, :cidade)         # => "Recife"
+KV.get(pid, :ausente)        # => nil
+```
+
+Repare como `Contador` e `KV` têm a **mesma forma**: uma função `start`, funções de API que
+mandam mensagens, e um `loop/1` recursivo que casa padrões e devolve para o `loop` com o
+novo estado. Essa repetição não é coincidência — é justamente o que o `GenServer` vai
+abstrair.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e brinque com as peças **isoladas**, antes do servidor completo. Assim
+você vê `spawn`, `send`, `receive` e `self` funcionando sozinhos:
+
+```elixir
+# 1. Quem sou eu? self() é o pid do processo atual (o próprio IEx)
+iex> self()
+#PID<0.110.0>
+
+# 2. Criar um processo que espera UMA mensagem e responde a quem pediu
+iex> pid = spawn(fn ->
+...>   receive do
+...>     {:ola, quem} -> send(quem, {:resposta, "oi de volta"})
+...>   end
+...> end)
+#PID<0.115.0>
+
+# 3. Ele está vivo? (ainda parado no receive)
+iex> Process.alive?(pid)
+true
+
+# 4. Mandar a mensagem com o NOSSO pid embutido e esperar a resposta
+iex> send(pid, {:ola, self()})
+{:ola, #PID<0.110.0>}
+iex> receive do
+...>   {:resposta, msg} -> msg
+...> end
+"oi de volta"
+
+# 5. Depois de responder, o processo terminou (não tinha loop!)
+iex> Process.alive?(pid)
+false
+```
+
+O passo 5 mostra por que precisamos do **loop**: sem ele, o `receive` trata **uma** mensagem
+e o processo morre. É a chamada recursiva `loop/1` que mantém o processo vivo e pronto para a
+próxima mensagem.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de chamar `loop/1` de novo** faz o processo morrer após a primeira mensagem.
+Toda cláusula do `receive` precisa terminar voltando para o loop (com o estado novo ou o
+mesmo). Se você esquecer em um caminho, o servidor "responde uma vez e some".
+
+```elixir
+defp loop(estado) do
+  receive do
+    :incrementar -> estado + 1   # ERRADO: não volta para loop/1!
+    # depois de incrementar uma vez, o processo termina
+  end
+end
+```
+
+O certo é `:incrementar -> loop(estado + 1)`.
+:::
+
+Outros tropeços frequentes:
+
+- **Esperar resposta sem `after` (timeout).** Se o servidor morrer ou nunca responder, o
+  cliente fica **travado para sempre** dentro do `receive`. Sempre tenha uma cláusula
+  `after` em chamadas síncronas.
+- **Confundir `self()` no cliente e no servidor.** Dentro da função de API, `self()` é o
+  `pid` de **quem chamou** — é exatamente esse que você quer enviar para o servidor responder.
+  Se você chamasse `self()` **dentro** do `loop`, pegaria o `pid` do **servidor**, e a
+  resposta voltaria para o lugar errado.
+- **Cláusula de `receive` que não casa com a mensagem enviada.** Se você manda
+  `{:valor, pid}` mas o `receive` só trata `:valor`, a mensagem fica **parada na caixa de
+  entrada** sem ser processada e o cliente dá _timeout_. Os padrões dos dois lados precisam
+  combinar.
+- **Achar que o estado é compartilhado.** Cada processo tem o **seu** estado, isolado.
+  Dois `Contador.start()` criam dois contadores independentes com `pids` diferentes.
+
+## ✏️ Exercícios
+
+Salve cada solução em um arquivo `.exs` e rode com `elixir arquivo.exs`, ou cole as
+definições no IEx. Tente **antes** de abrir a solução.
+
+**1. 🟢** Pegue o módulo `Contador` da lição e adicione uma função `decrementar/1` (cast,
+sem resposta) que diminui o estado em 1. Mostre uma sequência de chamadas que leve o
+contador de 0 até 2 e depois de volta para 1.
+
+**2. 🟢** Crie um processo "eco" com `spawn`: ele recebe `{:eco, mensagem, quem}` e devolve
+`{:resposta, mensagem}` para `quem`. Faça uma função `eco/2` (cliente) que envia e espera a
+resposta com `receive`. Teste com `eco(pid, "olá")`.
+
+**3. 🟡** Modifique o `Contador` para que `incrementar/2` aceite um **passo**: enviar
+`{:incrementar, passo}` deve somar `passo` ao estado. Mantenha o `valor/1` igual. Teste
+incrementando de 5 em 5.
+
+**4. 🟡** Adicione ao `KV` da lição uma operação `delete/2` (cast) que remove uma chave do
+map (dica: `Map.delete/2`). Comprove que, após deletar, `get/2` daquela chave devolve `nil`.
+
+**5. 🔴** Construa um servidor `Pilha` (stack) cujo estado é uma **lista**. Ele deve suportar:
+`push/2` (cast, coloca um elemento no topo) e `pop/1` (request/response, retira e **devolve**
+o elemento do topo). Se a pilha estiver vazia, `pop/1` deve devolver `:vazia`. Mostre uma
+sequência: empilhar 1, 2, 3 e desempilhar até esvaziar.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Contador do
+  def start(inicial \\ 0), do: spawn(fn -> loop(inicial) end)
+
+  def incrementar(pid), do: send(pid, :incrementar) && :ok
+  def decrementar(pid), do: send(pid, :decrementar) && :ok
+
+  def valor(pid) do
+    send(pid, {:valor, self()})
+
+    receive do
+      {:resposta, v} -> v
+    after
+      1_000 -> {:error, :timeout}
+    end
+  end
+
+  defp loop(estado) do
+    receive do
+      :incrementar -> loop(estado + 1)
+      :decrementar -> loop(estado - 1)
+      {:valor, quem} ->
+        send(quem, {:resposta, estado})
+        loop(estado)
+    end
+  end
+end
+
+pid = Contador.start()
+Contador.incrementar(pid)
+Contador.incrementar(pid)
+Contador.valor(pid)         # => 2
+Contador.decrementar(pid)
+Contador.valor(pid)         # => 1
+```
+
+**2.**
+
+```elixir
+pid = spawn(fn ->
+  receive do
+    {:eco, mensagem, quem} -> send(quem, {:resposta, mensagem})
+  end
+end)
+
+eco = fn pid, mensagem ->
+  send(pid, {:eco, mensagem, self()})
+
+  receive do
+    {:resposta, m} -> m
+  after
+    1_000 -> {:error, :timeout}
+  end
+end
+
+eco.(pid, "olá")   # => "olá"
+```
+
+(Este processo trata só uma mensagem; para repetir, faça um `loop` como nos servidores da
+lição.)
+
+**3.**
+
+```elixir
+defmodule Contador do
+  def start(inicial \\ 0), do: spawn(fn -> loop(inicial) end)
+
+  def incrementar(pid, passo) do
+    send(pid, {:incrementar, passo})
+    :ok
+  end
+
+  def valor(pid) do
+    send(pid, {:valor, self()})
+
+    receive do
+      {:resposta, v} -> v
+    after
+      1_000 -> {:error, :timeout}
+    end
+  end
+
+  defp loop(estado) do
+    receive do
+      {:incrementar, passo} -> loop(estado + passo)
+      {:valor, quem} ->
+        send(quem, {:resposta, estado})
+        loop(estado)
+    end
+  end
+end
+
+pid = Contador.start()
+Contador.incrementar(pid, 5)
+Contador.incrementar(pid, 5)
+Contador.valor(pid)   # => 10
+```
+
+**4.**
+
+```elixir
+defmodule KV do
+  def start, do: spawn(fn -> loop(%{}) end)
+
+  def put(pid, chave, valor) do
+    send(pid, {:put, chave, valor})
+    :ok
+  end
+
+  def delete(pid, chave) do
+    send(pid, {:delete, chave})
+    :ok
+  end
+
+  def get(pid, chave) do
+    send(pid, {:get, chave, self()})
+
+    receive do
+      {:resposta, v} -> v
+    after
+      1_000 -> {:error, :timeout}
+    end
+  end
+
+  defp loop(estado) do
+    receive do
+      {:put, chave, valor} -> loop(Map.put(estado, chave, valor))
+      {:delete, chave} -> loop(Map.delete(estado, chave))
+      {:get, chave, quem} ->
+        send(quem, {:resposta, Map.get(estado, chave)})
+        loop(estado)
+    end
+  end
+end
+
+pid = KV.start()
+KV.put(pid, :nome, "Ana")
+KV.get(pid, :nome)      # => "Ana"
+KV.delete(pid, :nome)
+KV.get(pid, :nome)      # => nil
+```
+
+**5.**
+
+```elixir
+defmodule Pilha do
+  def start, do: spawn(fn -> loop([]) end)
+
+  def push(pid, elemento) do
+    send(pid, {:push, elemento})
+    :ok
+  end
+
+  def pop(pid) do
+    send(pid, {:pop, self()})
+
+    receive do
+      {:resposta, v} -> v
+    after
+      1_000 -> {:error, :timeout}
+    end
+  end
+
+  defp loop(estado) do
+    receive do
+      {:push, elemento} ->
+        loop([elemento | estado])
+
+      {:pop, quem} ->
+        case estado do
+          [topo | resto] ->
+            send(quem, {:resposta, topo})
+            loop(resto)
+
+          [] ->
+            send(quem, {:resposta, :vazia})
+            loop([])
+        end
+    end
+  end
+end
+
+pid = Pilha.start()
+Pilha.push(pid, 1)
+Pilha.push(pid, 2)
+Pilha.push(pid, 3)
+Pilha.pop(pid)   # => 3
+Pilha.pop(pid)   # => 2
+Pilha.pop(pid)   # => 1
+Pilha.pop(pid)   # => :vazia
+```
+
+O estado é uma lista usada como pilha: `push` adiciona na **cabeça** (`[elemento | estado]`)
+e `pop` separa cabeça e cauda com pattern matching, devolvendo o topo e continuando o loop
+com o resto.
+
+</details>
+
+## 📎 Resumo
+
+- **Imutabilidade não impede estado.** O estado vive como **argumento** de um loop recursivo
+  dentro de um processo — cada volta passa um valor novo adiante, sem mutar nada.
+- O esqueleto de um servidor à mão é: `receive` espera uma mensagem, calcula o novo estado e
+  **chama `loop/1`** de novo com ele. Esquecer de voltar ao loop mata o processo.
+- **Request/response**: o cliente envia `{pedido, self()}` e fica em `receive` esperando; o
+  servidor responde para esse `pid`. Use sempre `after` para não travar para sempre.
+- Operações que **não** precisam de resposta (cast, como `incrementar` e `put`) só mandam a
+  mensagem e devolvem `:ok`.
+- O processo é como um **objeto vivo** com estado privado, que processa **uma mensagem de
+  cada vez** — sem _race conditions_, sem locks.
+- Escrever isso à mão é **repetitivo e cheio de detalhes** (loop, timeout, casar padrões dos
+  dois lados). Esse padrão é tão comum que o Elixir o empacota no `GenServer`.
+
+## ➡️ Próximos passos
+
+Antes de chegar ao `GenServer`, vale conhecer a forma **mais simples** de rodar trabalho em
+paralelo: quando você só quer disparar uma computação em outro processo e talvez pegar o
+resultado depois, sem manter estado. Para isso existe o `Task`.
+
+👉 [Task: concorrência simples](./task)

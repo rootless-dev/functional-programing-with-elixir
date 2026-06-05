@@ -1,0 +1,148 @@
+---
+sidebar_position: 2
+title: "Por que Elixir? Conheça a BEAM"
+description: "O que torna Elixir especial: a máquina virtual BEAM, concorrência, tolerância a falhas e produtividade."
+---
+
+# Por que Elixir? Conheça a BEAM
+
+Antes de escrever uma linha de código, vale entender **por que** Elixir existe e que
+problemas ele resolve excepcionalmente bem. Isso vai te ajudar a perceber quando Elixir
+é a ferramenta certa — e a apreciar as escolhas de design que veremos no curso.
+
+## 🎯 O que você vai aprender
+
+- O que é Elixir e qual a sua relação com Erlang e a **BEAM**.
+- Por que a BEAM é tão boa em **concorrência** e **tolerância a falhas**.
+- Onde Elixir brilha no mundo real e quem o usa.
+
+## 📖 O que é Elixir
+
+**Elixir** é uma linguagem funcional, dinâmica e compilada, criada por **José Valim** em
+2012. Ela roda sobre a **BEAM**, a máquina virtual do **Erlang** — a mesma tecnologia que
+operadoras de telecomunicações usam há décadas para manter sistemas no ar. A ela está
+ligada a lendária marca dos **"nove noves"** de disponibilidade (99,9999999%, ou alguns
+poucos segundos de indisponibilidade por ano), historicamente atribuída ao switch
+**AXD301** da Ericsson.
+
+:::note[Sobre os "nove noves"]
+Esse número virou folclore da comunidade Erlang e costuma ser citado de forma anedótica —
+é uma **marca histórica** que ilustra a vocação da plataforma para alta disponibilidade,
+não uma garantia que você obtém automaticamente. A robustez vem do **design** (isolamento,
+supervisão), e ainda depende de como você arquiteta o seu sistema.
+:::
+
+Pense em Elixir como uma linguagem **moderna e ergonômica** que herda 30+ anos de
+engenharia de robustez da plataforma Erlang. Você ganha:
+
+- Sintaxe limpa e produtiva (inspirada em Ruby, mas funcional).
+- Ferramentas de primeira linha (o build tool **Mix**, o gerenciador de pacotes **Hex**).
+- Metaprogramação poderosa com macros.
+- E, por baixo, todo o poder da BEAM.
+
+## 📖 A BEAM: o segredo por trás de tudo
+
+A **BEAM** é a máquina virtual onde seu código Elixir roda — assim como a JVM roda Java.
+Mas a BEAM foi projetada para um objetivo muito específico: **sistemas que não podem cair**.
+Três ideias explicam quase toda a sua reputação:
+
+### 1. Processos leves (não são threads do SO)
+
+Na BEAM, a unidade de concorrência é o **processo** — mas não confunda com o processo do
+seu sistema operacional. Processos da BEAM são **extremamente leves**: criar um custa
+microssegundos e poucos KB de memória. É comum um sistema ter **centenas de milhares** ou
+**milhões** deles rodando ao mesmo tempo.
+
+Cada processo:
+
+- É **isolado**: não compartilha memória com nenhum outro.
+- Tem sua **própria pilha e heap**, coletadas por GC de forma independente (sem "stop the world" global).
+- Se comunica **apenas por mensagens** (troca de mensagens, não memória compartilhada).
+
+### 2. "Deixe quebrar" (let it crash)
+
+Em vez de encher o código de tratamento defensivo para cada erro improvável, a filosofia
+da BEAM é: deixe o processo que deu problema **quebrar** e seja **reiniciado** por um
+**supervisor** em um estado limpo e conhecido. Como os processos são isolados, a queda de
+um não derruba os outros. Isso leva a sistemas **auto-recuperáveis**.
+
+:::tip[Vindo de POO]
+Em Java/C# o reflexo é **blindar** tudo: `try/catch` defensivo até em erros improváveis,
+rios de `if (x != null)`, e estado meio-corrompido que sobra quando algo dá errado no meio
+de uma operação. Na BEAM o reflexo é o **oposto**: para o "caminho infeliz" e improvável,
+você **deixa o processo morrer** e o supervisor o recria do zero, em um estado limpo e
+conhecido. Menos código defensivo, menos estado zumbi — e os bugs raros não contaminam o
+resto do sistema. Você ainda trata os erros **esperados** (com `{:ok, _}`/`{:error, _}`);
+o "deixe quebrar" é para o **inesperado**.
+:::
+
+**OTP** (Open Telecom Platform) é o conjunto de bibliotecas e padrões da plataforma Erlang
+que torna esse modelo prático — `GenServer` (processos com estado), `Supervisor` (que
+reinicia processos) e outros. Veremos OTP em detalhe no módulo de concorrência.
+
+### 3. Concorrência de verdade, sem dor de cabeça
+
+Como processos não compartilham memória, **não existem condições de corrida** sobre estado
+mutável compartilhado — a fonte clássica de bugs assustadores em programação concorrente.
+A BEAM ainda distribui os processos por todos os núcleos da sua CPU automaticamente e pode
+até **distribuir entre máquinas diferentes** quase de graça.
+
+:::tip[Vindo de POO]
+Em Java/C# você provavelmente já sofreu com `synchronized`, `locks`, `volatile`,
+`ConcurrentHashMap` e o medo de _deadlocks_. Tudo isso existe porque threads
+**compartilham memória mutável**. Na BEAM, a resposta é diferente: **nada é compartilhado
+e nada é mutável**. A concorrência deixa de ser um campo minado e vira o caminho natural.
+:::
+
+## 📖 Onde Elixir brilha
+
+Elixir é especialmente forte em sistemas que precisam de **alta concorrência**, **baixa
+latência** e **disponibilidade**:
+
+- **Aplicações web** de alto tráfego (com o framework **Phoenix**).
+- **Tempo real**: chats, notificações, dashboards ao vivo, jogos, IoT.
+- **APIs** e back-ends que precisam aguentar muitas conexões simultâneas.
+- **Pipelines de dados** e processamento de eventos (com Broadway/GenStage).
+- **Sistemas distribuídos** e tolerantes a falhas.
+
+### Quem usa
+
+Empresas como **Discord** (que já gerenciou milhões de usuários simultâneos por servidor
+de voz com Elixir), **Pinterest**, **PepsiCo**, **Heroku**, **Brex** e muitas outras usam
+Elixir em produção. O ecossistema é maduro e a comunidade, acolhedora.
+
+:::note
+Elixir **não** é "rápido" no sentido de número-cru por núcleo como C ou Rust. Sua força é
+**escalar para muitíssimas tarefas concorrentes mantendo latência previsível e o sistema
+de pé**. Saber a diferença te ajuda a escolher a ferramenta certa para cada trabalho.
+:::
+
+### Quando pensar duas vezes
+
+Nenhuma linguagem é boa para tudo. Elixir tende a **não** ser a primeira escolha para:
+
+- **Computação numérica pesada e crua** (simulações, processamento de imagem pixel a pixel,
+  criptografia de baixo nível): linguagens como C, Rust ou ferramentas como
+  Python+NumPy levam vantagem em throughput por núcleo. (Há `Nx` para computação numérica
+  no ecossistema, mas não é o foco do dia a dia.)
+- **Aplicações desktop/mobile com UI nativa**: não é o terreno natural da BEAM.
+- **Scripts pequenos e descartáveis** onde a equipe já é fluente em outra linguagem e não
+  há ganho de concorrência/robustez que justifique.
+
+Isso não é uma lista de "fraquezas" — é só lembrar que Elixir foi otimizado para
+**concorrência, baixa latência e disponibilidade**, e é aí que ele compensa.
+
+## 📌 Resumo
+
+- **Elixir** é uma linguagem funcional moderna que roda na **BEAM**, a VM do Erlang.
+- A BEAM oferece **processos leves e isolados**, comunicação **por mensagens** e a
+  filosofia **"deixe quebrar"** com supervisão — a receita da tolerância a falhas.
+- Sem memória compartilhada mutável, **concorrência fica simples e segura**.
+- Elixir brilha em **web, tempo real, APIs e sistemas distribuídos**.
+
+## ➡️ Próximos passos
+
+Agora que você sabe _onde_ está pisando, vamos à mudança mais importante deste curso: a
+virada de chave de **objetos para funções**.
+
+👉 [Funcional vs POO: a virada de chave](./funcional-vs-poo)

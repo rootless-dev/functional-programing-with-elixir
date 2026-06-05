@@ -1,0 +1,406 @@
+---
+sidebar_position: 6
+title: "O módulo Enum"
+description: "A caixa de ferramentas para coleções: map, filter, reduce, sort, group_by e muito mais."
+---
+
+# O módulo Enum
+
+Se você internalizou recursão nas lições anteriores, ótimo: agora vamos guardá-la na gaveta.
+No dia a dia, **quase nunca** escrevemos recursão à mão para percorrer coleções. Usamos o
+módulo `Enum` — uma caixa de ferramentas com dezenas de funções prontas que fazem o trabalho
+braçal por nós, de forma declarativa e expressiva.
+
+## 🎯 O que você vai aprender
+
+- O que é um **Enumerable** e por que `Enum` funciona com listas, _ranges_ **e** maps.
+- As funções mais usadas no dia a dia: `map`, `filter`, `reject`, `reduce`, `each`...
+- Como **somar, contar, ordenar e agrupar** coleções sem escrever um único laço.
+- Como **combinar** essas funções com o pipe para descrever transformações de dados.
+- Que `Enum` é **eager** (avalia tudo de uma vez) — preparando o terreno para `Stream`.
+
+## 📖 O que é um Enumerable?
+
+`Enum` não trabalha só com listas. Ele trabalha com qualquer coisa que implemente o
+protocolo **`Enumerable`** — e os três tipos que você mais vai encontrar são:
+
+```elixir
+Enum.map([1, 2, 3], fn x -> x * 2 end)   # lista  => [2, 4, 6]
+Enum.map(1..3, fn x -> x * 2 end)        # range  => [2, 4, 6]
+Enum.map(%{a: 1, b: 2}, fn {chave, valor} -> {chave, valor * 10} end)
+# => [a: 10, b: 20]
+```
+
+Repare em dois detalhes importantes:
+
+1. Um **range** `1..3` representa os números de 1 a 3 sem materializar a lista inteira — é
+   barato passá-lo para o `Enum`.
+2. Ao percorrer um **map**, cada elemento chega como uma **tupla `{chave, valor}`**. Por isso
+   o terceiro exemplo desestrutura `{chave, valor}` na função.
+
+A ideia central é: **se algo é "percorrível", o `Enum` sabe lidar com ele**, e você usa
+sempre as mesmas funções.
+
+:::tip[Vindo de POO]
+Isto é o equivalente direto das **Streams do Java 8+** ou do **LINQ** do C#:
+`lista.stream().map(...).filter(...).collect(...)`. A grande diferença é que, em Elixir,
+não existe estado mutável escondido nem um laço `for` por baixo: cada função recebe uma
+coleção e devolve uma coleção **nova**. E, ao contrário das Streams do Java (que são
+preguiçosas), o `Enum` é **eager** — falaremos disso no fim. O parente preguiçoso do `Enum`
+é o módulo `Stream`, que você verá na próxima lição.
+:::
+
+## 📖 Transformar: `map`, `filter`, `reject`
+
+Estas três são o feijão com arroz. Todas recebem uma coleção e uma função, e devolvem uma
+**nova** lista.
+
+```elixir
+# map: aplica a função a CADA elemento e devolve os resultados.
+Enum.map([1, 2, 3], fn x -> x * x end)
+# => [1, 4, 9]
+
+# filter: MANTÉM os elementos para os quais a função devolve true.
+Enum.filter([1, 2, 3, 4, 5], fn x -> rem(x, 2) == 0 end)
+# => [2, 4]
+
+# reject: o oposto de filter — DESCARTA os que devolvem true.
+Enum.reject([1, 2, 3, 4, 5], fn x -> rem(x, 2) == 0 end)
+# => [1, 3, 5]
+```
+
+`map` sempre devolve uma lista do **mesmo tamanho** da entrada (transforma cada elemento).
+`filter` e `reject` devolvem uma lista **igual ou menor** (selecionam elementos). Saber qual
+você precisa é metade do trabalho.
+
+## 📖 Reduzir a um único valor: `reduce`
+
+`reduce` (também chamado de _fold_) é a função mais poderosa do módulo. Ela percorre a
+coleção carregando um **acumulador**, combinando elemento por elemento até sobrar um único
+resultado.
+
+```elixir
+# Soma manual: acumulador começa em 0, e a cada passo somamos o elemento.
+Enum.reduce([1, 2, 3, 4], 0, fn elemento, acumulador -> elemento + acumulador end)
+# => 10
+```
+
+A função recebe **dois** argumentos: o elemento atual e o acumulador. O que ela devolve vira
+o acumulador do próximo passo. No fim, `reduce` devolve o último acumulador.
+
+`reduce` é tão geral que `map`, `filter`, `sum` e quase todo o resto poderiam ser escritos a
+partir dele. Quando nenhuma função pronta encaixa no seu caso, `reduce` resolve.
+
+:::tip[Vindo de POO]
+`reduce` é exatamente o laço `for` com uma variável acumuladora que você escrevia em POO —
+só que **sem a variável mutável**. Em vez de `total += x` modificando `total`, cada passo
+**devolve** o novo valor do acumulador. O estado é explícito e passa adiante, não é mutado.
+:::
+
+## 📖 Atalhos comuns: `sum`, `count`, `member?`
+
+Para tarefas frequentes, existem funções prontas mais legíveis do que um `reduce`:
+
+```elixir
+Enum.sum([1, 2, 3, 4, 5])        # => 15
+Enum.count([10, 20, 30])         # => 3
+
+# count também aceita uma função: conta só quem satisfaz a condição.
+Enum.count([1, 2, 3, 4, 5], fn x -> rem(x, 2) == 0 end)  # => 2
+
+# member?: o valor está na coleção?
+Enum.member?([1, 2, 3], 2)       # => true
+```
+
+## 📖 Perguntas de verdadeiro/falso: `all?`, `any?`, `find`
+
+```elixir
+# all?: TODOS satisfazem a condição?
+Enum.all?([2, 4, 6], fn x -> rem(x, 2) == 0 end)  # => true
+
+# any?: ALGUM satisfaz a condição?
+Enum.any?([1, 3, 4], fn x -> rem(x, 2) == 0 end)  # => true
+
+# find: devolve o PRIMEIRO elemento que satisfaz (ou nil se nenhum).
+Enum.find([1, 2, 3, 4], fn x -> x > 2 end)  # => 3
+Enum.find([1, 2], fn x -> x > 9 end)        # => nil
+```
+
+`all?` e `any?` param assim que sabem a resposta — não precisam percorrer a coleção inteira.
+`find` para no primeiro acerto.
+
+## 📖 Ordenar: `sort` e `sort_by`
+
+```elixir
+Enum.sort([3, 1, 2])             # => [1, 2, 3]
+Enum.sort([3, 1, 2], :desc)      # => [3, 2, 1]
+```
+
+Para ordenar por um **critério derivado** de cada elemento (não pelo elemento em si), use
+`sort_by` passando uma função que extrai a chave de ordenação:
+
+```elixir
+pessoas = [%{nome: "Ana", idade: 30}, %{nome: "Bia", idade: 25}]
+
+Enum.sort_by(pessoas, fn p -> p.idade end)
+# => [%{nome: "Bia", idade: 25}, %{nome: "Ana", idade: 30}]
+```
+
+## 📖 Agrupar e contar: `uniq`, `group_by`, `frequencies`
+
+```elixir
+# uniq: remove duplicatas, preservando a ordem de primeira aparição.
+Enum.uniq([1, 1, 2, 3, 3, 3])  # => [1, 2, 3]
+
+# frequencies: conta quantas vezes cada elemento aparece.
+Enum.frequencies(["a", "b", "a", "c", "a"])
+# => %{"a" => 3, "b" => 1, "c" => 1}
+
+# group_by: agrupa em um map, usando o resultado da função como chave.
+Enum.group_by([1, 2, 3, 4, 5, 6], fn x -> rem(x, 3) end)
+# => %{0 => [3, 6], 1 => [1, 4], 2 => [2, 5]}
+```
+
+`group_by` aceita ainda uma **terceira** função para transformar cada elemento agrupado —
+útil para guardar só o que interessa em cada grupo:
+
+```elixir
+pessoas = [
+  %{nome: "Ana", dep: "TI"},
+  %{nome: "Bia", dep: "RH"},
+  %{nome: "Caio", dep: "TI"}
+]
+
+Enum.group_by(pessoas, fn p -> p.dep end, fn p -> p.nome end)
+# => %{"RH" => ["Bia"], "TI" => ["Ana", "Caio"]}
+```
+
+## 📖 Fatiar e indexar: `take`, `drop`, `with_index`, `chunk_every`
+
+```elixir
+Enum.take([1, 2, 3, 4, 5], 3)    # => [1, 2, 3]  (os 3 primeiros)
+Enum.take([1, 2, 3, 4, 5], -2)   # => [4, 5]     (índice negativo: do fim)
+Enum.drop([1, 2, 3, 4, 5], 2)    # => [3, 4, 5]  (descarta os 2 primeiros)
+
+# with_index: emparelha cada elemento com sua posição.
+Enum.with_index(["a", "b", "c"])
+# => [{"a", 0}, {"b", 1}, {"c", 2}]
+
+# chunk_every: quebra em pedaços de tamanho fixo.
+Enum.chunk_every(["a", "b", "c", "d", "e"], 2)
+# => [["a", "b"], ["c", "d"], ["e"]]
+```
+
+## 📖 Extremos e conversão: `min_max`, `into`, `each`
+
+```elixir
+# min_max: o menor e o maior, numa tupla, em uma só passada.
+Enum.min_max([5, 1, 8, 3])  # => {1, 8}
+
+# into: despeja uma coleção dentro de outra estrutura (ótimo para virar map).
+Enum.into([{:a, 1}, {:b, 2}], %{})  # => %{a: 1, b: 2}
+
+# each: executa uma função por elemento SÓ pelo efeito colateral (ex.: imprimir).
+# Devolve sempre :ok — não use para transformar dados (para isso, use map).
+Enum.each([1, 2], fn x -> IO.puts(x) end)
+# imprime 1 e 2 na tela
+# => :ok
+```
+
+`each` é a única dessa lista que existe para o **efeito colateral**, não para o valor de
+retorno. Se você quer um resultado, quase nunca é `each` que você procura — é `map` ou
+`reduce`.
+
+## 📖 O grande truque: combinar com o pipe
+
+O poder real do `Enum` aparece quando você **encadeia** várias funções com o operador pipe
+`|>`, descrevendo uma transformação passo a passo, de cima para baixo:
+
+```elixir
+precos = [120, 30, 80, 45, 200]
+
+total =
+  precos
+  |> Enum.filter(fn p -> p > 50 end)   # mantém os acima de 50
+  |> Enum.map(fn p -> p * 0.9 end)     # aplica 10% de desconto
+  |> Enum.sum()                        # soma o que sobrou
+
+total # => 360.0
+```
+
+Lê-se como uma receita: "pegue os preços, **então** filtre, **então** aplique o desconto,
+**então** some". Cada etapa recebe a lista da etapa anterior e devolve uma nova. **É assim
+que se escreve Elixir idiomático.**
+
+## 📖 Eager: `Enum` materializa cada passo
+
+Um detalhe que importa: `Enum` é **eager** (avaliação ansiosa). No exemplo acima, o `filter`
+percorre a lista inteira e cria uma **lista intermediária** completa; só então o `map`
+percorre essa nova lista por inteiro e cria **outra** lista; e assim por diante.
+
+Para listas pequenas, isso é perfeito e não há com o que se preocupar. Mas se a coleção for
+gigante (ou infinita, como `1..1_000_000_000`), criar uma lista intermediária a cada passo
+desperdiça memória. É exatamente esse problema que o módulo **`Stream`** resolve com
+avaliação **preguiçosa** — o assunto da próxima lição.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite linha por linha, observando cada resultado:
+
+```elixir
+# 1. map e filter
+iex> Enum.map([1, 2, 3], fn x -> x * 10 end)
+[10, 20, 30]
+iex> Enum.filter(1..10, fn x -> rem(x, 3) == 0 end)
+[3, 6, 9]
+
+# 2. reduce construindo a soma na mão
+iex> Enum.reduce([10, 20, 30], 0, fn x, acc -> x + acc end)
+60
+
+# 3. Funciona com map (cada elemento é uma tupla {chave, valor})
+iex> Enum.reduce(%{a: 1, b: 2, c: 3}, 0, fn {_chave, valor}, acc -> acc + valor end)
+6
+
+# 4. Perguntas de verdadeiro/falso
+iex> Enum.all?([2, 4, 6], fn x -> rem(x, 2) == 0 end)
+true
+iex> Enum.any?([1, 3, 5], fn x -> rem(x, 2) == 0 end)
+false
+
+# 5. Agrupar e contar frequências
+iex> Enum.frequencies(["maca", "pera", "maca"])
+%{"maca" => 2, "pera" => 1}
+iex> Enum.group_by(1..6, fn x -> rem(x, 2) end)
+%{0 => [2, 4, 6], 1 => [1, 3, 5]}
+
+# 6. Uma pipeline completinha
+iex> 1..10 |> Enum.filter(fn x -> rem(x, 2) == 0 end) |> Enum.map(fn x -> x * x end) |> Enum.sum()
+220
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Usar `each` quando queria `map`.** `Enum.each` devolve sempre `:ok`, não a lista
+  transformada. Se você precisa do resultado, use `Enum.map`.
+- **Esquecer que o elemento de um map é uma tupla.** Ao percorrer `%{a: 1}`, a função recebe
+  `{:a, 1}`, não só o valor. Desestruture com `fn {chave, valor} -> ... end`.
+- **Trocar a ordem dos argumentos do `reduce`.** A função recebe `(elemento, acumulador)`
+  **nessa ordem**. Inverter gera resultados estranhos em operações não comutativas (como
+  subtração ou concatenação).
+- **Confundir `filter` com `reject`.** `filter` **mantém** quem satisfaz a condição; `reject`
+  **remove**. Em caso de dúvida, prefira o `filter` com a condição "positiva".
+- **Achar que `Enum.sum` funciona com qualquer coisa.** Ele só soma números:
+  `Enum.sum(["a", "b"])` levanta `(ArithmeticError)`. Para juntar strings, use `Enum.join`.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Dada a lista `nomes = ["ana", "bia", "caio"]`, use `Enum.map` para devolver os
+nomes em MAIÚSCULAS (dica: `String.upcase/1`).
+
+**2. 🟢** A partir de `numeros = [4, 9, 15, 22, 30, 7]`, use `Enum.filter` para ficar só com
+os múltiplos de 3 e, em seguida, `Enum.count` para saber quantos sobraram. Faça em uma
+pipeline.
+
+**3. 🟡** Dada `precos = [12, 7, 23, 4, 18, 9, 30]`, escreva uma **pipeline** que: (a) mantenha
+só os números **pares**, (b) eleve cada um ao **quadrado** e (c) **some** tudo. Qual é o
+total?
+
+**4. 🟡** Use `Enum.reduce` (sem usar `Enum.sum`) para somar todos os valores do map
+`vendas = %{jan: 100, fev: 200, mar: 150}`. Resultado esperado: `450`.
+
+**5. 🔴** Dada a lista de palavras `palavras = ["maca", "banana", "maca", "pera", "banana",
+"maca"]`, descubra **qual palavra aparece mais vezes**. Dica: combine `Enum.frequencies/1`
+com `Enum.max_by/2`. Devolva apenas a palavra (a string), não a contagem.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+nomes = ["ana", "bia", "caio"]
+Enum.map(nomes, fn nome -> String.upcase(nome) end)
+# => ["ANA", "BIA", "CAIO"]
+
+# Versão idiomática com a sintaxe de função capturada:
+Enum.map(nomes, &String.upcase/1)
+# => ["ANA", "BIA", "CAIO"]
+```
+
+**2.**
+
+```elixir
+numeros = [4, 9, 15, 22, 30, 7]
+
+numeros
+|> Enum.filter(fn n -> rem(n, 3) == 0 end)
+|> Enum.count()
+# => 3   (sobraram 9, 15 e 30)
+```
+
+**3.**
+
+```elixir
+precos = [12, 7, 23, 4, 18, 9, 30]
+
+total =
+  precos
+  |> Enum.filter(fn n -> rem(n, 2) == 0 end)  # [12, 4, 18, 30]
+  |> Enum.map(fn n -> n * n end)              # [144, 16, 324, 900]
+  |> Enum.sum()
+
+total # => 1384
+```
+
+**4.**
+
+```elixir
+vendas = %{jan: 100, fev: 200, mar: 150}
+
+Enum.reduce(vendas, 0, fn {_mes, valor}, acc -> acc + valor end)
+# => 450
+```
+
+**5.**
+
+```elixir
+palavras = ["maca", "banana", "maca", "pera", "banana", "maca"]
+
+{palavra, _contagem} =
+  palavras
+  |> Enum.frequencies()                       # %{"banana" => 2, "maca" => 3, "pera" => 1}
+  |> Enum.max_by(fn {_palavra, contagem} -> contagem end)
+
+palavra # => "maca"
+```
+
+`Enum.max_by/2` devolve o **elemento inteiro** (a tupla `{"maca", 3}`) cujo critério é o
+maior; usamos pattern matching para pegar só a palavra.
+
+</details>
+
+## 📌 Resumo
+
+- `Enum` funciona com qualquer **Enumerable**: listas, _ranges_ e maps (cujos elementos
+  chegam como tuplas `{chave, valor}`).
+- **Transformar**: `map` (um para um), `filter`/`reject` (selecionar). **Reduzir**: `reduce`,
+  a função mais geral de todas, mais os atalhos `sum`, `count`.
+- **Perguntar**: `all?`, `any?`, `find`, `member?`. **Ordenar**: `sort`, `sort_by`.
+- **Agrupar e contar**: `uniq`, `frequencies`, `group_by`. **Fatiar**: `take`, `drop`,
+  `with_index`, `chunk_every`. **Converter/efeito**: `into`, `each`.
+- O poder vem de **combinar** essas funções com o pipe `|>`, descrevendo a transformação de
+  dados em etapas.
+- `Enum` é **eager**: cria uma coleção intermediária a cada passo — ótimo para dados pequenos.
+
+## ➡️ Próximos passos
+
+Quando a coleção é enorme ou potencialmente infinita, materializar cada passo desperdiça
+memória. Na próxima lição você vai conhecer o irmão preguiçoso do `Enum`, que só calcula o
+que for realmente necessário.
+
+👉 [Stream: avaliação preguiçosa](./stream)

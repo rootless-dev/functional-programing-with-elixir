@@ -1,0 +1,538 @@
+---
+sidebar_position: 6
+title: "Tracing com OpenTelemetry"
+description: "Rastrear uma requisição por todos os componentes com tracing distribuído padrão da indústria."
+---
+
+# Tracing com OpenTelemetry
+
+Métricas te avisam que a latência subiu. Logs te contam o que aconteceu numa etapa. Mas
+nenhum dos dois responde a pergunta que mais dói num sistema distribuído: **"por onde essa
+requisição passou e onde, exatamente, ela demorou?"**. Quem responde isso é o **trace** — e
+o padrão aberto para produzi-lo é o **OpenTelemetry** (ou simplesmente **OTel**). É o terceiro
+pilar da observabilidade, e o que fecha o nosso módulo antes do mini-projeto.
+
+## 🎯 O que você vai aprender
+
+- O que é um **trace** e o que são **spans** — a anatomia da jornada de uma requisição.
+- O que é **propagação de contexto** e por que ela é o coração do tracing **distribuído**.
+- Quais bibliotecas Elixir compõem o **OpenTelemetry**: o **SDK**, a **API** e as integrações
+  automáticas `opentelemetry_phoenix` e `opentelemetry_ecto`.
+- Como **configurar** o SDK e um **exporter** OTLP para um backend (Jaeger, Tempo, Honeycomb).
+- Como criar **spans customizados** para instrumentar os pontos-chave do seu código.
+- Como o tracing **complementa** logs e métricas, em vez de substituí-los.
+
+## 📖 Anatomia de um trace: spans e contexto
+
+Um **trace** é a representação completa de **uma** requisição enquanto ela atravessa o seu
+sistema. Ele é formado por **spans** — e um span é uma única operação cronometrada: o
+controller que recebeu a requisição, a função de contexto que rodou a regra de negócio, a
+query no banco, a chamada HTTP a outro serviço.
+
+Cada span carrega:
+
+- um **nome** (ex.: `"GET /pedidos/:id"`, `"SELECT pedidos"`);
+- um **horário de início** e um **horário de fim** — a diferença é a duração;
+- **atributos** (pares chave-valor, como `http.method` ou `db.statement`);
+- e, crucialmente, a referência ao **span pai**, formando uma **árvore**.
+
+É essa árvore que torna o trace tão poderoso. Você não vê eventos soltos: vê o controller
+**contendo** a chamada de contexto, que **contém** a query, que **contém** a chamada externa —
+cada nível aninhado dentro do anterior, com a duração de cada etapa lado a lado. Num relance
+você enxerga que a requisição de 800 ms gastou 720 ms numa única query sem índice.
+
+```text
+Trace: GET /pedidos/42                              [=================] 800ms
+  ├─ PedidosController.show                         [================ ] 790ms
+  │   ├─ Pedidos.buscar_com_itens                   [============     ] 740ms
+  │   │   └─ SELECT pedidos JOIN itens              [===========      ] 720ms
+  │   └─ render show.json                           [                ]   8ms
+  └─ encode response                                [                ]   2ms
+```
+
+### Trace ID e Span ID
+
+Para tudo isso funcionar, cada trace recebe um **trace ID** único, e cada span um **span ID**.
+Todos os spans de uma mesma requisição compartilham o mesmo **trace ID** — é assim que o
+backend os reagrupa na árvore acima, mesmo que tenham sido produzidos por processos (ou
+serviços) diferentes.
+
+## 📖 Propagação de contexto: o que torna o tracing _distribuído_
+
+Aqui está a ideia central. Quando o serviço A chama o serviço B por HTTP, como é que o span
+de B sabe que pertence ao **mesmo** trace que começou em A? A resposta é a **propagação de
+contexto**: A injeta o trace ID e o span ID atuais em **cabeçalhos HTTP** (no padrão W3C
+**Trace Context**, o cabeçalho `traceparent`), e B **extrai** esses cabeçalhos ao receber a
+requisição e continua o trace a partir dali.
+
+```text
+Serviço A                          Serviço B
+─────────                          ─────────
+span "chamar B"                    span "GET /interno"
+  injeta traceparent  ─── HTTP ──▶   extrai traceparent
+  no header                          (mesmo trace ID,
+                                      pai = span de A)
+```
+
+Sem propagação, você teria dois traces desconectados — um em cada serviço — e perderia
+justamente a visão de ponta a ponta que motivou tudo. **Propagar o contexto é o que costura
+os serviços num único trace.**
+
+E há um detalhe que pega muita gente em Elixir: o contexto do trace vive no **dicionário do
+processo** (a memória local daquele processo BEAM). Se você dispara uma `Task` ou manda
+trabalho para outro processo (um `GenServer`, um worker do Oban), aquele processo **não herda
+automaticamente** o contexto. Você precisa **propagá-lo manualmente** — voltaremos a isso nos
+erros comuns, porque é o tropeço número um.
+
+:::tip[Vindo de POO]
+Se você instrumentou serviços em Java, .NET ou Go, esse modelo é literalmente o mesmo — porque
+o **OpenTelemetry é o mesmo padrão em todas as linguagens**. O que você conhecia como Spring
+Cloud **Sleuth**, **Zipkin** ou os SDKs do **Jaeger** convergiu, nos últimos anos, para o
+OpenTelemetry, que unificou as APIs e o formato de propagação (o W3C Trace Context). Os
+conceitos — trace, span, baggage, propagação por `traceparent` — são idênticos.
+
+A diferença prática em Elixir é onde o contexto mora. Em linguagens com _threads_, o SDK usa
+variáveis _thread-local_ e um agente costuma propagar o contexto entre threads "por mágica".
+Na BEAM, cada requisição é um **processo** isolado, sem estado compartilhado, então o contexto
+fica no dicionário daquele processo. É mais explícito (e mais previsível): quando você cruza
+para outro processo, **você** passa o contexto adiante, em vez de confiar num agente invisível.
+:::
+
+## 📖 As bibliotecas: SDK, API e integrações
+
+O OpenTelemetry em Elixir não é uma única dependência, e sim um conjunto com papéis distintos.
+Entender a divisão evita confusão:
+
+- **`opentelemetry_api`** — a **API**. Define as funções que você chama para criar spans e
+  manipular atributos (`OpenTelemetry.Tracer`, por exemplo). É leve e pensada para ser uma
+  dependência também de **bibliotecas**, que podem instrumentar a si mesmas sem forçar um SDK.
+- **`opentelemetry`** — o **SDK**. A implementação de verdade: amostragem, processamento em
+  lote, e o ciclo de vida dos spans. Sem ele, as chamadas da API viram _no-ops_ (não fazem
+  nada). É uma dependência da **aplicação final**.
+- **`opentelemetry_exporter`** — o **exporter** que envia os spans prontos para um coletor via
+  **OTLP** (OpenTelemetry Protocol), o protocolo padrão.
+- **`opentelemetry_phoenix`** e **`opentelemetry_ecto`** — as **integrações automáticas**. Elas
+  se inscrevem nos eventos `:telemetry` que o Phoenix e o Ecto **já emitem** (lembra do módulo
+  de Telemetry?) e transformam cada requisição HTTP e cada query num span — sem você escrever
+  uma linha de instrumentação manual.
+
+Esse é o mesmo princípio que vimos no módulo inteiro: o Phoenix e o Ecto publicam eventos
+`:telemetry`, e aqui o OpenTelemetry é só **mais um consumidor** desses eventos — só que, em
+vez de virar uma métrica, cada evento vira um span.
+
+### Declarando as dependências
+
+No `mix.exs`, adicione as libs. Os números abaixo refletem versões atuais da família OTel para
+Elixir — confira as últimas no Hex antes de fixar:
+
+```elixir
+defp deps do
+  [
+    # ... suas outras deps (phoenix, ecto, etc.)
+    {:opentelemetry, "~> 1.5"},
+    {:opentelemetry_api, "~> 1.4"},
+    {:opentelemetry_exporter, "~> 1.8"},
+    {:opentelemetry_phoenix, "~> 2.0"},
+    {:opentelemetry_ecto, "~> 1.2"}
+  ]
+end
+```
+
+## 📖 Configurando o SDK e o exporter
+
+Com as deps no lugar, configuramos **para onde** os spans vão. O exporter OTLP normalmente
+aponta para um **OpenTelemetry Collector** local (ou direto para um backend como o Honeycomb).
+Em `config/runtime.exs`, para que o endpoint venha de variável de ambiente em produção:
+
+```elixir
+import Config
+
+if config_env() == :prod do
+  config :opentelemetry,
+    span_processor: :batch,
+    traces_exporter: :otlp
+
+  config :opentelemetry_exporter,
+    otlp_protocol: :http_protobuf,
+    otlp_endpoint: System.get_env("OTEL_EXPORTER_OTLP_ENDPOINT") || "http://localhost:4318"
+end
+```
+
+O `span_processor: :batch` é importante: em vez de exportar cada span individualmente (custoso
+sob carga), o SDK os **acumula em lote** e envia de tempos em tempos. É o ajuste padrão para
+produção.
+
+### Ligando as integrações automáticas
+
+As integrações precisam ser **inicializadas** uma vez, quando a aplicação sobe. O lugar natural
+é a função `start/2` do seu módulo `Application`, **antes** de iniciar o supervisor:
+
+```elixir
+defmodule MinhaApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    # Instrumenta automaticamente todas as requisições do endpoint Phoenix.
+    OpentelemetryPhoenix.setup(adapter: :bandit)
+
+    # Instrumenta automaticamente todas as queries do Ecto.
+    # O argumento é o prefixo do evento :telemetry do seu Repo:
+    # [:minha_app, :repo] vem de :telemetry_prefix, derivado do nome do Repo.
+    OpentelemetryEcto.setup([:minha_app, :repo])
+
+    children = [
+      MinhaApp.Repo,
+      MinhaAppWeb.Endpoint
+      # ... resto da árvore de supervisão
+    ]
+
+    opts = [strategy: :one_for_one, name: MinhaApp.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+A partir daqui, **toda** requisição HTTP já gera um trace, e **toda** query Ecto já vira um span
+filho — automaticamente, porque essas libs estão escutando os eventos `:telemetry` que o
+framework emite. Você ainda não escreveu nenhuma instrumentação própria, e já tem a árvore
+controller → query funcionando.
+
+:::note
+Os nomes exatos das funções de `setup/1` e suas opções (como `adapter:`) variam entre versões
+maiores das integrações. Sempre confira o README da versão que você fixou no `mix.exs` — o
+padrão "chamar `setup` na inicialização" se mantém, mas os argumentos evoluem.
+:::
+
+## 📖 Criando spans customizados
+
+As integrações cobrem as bordas (HTTP e banco), mas o **miolo** do seu domínio é onde você mais
+quer enxergar: aquela função que aplica a regra de negócio, chama um serviço externo, processa
+um pagamento. Para isso, você cria **spans manualmente** com `OpenTelemetry.Tracer`.
+
+A forma mais segura é o macro `with_span/3`: ele abre o span, executa o bloco e **garante** o
+fechamento do span mesmo se o bloco levantar uma exceção.
+
+```elixir
+defmodule MinhaApp.Pagamentos do
+  require OpenTelemetry.Tracer, as: Tracer
+
+  def cobrar(pedido) do
+    Tracer.with_span "Pagamentos.cobrar" do
+      # Anexa atributos úteis para filtrar e entender o span depois.
+      Tracer.set_attributes(%{
+        "pedido.id" => pedido.id,
+        "pedido.total" => pedido.total
+      })
+
+      case Gateway.processar(pedido) do
+        {:ok, recibo} ->
+          Tracer.set_attribute("pagamento.status", "aprovado")
+          {:ok, recibo}
+
+        {:error, motivo} ->
+          # Marca o span como erro: o backend destaca em vermelho.
+          Tracer.set_status(:error, to_string(motivo))
+          {:error, motivo}
+      end
+    end
+  end
+end
+```
+
+Três pontos valem destaque:
+
+- **`with_span`** estabelece o span como o "span ativo" daquele processo enquanto o bloco roda.
+  Qualquer span criado lá dentro (inclusive uma query Ecto) vira **filho** dele automaticamente
+  — a árvore se monta sozinha.
+- **Atributos** (`set_attributes/1`) são o que torna um span pesquisável. Coloque IDs e
+  dimensões do negócio; **nunca** dados sensíveis (senha, token, cartão), pois eles vão para o
+  backend de tracing.
+- **`set_status(:error, motivo)`** sinaliza falha. Bons backends agregam taxa de erro por span,
+  então marcar o status corretamente alimenta alertas e dashboards.
+
+### Registrando exceções
+
+Quando algo explode, registrar a exceção no span preserva o _stacktrace_ junto da jornada:
+
+```elixir
+Tracer.with_span "MinhaApp.importar" do
+  try do
+    fazer_importacao()
+  rescue
+    e ->
+      Tracer.record_exception(e, __STACKTRACE__)
+      Tracer.set_status(:error, Exception.message(e))
+      reraise e, __STACKTRACE__
+  end
+end
+```
+
+O `reraise` é importante: você **registra** o erro no trace e depois **re-levanta**, sem
+engolir a exceção. Tracing observa o fluxo; não muda o comportamento dele.
+
+## 📖 Como tracing complementa logs e métricas
+
+Tracing não substitui os outros dois pilares — ele os **conecta**. A jogada que mais agrega
+valor é colocar o **trace ID nos seus logs**. Aí, ao ver uma linha de log de erro, você pula
+direto para o trace daquela requisição e vê toda a jornada que levou até ali.
+
+```elixir
+# Anexa o trace ID atual aos metadados do Logger desta requisição.
+ctx = OpenTelemetry.Tracer.current_span_ctx()
+trace_id = OpenTelemetry.Span.hex_trace_id(ctx)
+Logger.metadata(trace_id: trace_id)
+```
+
+O trecho acima resolve o problema **manualmente**: você puxa o contexto do span atual, extrai o
+trace ID e o injeta nos metadados do Logger — repetindo isso em cada ponto que loga. Para não
+ter de fazer isso à mão, existe uma biblioteca concreta que automatiza exatamente essa
+correlação: a **`opentelemetry_logger_metadata`**. Adicione-a ao `mix.exs` e inicialize-a uma
+vez na subida da aplicação:
+
+```elixir
+# mix.exs
+{:opentelemetry_logger_metadata, "~> 0.2"}
+```
+
+```elixir
+# em MinhaApp.Application.start/2, junto das outras integrações OTel
+OpentelemetryLoggerMetadata.setup()
+```
+
+Com isso, ela passa a injetar o `trace_id` (e o `span_id`) nos metadados do Logger
+**automaticamente**, a cada log emitido dentro de um span ativo — sem você repetir o
+`current_span_ctx -> hex_trace_id -> Logger.metadata` em lugar nenhum. Basta então incluir
+`$metadata` (ou os campos `trace_id`/`span_id`) no `:format` do seu Logger, ou usar um formatter
+JSON, para que todo log já saia carimbado com o identificador do trace.
+
+Biblioteca ou não, o conceito é o que importa: **um identificador comum** atravessando os três
+pilares. A métrica te diz **quando** doeu, o log te diz **o quê**, e o trace — graças ao mesmo
+trace ID — te leva ao **onde** em segundos. Eles formam um circuito, não três silos.
+
+## 🛠️ Na prática: subindo um coletor e o Jaeger
+
+Para **ver** seus traces, você precisa de um backend rodando. O caminho mais rápido em
+desenvolvimento é o **Jaeger** _all-in-one_, que já inclui um coletor OTLP e uma UI. Suba com
+Docker:
+
+```bash
+docker run -d --name jaeger \
+  -p 16686:16686 \
+  -p 4317:4317 \
+  -p 4318:4318 \
+  jaegertracing/all-in-one:latest
+```
+
+As portas importam:
+
+- **16686** — a interface web do Jaeger (abra `http://localhost:16686` no navegador).
+- **4317** — OTLP via gRPC.
+- **4318** — OTLP via HTTP (é a que combina com `otlp_protocol: :http_protobuf` do nosso
+  `runtime.exs`).
+
+Em desenvolvimento, basta apontar o endpoint para o coletor local. Em `config/dev.exs`:
+
+```elixir
+config :opentelemetry,
+  span_processor: :batch,
+  traces_exporter: :otlp
+
+config :opentelemetry_exporter,
+  otlp_protocol: :http_protobuf,
+  otlp_endpoint: "http://localhost:4318"
+```
+
+Suba a aplicação, faça algumas requisições, abra a UI do Jaeger, escolha o serviço e clique em
+**Find Traces**. Você verá a árvore controller → contexto → query, com a duração de cada etapa.
+Em produção, o padrão recomendado é não exportar direto para o backend, e sim para um
+**OpenTelemetry Collector** dedicado, que recebe os spans, faz amostragem e processamento, e os
+encaminha para o destino final (Tempo, Datadog, Honeycomb). Sua aplicação só conhece o coletor.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Não propagar o contexto ao cruzar de processo.** Este é o tropeço clássico em Elixir. Como o
+contexto do trace vive no **dicionário do processo**, uma `Task` ou um worker do Oban começa um
+processo **novo e vazio** — e qualquer span criado lá nasce **órfão**, num trace separado, em
+vez de filho do span da requisição.
+
+A correção é **capturar** o contexto no processo de origem e **anexá-lo** no processo de destino:
+
+```elixir
+# No processo de origem (ex.: dentro do controller):
+ctx = OpenTelemetry.Ctx.get_current()
+
+Task.async(fn ->
+  # No processo novo: restaura o contexto antes de criar spans.
+  OpenTelemetry.Ctx.attach(ctx)
+
+  require OpenTelemetry.Tracer, as: Tracer
+  Tracer.with_span "trabalho.em.background" do
+    fazer_trabalho()
+  end
+end)
+```
+
+Agora o span do `Task` aparece como filho, no **mesmo** trace, em vez de desaparecer num trace
+solto.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o SDK e instrumentar só com a API.** Se você incluiu `opentelemetry_api` mas
+  **não** `opentelemetry` (o SDK), todas as chamadas `Tracer.with_span` viram _no-ops_
+  silenciosos — nenhum span é produzido e nada aparece no backend. A aplicação final **precisa**
+  do SDK.
+- **Não instrumentar os pontos-chave.** As integrações automáticas dão controller e banco, mas
+  param aí. Se a sua latência vem de uma chamada HTTP externa, de um cálculo pesado ou de um
+  serviço de fila, esse tempo aparece como um buraco "não explicado" dentro do span do
+  controller até você criar um span customizado ali. Instrumente as **fronteiras de I/O** e as
+  **operações caras** do seu domínio.
+- **Colocar dados sensíveis em atributos.** Atributos de span vão para o backend de tracing.
+  Nunca registre senhas, tokens, números de cartão ou dados pessoais protegidos. Prefira IDs e
+  dimensões não sensíveis.
+- **Não configurar amostragem em produção.** Sob tráfego alto, exportar 100% dos traces custa
+  caro em rede e armazenamento. Configure **amostragem** (no SDK ou no coletor) para guardar uma
+  fração representativa — mantendo, idealmente, os traces com erro.
+
+## ✏️ Exercícios
+
+Estes exercícios são mais conceituais e de configuração — alguns pedem a infra (deps + coletor)
+para rodar de verdade, mas você pode raciocinar sobre todos no papel antes de abrir a solução.
+
+**1. 🟢** Em uma frase cada, diga a qual pergunta **logs**, **métricas** e **traces** respondem.
+Depois, explique por que o **trace ID** é o que permite "pular" de um log para o trace
+correspondente.
+
+**2. 🟢** Você adicionou `opentelemetry_api` ao `mix.exs`, escreveu vários `Tracer.with_span` no
+código, subiu o Jaeger — e nenhum trace aparece. Qual dependência provavelmente está faltando, e
+por que sua ausência faz os spans "sumirem"?
+
+**3. 🟡** Escreva uma função `MinhaApp.Relatorios.gerar/1` que envolva seu corpo em um span
+customizado chamado `"Relatorios.gerar"`, anexe o atributo `"relatorio.tipo"` com o valor do
+argumento, e marque o span como erro (`set_status`) caso a geração retorne `{:error, motivo}`.
+
+**4. 🟡** Um controller dispara `Task.async/1` para enviar um e-mail de confirmação em segundo
+plano, e cria um span dentro da Task. No Jaeger, esse span aparece num trace **separado**, sem
+relação com a requisição. Explique a causa e mostre o código que corrige, fazendo o span do
+e-mail virar filho do span da requisição.
+
+**5. 🔴** Esboce, em pseudo-árvore (como o diagrama da lição), como ficaria o trace de uma
+requisição `POST /pedidos` que: (a) roda uma `INSERT` no banco, (b) chama um gateway de
+pagamento externo por HTTP, e (c) enfileira um job de e-mail. Indique qual span é pai de qual,
+quais viriam **de graça** das integrações automáticas, e quais você precisaria criar **à mão**.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+- **Logs** respondem **"o que aconteceu, e quando?"** (eventos discretos).
+- **Métricas** respondem **"quanto, com que frequência, quão rápido?"** (números agregados).
+- **Traces** respondem **"por onde passou e onde demorou?"** (a jornada da requisição).
+
+O **trace ID** é um identificador único da requisição. Se você o anexa aos metadados do Logger,
+cada linha de log carrega o mesmo ID que o trace daquela requisição. Assim, ao encontrar um log
+de erro, você usa o trace ID para abrir o trace correspondente e ver a jornada completa que
+levou até aquele erro.
+
+**2.**
+
+Está faltando o **SDK**: a dependência `opentelemetry` (além da `opentelemetry_api`). A API só
+define as funções; sem o SDK que as implementa, `Tracer.with_span` e companhia viram _no-ops_ —
+não criam nem exportam spans. A aplicação final precisa de **ambas** (mais o
+`opentelemetry_exporter` para enviar via OTLP).
+
+**3.**
+
+```elixir
+defmodule MinhaApp.Relatorios do
+  require OpenTelemetry.Tracer, as: Tracer
+
+  def gerar(tipo) do
+    Tracer.with_span "Relatorios.gerar" do
+      Tracer.set_attribute("relatorio.tipo", to_string(tipo))
+
+      case montar_relatorio(tipo) do
+        {:ok, relatorio} ->
+          {:ok, relatorio}
+
+        {:error, motivo} ->
+          Tracer.set_status(:error, to_string(motivo))
+          {:error, motivo}
+      end
+    end
+  end
+end
+```
+
+**4.**
+
+A causa é a **falta de propagação de contexto entre processos**. O `Task.async/1` roda num
+processo novo, cujo dicionário não tem o contexto do trace — então o span do e-mail nasce órfão,
+num trace separado. A correção é capturar o contexto antes e anexá-lo dentro da Task:
+
+```elixir
+ctx = OpenTelemetry.Ctx.get_current()
+
+Task.async(fn ->
+  OpenTelemetry.Ctx.attach(ctx)
+
+  require OpenTelemetry.Tracer, as: Tracer
+  Tracer.with_span "emails.enviar_confirmacao" do
+    Emails.enviar_confirmacao(pedido)
+  end
+end)
+```
+
+Com o `attach(ctx)`, o span do e-mail entra no **mesmo** trace e como **filho** do span que o
+disparou.
+
+**5.**
+
+```text
+Trace: POST /pedidos                                  [pai do trace]
+  └─ PedidosController.create        (de graça: opentelemetry_phoenix)
+      ├─ INSERT pedidos              (de graça: opentelemetry_ecto)
+      ├─ Gateway.processar          (à mão: span customizado da chamada HTTP)
+      └─ Oban.insert (enfileirar)   (à mão: span customizado em volta do enqueue)
+```
+
+- O span da requisição (`POST /pedidos`) e o do controller vêm **de graça** do
+  `opentelemetry_phoenix`.
+- O `INSERT` vem **de graça** do `opentelemetry_ecto`.
+- A chamada ao gateway e o enfileiramento do job precisam de **spans customizados** (a chamada
+  HTTP é uma fronteira de I/O importante; o enqueue marca onde o trabalho assíncrono começa).
+- Bônus: o **processamento** do job de e-mail roda em outro processo (o worker do Oban). Para ele
+  aparecer no **mesmo** trace, você precisa propagar o contexto até o worker — caso contrário ele
+  vira um trace à parte.
+
+</details>
+
+## 📎 Resumo
+
+- Um **trace** é a jornada completa de **uma** requisição, formado por **spans** (operações
+  cronometradas) organizados numa **árvore** pai-filho que mostra onde o tempo foi gasto.
+- Todos os spans de uma requisição compartilham o mesmo **trace ID**; a **propagação de
+  contexto** (via cabeçalho W3C `traceparent`) é o que costura serviços diferentes num único
+  trace — a essência do tracing **distribuído**.
+- Em Elixir o contexto vive no **dicionário do processo**, então ao cruzar para outro processo
+  (`Task`, Oban, `GenServer`) você precisa **propagá-lo manualmente** com `Ctx.get_current/0`
+  e `Ctx.attach/1`.
+- O OpenTelemetry se divide em **API** (`opentelemetry_api`), **SDK** (`opentelemetry`),
+  **exporter** OTLP e **integrações automáticas** (`opentelemetry_phoenix`,
+  `opentelemetry_ecto`) que viram spans a partir dos eventos `:telemetry` já existentes.
+- Você cria **spans customizados** com `OpenTelemetry.Tracer.with_span/3`, anexa **atributos**
+  não sensíveis e marca falhas com `set_status(:error, ...)`.
+- Tracing **complementa** logs e métricas: anexar o **trace ID aos logs** liga os três pilares —
+  métrica diz **quando**, log diz **o quê**, trace diz **onde**.
+
+## ➡️ Próximos passos
+
+Você já tem o mapa dos três pilares — logs, métricas e traces — e as ferramentas de cada um. É
+hora de juntar tudo numa aplicação real, instrumentando uma app Phoenix de ponta a ponta:
+estruturando logs, expondo métricas e produzindo traces que de fato ajudam a depurar em
+produção.
+
+👉 [Mini-projeto: instrumentando o TaskFlow](./mini-projeto)

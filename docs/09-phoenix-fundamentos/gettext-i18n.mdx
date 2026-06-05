@@ -1,0 +1,440 @@
+---
+sidebar_position: 9
+title: "Internacionalização com Gettext"
+description: "i18n no Phoenix com Gettext: gettext/dgettext/ngettext, arquivos .po/.pot, locale por requisição e tradução dos erros de changeset."
+---
+
+# Internacionalização com Gettext
+
+Todo formulário que você montou até aqui mostra mensagens — "Salvar", "can't be blank",
+"deve ter ao menos 2 caracteres". Em português, em inglês, em espanhol: cada idioma é uma
+versão diferente do **mesmo** texto. Resolver isso espalhando `if locale == "pt"` pelo código
+seria um pesadelo. O ecossistema Elixir resolve com o **Gettext**, a biblioteca de
+**internacionalização (i18n)** que **já vem** em todo projeto Phoenix.
+
+Nesta lição você vai entender como o Gettext extrai os textos do código, onde ficam as
+traduções, como pluralizar corretamente e — o detalhe que fecha o módulo — **por que as
+mensagens de erro do changeset já aparecem traduzidas** nos seus formulários.
+
+## 🎯 O que você vai aprender
+
+- O que é **i18n** e o que o módulo **Gettext** resolve.
+- As macros `gettext/2`, `dgettext/3` (com _domain_) e `ngettext/4` (plural).
+- Como os textos viram arquivos **`.pot`** (modelo) e **`.po`** (traduções) por **locale**.
+- Os comandos `mix gettext.extract` e `mix gettext.merge`.
+- Como **definir o locale por requisição** com `Gettext.put_locale/1` e um **plug**.
+- Por que os **erros de changeset** já saem traduzidos (`translate_error` nos `CoreComponents`).
+
+## 📖 O problema: o mesmo texto, vários idiomas
+
+Internacionalizar é separar o **texto exibido** do **código**. Em vez de escrever a string
+"Bem-vindo" direto no template, você marca esse texto como "traduzível" e mantém, à parte, um
+arquivo com a tradução de cada idioma (o **locale**). Em tempo de execução, o sistema escolhe o
+locale do usuário e troca o texto.
+
+O **Gettext** é a implementação Elixir de um padrão antigo e consagrado (o GNU gettext, usado em
+praticamente todo software desktop Unix). O fluxo tem três tempos:
+
+1. Você **marca** os textos no código com a macro `gettext("...")`.
+2. Um comando **extrai** esses textos para um arquivo-modelo (`.pot`).
+3. Para cada idioma, um arquivo `.po` guarda a tradução; em runtime, o Gettext escolhe a certa.
+
+:::tip[Vindo de POO]
+Se você vem de **Java**, o Gettext é o primo do **`ResourceBundle`** + arquivos
+`messages_pt_BR.properties`; em **.NET**, dos arquivos `.resx`/`IStringLocalizer`; em **Rails**,
+do `I18n` com YAML por locale. A diferença de filosofia: no `ResourceBundle` você inventa uma
+**chave** (`welcome.message`) e traduz a chave; no Gettext, a **própria string em inglês** (ou no
+seu idioma-base) **é** a chave (`gettext("Welcome")`). Isso facilita ler o código — você vê o
+texto real, não um identificador abstrato — e ferramentas extraem as chaves automaticamente.
+:::
+
+## 📖 O módulo Gettext do seu projeto
+
+Todo projeto novo já traz um backend de Gettext (em geral em
+`lib/meu_app_web/gettext.ex`, ou definido no `meu_app_web.ex`). Ele é só um módulo que faz
+`use Gettext.Backend`:
+
+```elixir
+# lib/meu_app_web/gettext.ex
+defmodule MeuAppWeb.Gettext do
+  use Gettext.Backend, otp_app: :meu_app
+end
+```
+
+Para usar as macros (`gettext`, `ngettext`...) num módulo, você faz `use Gettext, backend:
+MeuAppWeb.Gettext`. Nos templates e controllers do Phoenix isso já vem importado pelo
+`use MeuAppWeb, :html` / `:controller`, então você normalmente só chama `gettext(...)` direto.
+
+### `gettext/2`: traduzir um texto simples
+
+A macro central é `gettext/2`. O primeiro argumento é o texto na **língua-base** (o `msgid`),
+que serve ao mesmo tempo de chave e de tradução-padrão:
+
+```elixir
+gettext("Welcome to the app")
+# locale "pt_BR" → "Bem-vindo ao app"
+# locale "en"    → "Welcome to the app" (a própria msgid)
+```
+
+Você pode **interpolar** valores com bindings nomeados — nunca com interpolação de string do
+Elixir, ou o extrator não enxerga o texto:
+
+```elixir
+# ✅ binding nomeado: o extrator vê a msgid "Hello, %{name}!"
+gettext("Hello, %{name}!", name: usuario.nome)
+
+# ❌ não faça: o #{...} some na extração e quebra a tradução
+gettext("Hello, #{usuario.nome}!")
+```
+
+Em um template HEEx, fica assim:
+
+```heex
+<h1>{gettext("Welcome to the app")}</h1>
+<p>{gettext("Hello, %{name}!", name: @usuario.nome)}</p>
+```
+
+### `dgettext/3`: separando por _domain_
+
+Conforme o app cresce, você agrupa traduções em **domínios** — arquivos `.po` separados por
+assunto (ex.: `errors`, `emails`, `default`). O `dgettext/3` recebe o domínio como primeiro
+argumento:
+
+```elixir
+# procura a tradução no arquivo errors.po, não no default.po
+dgettext("errors", "is invalid")
+```
+
+O `gettext/2` é só um atalho para `dgettext("default", ...)`. Usar domínios mantém os arquivos
+de tradução organizados e evita um `default.po` gigante.
+
+### `ngettext/4`: plural feito certo
+
+Pluralizar não é só "se for 1, singular; senão, plural". Vários idiomas têm regras diferentes
+(o russo tem **três** formas; o árabe, seis). O `ngettext/4` cuida disso: você passa a forma
+**singular**, a forma **plural** e o **número**, e o Gettext escolhe a forma correta para o
+locale ativo:
+
+```elixir
+ngettext(
+  "You have 1 message",        # singular (n == 1)
+  "You have %{count} messages", # plural   (demais casos)
+  numero_de_mensagens          # o n que decide
+)
+```
+
+O binding `%{count}` é **automático** no `ngettext` — ele recebe o número que você passou. Em
+um template:
+
+```heex
+<p>{ngettext("1 projeto", "%{count} projetos", length(@projetos))}</p>
+```
+
+:::warning[Não monte o plural na mão]
+Escrever `if n == 1, do: "1 item", else: "#{n} itens"` parece inofensivo, mas **só funciona em
+idiomas como o português/inglês**. Em idiomas com regras de plural diferentes, sua lógica fica
+errada — e o tradutor não consegue corrigir, porque a regra está presa no seu código. Deixe o
+`ngettext` decidir; cada locale traz sua própria regra de plural no arquivo `.po`.
+:::
+
+## 📖 Os arquivos `.pot` e `.po`
+
+As traduções vivem em `priv/gettext/`, organizadas por **locale** e por **domínio**:
+
+```bash
+priv/gettext/
+├── default.pot              # MODELO do domínio "default" (sem traduções, só msgids)
+├── errors.pot               # MODELO do domínio "errors"
+├── en/
+│   └── LC_MESSAGES/
+│       ├── default.po       # traduções para inglês
+│       └── errors.po
+└── pt_BR/
+    └── LC_MESSAGES/
+        ├── default.po       # traduções para português do Brasil
+        └── errors.po
+```
+
+- **`.pot`** (_Portable Object Template_) é o **modelo**: a lista de todos os `msgid`
+  encontrados no código, **sem** tradução. É gerado por ferramenta, você não o edita à mão.
+- **`.po`** (_Portable Object_) é o arquivo de **um idioma**: cada `msgid` (texto-base) ganha um
+  `msgstr` (a tradução). É **este** que o tradutor preenche.
+
+Um trecho de `pt_BR/LC_MESSAGES/default.po`:
+
+```bash
+msgid "Welcome to the app"
+msgstr "Bem-vindo ao app"
+
+msgid "Hello, %{name}!"
+msgstr "Olá, %{name}!"
+```
+
+Quando `msgstr` está **vazio** (`msgstr ""`), o Gettext cai na própria `msgid` — ou seja, o
+texto aparece **sem traduzir**. Preencher os `msgstr` é o trabalho de tradução.
+
+## 📖 Extrair e mesclar: `gettext.extract` e `gettext.merge`
+
+Você não escreve os `.pot`/`.po` do zero. Dois comandos cuidam do ciclo:
+
+```bash
+# 1. Varre o código procurando gettext/dgettext/ngettext e (re)gera os .pot
+mix gettext.extract
+
+# 2. Propaga as msgids novas dos .pot para os .po de cada locale
+mix gettext.merge priv/gettext
+
+# Atalho: extrai e já mescla de uma vez
+mix gettext.extract --merge
+```
+
+O fluxo no dia a dia:
+
+1. Você adiciona um `gettext("Nova frase")` no código.
+2. Roda `mix gettext.extract --merge`.
+3. O comando acrescenta `msgid "Nova frase"` (com `msgstr ""`) em cada `.po`.
+4. Você (ou o tradutor) preenche o `msgstr` de cada idioma.
+
+Para **criar um locale novo** do zero, use `gettext.merge` apontando o locale:
+
+```bash
+mix gettext.merge priv/gettext --locale es
+```
+
+Isso cria `priv/gettext/es/LC_MESSAGES/*.po` prontos para tradução.
+
+:::tip[Vindo de POO]
+O `mix gettext.extract` é o equivalente automatizado de manter seus
+`messages.properties`/`.resx` em dia: em vez de você lembrar de adicionar cada chave nova ao
+arquivo de recursos, a ferramenta **lê o código** e atualiza os arquivos. O `merge` é o que
+garante que **nenhum** locale fique para trás quando uma frase nova entra.
+:::
+
+## 📖 Definindo o locale por requisição
+
+Marcar e traduzir textos não basta: o sistema precisa saber **qual** idioma usar **nesta**
+requisição. O Gettext guarda o locale ativo **por processo** (lembre que cada requisição é um
+processo isolado na BEAM). Você o define com `Gettext.put_locale/1`:
+
+```elixir
+Gettext.put_locale("pt_BR")
+gettext("Welcome to the app")  # → "Bem-vindo ao app"
+```
+
+Como cada requisição roda em seu próprio processo, definir o locale **no início** dela não
+vaza para as outras — é naturalmente isolado. O lugar idiomático para isso é um **plug** que
+lê o idioma desejado (de um parâmetro, de um cabeçalho `Accept-Language` ou da sessão) e chama
+`put_locale`:
+
+```elixir
+# lib/meu_app_web/plugs/locale.ex
+defmodule MeuAppWeb.Plugs.Locale do
+  @locales_suportados ["en", "pt_BR", "es"]
+
+  def init(default), do: default
+
+  def call(conn, default) do
+    locale = conn.params["locale"] || header_locale(conn) || default
+
+    locale = if locale in @locales_suportados, do: locale, else: default
+    Gettext.put_locale(locale)
+    conn
+  end
+
+  defp header_locale(conn) do
+    # primeiro idioma do cabeçalho Accept-Language (ex.: "pt-BR,pt;q=0.9")
+    case Plug.Conn.get_req_header(conn, "accept-language") do
+      [valor | _] -> valor |> String.split(",") |> List.first()
+      [] -> nil
+    end
+  end
+end
+```
+
+Plugue-o no pipeline `:browser`, **depois** da sessão:
+
+```elixir
+# lib/meu_app_web/router.ex
+pipeline :browser do
+  plug :accepts, ["html"]
+  plug :fetch_session
+  # ... demais plugs ...
+  plug MeuAppWeb.Plugs.Locale, "en"
+end
+```
+
+A partir daí, **toda** chamada a `gettext` dentro daquela requisição usa o locale escolhido —
+inclusive os erros de formulário, como veremos a seguir.
+
+## 📖 Por que os erros de changeset já vêm traduzidos
+
+Aqui o módulo fecha um ciclo. Quando você viu o `<.input>` exibir "can't be blank" ao lado de
+um campo, esse texto **não** estava cravado no componente — ele passou pelo Gettext.
+
+O changeset guarda os erros como **pares** `{mensagem, opções}` ainda **não traduzidos** (ex.:
+`{"should be at least %{count} character(s)", [count: 2]}`). Quem traduz é uma função
+`translate_error/1`, gerada nos **`CoreComponents`** do seu projeto, que delega ao Gettext:
+
+```elixir
+# lib/meu_app_web/components/core_components.ex (trecho gerado)
+def translate_error({msg, opts}) do
+  if count = opts[:count] do
+    Gettext.dngettext(MeuAppWeb.Gettext, "errors", msg, msg, count, opts)
+  else
+    Gettext.dgettext(MeuAppWeb.Gettext, "errors", msg, opts)
+  end
+end
+```
+
+Repare nos detalhes:
+
+- O domínio é **`"errors"`** — por isso as traduções dos erros ficam em `errors.po`, separadas
+  das demais.
+- Quando há `count` (validações de tamanho, número), usa-se `dngettext` (a versão com domínio
+  **e** plural).
+- O `<.input>` chama `translate_error/1` para **cada** erro do campo. É assim que a mensagem
+  sai no idioma do usuário, automaticamente.
+
+O mesmo `translate_error/1` é usado pela `ChangesetJSON` que você viu em
+[Controllers e REST](./controllers-e-rest): por isso o `{"errors":{"title":["can't be blank"]}}`
+da API também respeita o locale. **Uma** validação, **uma** tradução, dois formatos de saída.
+
+:::note[O domínio `errors` já vem populado]
+O projeto novo já traz, em `priv/gettext/errors.pot`, os `msgid` de **todas** as mensagens
+padrão do Ecto (`"can't be blank"`, `"is invalid"`, `"should be at least %{count} character(s)"`
+etc.). Para tê-las em português, basta rodar `mix gettext.merge priv/gettext --locale pt_BR` e
+preencher os `msgstr` no `errors.po`. Não há mágica: é o mesmo fluxo de qualquer outro texto.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Usar interpolação do Elixir (`#{...}`) dentro do `gettext`.** O extrator lê a string
+**literal** no código; um `gettext("Olá, #{nome}")` vira uma `msgid` diferente a cada valor (ou
+some na extração). Use **bindings nomeados**: `gettext("Olá, %{nome}", nome: nome)`.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer de rodar `gettext.extract`/`merge`.** Você adiciona um `gettext("...")` novo, mas a
+  `msgid` não aparece nos `.po` — então não há onde traduzir. Rode `mix gettext.extract --merge`
+  sempre que adicionar textos.
+- **Traduzir a chave em vez do texto.** No Gettext, a `msgid` **é** o texto-base. Não invente
+  `gettext("welcome.title")`; escreva `gettext("Welcome")`. Chaves abstratas tiram a maior
+  vantagem do Gettext (código legível) e ainda exigem traduzir até o idioma-base.
+- **Montar plural na mão** em vez de usar `ngettext` — quebra em idiomas com regras de plural
+  diferentes (veja o aviso acima).
+- **Definir o locale fora da requisição.** Como o locale é **por processo**, chamá-lo num
+  contexto que roda em outro processo (uma `Task`, um job de fila) **não** herda o locale da
+  requisição. Nesses casos, passe o locale explicitamente e chame `put_locale` lá dentro.
+
+## ✏️ Exercícios
+
+Pense em cada um **antes** de abrir a solução. Os exercícios assumem um projeto Phoenix com o
+backend `MeuAppWeb.Gettext`.
+
+**1. 🟢** Reescreva o template abaixo para que o título e a saudação sejam **traduzíveis**,
+usando `gettext` com binding nomeado para o nome:
+
+```heex
+<h1>Welcome</h1>
+<p>Hello, {@usuario.nome}!</p>
+```
+
+**2. 🟢** Escreva a chamada de `ngettext` que produz "1 comentário" no singular e
+"N comentários" no plural, a partir da variável `total`.
+
+**3. 🟡** Você adicionou três novos `gettext("...")` ao código. Quais comandos você roda para
+que as `msgid` novas apareçam nos arquivos `.po` de **todos** os locales, prontas para tradução?
+E o que você faz depois nos arquivos?
+
+**4. 🟡** Escreva um plug `Locale` simplificado que leia o locale **só** de `conn.params["locale"]`
+(com `"en"` como padrão), valide contra a lista `["en", "pt_BR"]` e chame `Gettext.put_locale/1`.
+
+**5. 🔴** Explique, em 3–4 linhas, o caminho completo de **um** erro de changeset
+(`{"should be at least %{count} character(s)", [count: 2]}`) até virar a mensagem
+"deve ter ao menos 2 caractere(s)" na tela, citando `translate_error/1`, o domínio `errors` e o
+arquivo `.po`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```heex
+<h1>{gettext("Welcome")}</h1>
+<p>{gettext("Hello, %{name}!", name: @usuario.nome)}</p>
+```
+
+O texto-base (em inglês, aqui) é a `msgid`; o `%{name}` é o binding nomeado que o extrator
+enxerga. Depois é só preencher o `msgstr` no `pt_BR/.../default.po`.
+
+**2.**
+
+```elixir
+ngettext("1 comentário", "%{count} comentários", total)
+```
+
+O `%{count}` recebe `total` automaticamente. O Gettext escolhe singular quando `total == 1` (na
+regra do locale ativo) e plural no resto.
+
+**3.**
+
+```bash
+mix gettext.extract --merge
+```
+
+(Equivale a `mix gettext.extract` seguido de `mix gettext.merge priv/gettext`.) Isso regenera os
+`.pot` com as `msgid` novas e propaga cada uma, com `msgstr ""`, para todos os `.po`. Depois,
+você **preenche o `msgstr`** de cada `msgid` nova em cada arquivo de idioma.
+
+**4.**
+
+```elixir
+defmodule MeuAppWeb.Plugs.Locale do
+  @suportados ["en", "pt_BR"]
+
+  def init(default), do: default
+
+  def call(conn, default) do
+    locale = conn.params["locale"] || default
+    locale = if locale in @suportados, do: locale, else: default
+    Gettext.put_locale(locale)
+    conn
+  end
+end
+```
+
+O `init/1` devolve o default (compilação); o `call/2` lê o param, valida e define o locale do
+processo da requisição.
+
+**5.** O changeset guarda o erro como `{"should be at least %{count} character(s)", [count: 2]}`,
+**sem** traduzir. O `<.input>` chama `translate_error/1` (nos `CoreComponents`), que, por haver
+`count`, usa `Gettext.dngettext` no domínio **`errors`**. O Gettext procura essa `msgid` em
+`priv/gettext/pt_BR/LC_MESSAGES/errors.po`, encontra o `msgstr` `"deve ter ao menos %{count} caractere(s)"`, interpola `count: 2` e devolve a string final — que o componente exibe ao lado
+do campo.
+
+</details>
+
+## 📌 Resumo
+
+- **i18n** separa o texto do código; o **Gettext** (já incluso no Phoenix) é a implementação
+  Elixir do padrão GNU gettext, em que a **string-base é a própria chave**.
+- `gettext/2` traduz um texto; `dgettext/3` escolhe o **domínio** (`errors`, `default`...);
+  `ngettext/4` faz **plural** respeitando a regra de cada idioma.
+- Os textos viram **`.pot`** (modelo, gerado) e **`.po`** (um por locale, traduzido à mão), em
+  `priv/gettext/<locale>/LC_MESSAGES/`.
+- `mix gettext.extract` varre o código; `mix gettext.merge` propaga as `msgid` novas para cada
+  `.po` (use `--merge` para os dois de uma vez).
+- O **locale** é definido **por requisição** com `Gettext.put_locale/1`, tipicamente num **plug**
+  do pipeline `:browser`.
+- Os **erros de changeset** já saem traduzidos porque o `<.input>` (e a `ChangesetJSON`) chamam
+  `translate_error/1`, que delega ao Gettext no domínio `errors`.
+
+## ➡️ Próximos passos
+
+Com os textos traduzidos, falta um tipo de campo que todo app real cedo ou tarde precisa: o de
+**arquivo**. Como receber um upload via formulário, validá-lo com segurança e guardá-lo? É o
+tema da próxima lição.
+
+👉 [Upload de arquivos](./upload-de-arquivos)

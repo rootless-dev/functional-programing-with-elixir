@@ -1,0 +1,557 @@
+---
+sidebar_position: 5
+title: "Mutations"
+description: "Alterar dados com mutations, input objects e tratamento de erros vindos de changesets."
+---
+
+# Mutations
+
+Até agora só **lemos** dados: as queries são o equivalente GraphQL de um `GET`. Mas uma API
+de verdade também precisa **escrever** — criar um post, atualizar um perfil, remover um
+comentário. No GraphQL, essas operações que **alteram** o estado do servidor são as
+**mutations**. A mecânica é a mesma das queries (campos com argumentos e resolvers), mas a
+convenção e o cuidado com **erros de validação** mudam bastante. É disso que trata esta lição.
+
+## 🎯 O que você vai aprender
+
+- O que é uma **mutation** e por que ela merece um bloco **separado** das queries no schema.
+- Como declarar campos de mutation com **argumentos**, usando **`input_object`** quando o
+  payload fica grande.
+- Como escrever um **resolver** que chama o **contexto** para criar/atualizar/remover e devolve
+  `{:ok, registro}` ou `{:error, _}`.
+- Como **traduzir** os erros de um **changeset** do Ecto em mensagens GraphQL legíveis para o
+  cliente.
+
+:::note
+Os exemplos são **ilustrativos** e assumem o projeto Phoenix do módulo (Ecto + PostgreSQL,
+um contexto `Blog` com a struct `Post`). O foco aqui é a **forma** das mutations e o
+tratamento de erros — não um app pronto para produção.
+:::
+
+## 📖 O bloco `mutation` no schema
+
+No Absinthe, as leituras ficam dentro de um bloco `query` e as escritas dentro de um bloco
+`mutation`. Os dois convivem no mesmo schema, lado a lado:
+
+```elixir
+defmodule MeuAppWeb.Schema do
+  use Absinthe.Schema
+
+  import_types(MeuAppWeb.Schema.BlogTypes)
+
+  query do
+    @desc "Lista os posts publicados"
+    field :posts, list_of(:post) do
+      resolve(&MeuAppWeb.Resolvers.Blog.list_posts/3)
+    end
+  end
+
+  mutation do
+    @desc "Cria um novo post"
+    field :create_post, :post do
+      arg(:title, non_null(:string))
+      arg(:body, non_null(:string))
+
+      resolve(&MeuAppWeb.Resolvers.Blog.create_post/3)
+    end
+  end
+end
+```
+
+Por que dois blocos? Porque a separação é **semântica**, não decorativa. Tudo dentro de
+`query` o GraphQL trata como **livre de efeitos colaterais** e potencialmente **paralelizável**.
+Tudo dentro de `mutation` é entendido como **alteração de estado**, e o GraphQL garante que
+mutations de uma mesma requisição rodem **em sequência**, uma após a outra. Colocar um
+"criar post" dentro de `query` funcionaria tecnicamente, mas mentiria sobre a natureza da
+operação — e quebraria essa garantia de ordem.
+
+:::tip[Vindo de POO]
+Se você vem de **Spring** ou **Rails**, já mapeia recursos para verbos HTTP: `POST /posts`
+cria, `PUT /posts/:id` atualiza, `DELETE /posts/:id` remove. O bloco `query` é o seu mundo de
+`GET`; o bloco `mutation` é o seu mundo de `POST`/`PUT`/`DELETE`.
+
+A diferença é que, no REST, **a rota** carrega a intenção (o verbo e o caminho). No GraphQL,
+tudo entra pela **mesma rota** (`POST /api`), e quem diz "isto altera dados" é o **nome do
+campo** dentro do bloco `mutation`. Por isso o nome importa: `create_post`, `update_post`,
+`delete_post` deixam a intenção explícita — exatamente como um bom nome de endpoint faria.
+:::
+
+## 📖 O resolver de uma mutation chama o contexto
+
+A assinatura do resolver é a mesma das queries: `resolve(parent, args, resolution)`. A
+diferença está no **corpo**. Em vez de só ler, ele chama uma função do **contexto** (a camada
+de domínio do Phoenix) que faz a escrita no banco — e essa função já devolve o par idiomático
+`{:ok, registro}` ou `{:error, changeset}`.
+
+Comecemos pelo contexto. É código Phoenix comum, do tipo que `mix phx.gen.context` gera:
+
+```elixir
+defmodule MeuApp.Blog do
+  @moduledoc "Contexto do blog: a fronteira de domínio para posts."
+
+  import Ecto.Query, warn: false
+  alias MeuApp.Repo
+  alias MeuApp.Blog.Post
+
+  def create_post(attrs) do
+    %Post{}
+    |> Post.changeset(attrs)
+    |> Repo.insert()
+  end
+
+  def update_post(%Post{} = post, attrs) do
+    post
+    |> Post.changeset(attrs)
+    |> Repo.update()
+  end
+
+  def delete_post(%Post{} = post) do
+    Repo.delete(post)
+  end
+
+  def get_post(id), do: Repo.get(Post, id)
+end
+```
+
+Repare que `Repo.insert/1` e `Repo.update/1` **já** devolvem `{:ok, post}` em caso de sucesso
+e `{:error, changeset}` quando a validação falha. Isso encaixa quase perfeitamente no que o
+Absinthe espera de um resolver. O `create_post` mais simples é praticamente um
+encaminhamento:
+
+```elixir
+defmodule MeuAppWeb.Resolvers.Blog do
+  alias MeuApp.Blog
+
+  # parent é ignorado em mutations de nível raiz; args traz os argumentos do campo.
+  def create_post(_parent, args, _resolution) do
+    Blog.create_post(args)
+  end
+end
+```
+
+Quando a inserção dá certo, o resolver devolve `{:ok, post}` e o Absinthe resolve os campos do
+tipo `:post` a partir dessa struct. A consulta GraphQL fica assim:
+
+```graphql
+mutation {
+  createPost(title: "Olá, GraphQL", body: "Primeiro post via mutation") {
+    id
+    title
+    body
+  }
+}
+```
+
+E a resposta, no caso feliz:
+
+```json
+{
+  "data": {
+    "createPost": {
+      "id": "1",
+      "title": "Olá, GraphQL",
+      "body": "Primeiro post via mutation"
+    }
+  }
+}
+```
+
+:::note
+Você escreve os campos em `snake_case` no schema Elixir (`create_post`, `:title`), mas o
+Absinthe os expõe em `camelCase` para o cliente (`createPost`, `title`), seguindo a convenção
+do GraphQL. É só uma tradução de nome — os dois lados falam do mesmo campo.
+:::
+
+## 📖 `input_object`: agrupando argumentos grandes
+
+Um `create_post` com dois argumentos ainda cabe bem como `arg/2` solto. Mas quando a operação
+cresce — título, corpo, resumo, slug, lista de tags, status — encher o campo de `arg`s vira
+uma bagunça, e ainda repetimos tudo no `update_post`. A solução idiomática do GraphQL é
+empacotar esses dados num **`input_object`**: um tipo de entrada, dedicado a **receber** dados
+(diferente dos `object`, que servem para **devolver**).
+
+```elixir
+defmodule MeuAppWeb.Schema.BlogTypes do
+  use Absinthe.Schema.Notation
+
+  @desc "Um post do blog (tipo de saída)"
+  object :post do
+    field :id, :id
+    field :title, :string
+    field :body, :string
+  end
+
+  @desc "Dados para criar ou atualizar um post (tipo de entrada)"
+  input_object :post_input do
+    field :title, non_null(:string)
+    field :body, non_null(:string)
+    field :tags, list_of(:string)
+  end
+end
+```
+
+Agora o campo de mutation recebe **um** argumento estruturado em vez de vários soltos:
+
+```elixir
+mutation do
+  @desc "Cria um novo post"
+  field :create_post, :post do
+    arg(:input, non_null(:post_input))
+    resolve(&MeuAppWeb.Resolvers.Blog.create_post/3)
+  end
+end
+```
+
+No resolver, o argumento chega como um **map** sob a chave `:input` — basta repassá-lo ao
+contexto:
+
+```elixir
+def create_post(_parent, %{input: input}, _resolution) do
+  Blog.create_post(input)
+end
+```
+
+E a consulta do cliente passa os dados dentro de `input`:
+
+```graphql
+mutation {
+  createPost(input: { title: "Com input object", body: "Mais organizado" }) {
+    id
+    title
+  }
+}
+```
+
+:::tip[Vindo de POO]
+O `input_object` é o equivalente direto do **DTO de request** (ou do `record`/`@RequestBody`
+que você anota num controller Spring, ou dos _strong parameters_ do Rails). É a forma
+tipada e validada de dizer "estes são os campos que aceito **na entrada**".
+
+Um detalhe que vem de graça: a separação entre `object` (saída) e `input_object` (entrada)
+evita um vício comum em POO — reaproveitar a **mesma** classe de entidade como corpo da
+requisição **e** da resposta, deixando vazar campos que o cliente nunca deveria mandar (como
+`id` ou `created_at`). No GraphQL os dois papéis são tipos diferentes, de propósito.
+:::
+
+## 📖 Traduzindo erros de changeset para o GraphQL
+
+Aqui está a parte que mais separa uma mutation amadora de uma profissional. Quando a validação
+do Ecto falha, o contexto devolve `{:error, changeset}` — e um `%Ecto.Changeset{}` **não** é
+uma mensagem legível. Se você simplesmente deixar passar, o cliente recebe algo como
+`"%Ecto.Changeset{...}"` ou um erro genérico inútil.
+
+O Absinthe espera, no caminho de erro, ou uma `string`, ou um `map` (ou uma lista deles) com a
+chave `:message`. Nosso trabalho é **transformar** `changeset.errors` nesse formato. O coração
+da tradução é `Ecto.Changeset.traverse_errors/2`, que percorre os erros campo a campo e
+interpola as mensagens:
+
+```elixir
+defmodule MeuAppWeb.Schema.ChangesetErrors do
+  @doc """
+  Transforma os erros de um changeset numa lista de mensagens legíveis,
+  no formato que o Absinthe entende no caminho de erro.
+  """
+  def transform_errors(changeset) do
+    changeset
+    |> Ecto.Changeset.traverse_errors(&format_error/1)
+    |> Enum.map(fn {campo, mensagens} ->
+      %{field: campo, message: Enum.join(mensagens, ", ")}
+    end)
+  end
+
+  # Interpola valores como `count` na mensagem padrão do Ecto.
+  # Ex.: "should be at least %{count} character(s)" -> "should be at least 3 character(s)"
+  defp format_error({msg, opts}) do
+    Enum.reduce(opts, msg, fn {chave, valor}, acc ->
+      String.replace(acc, "%{#{chave}}", to_string(valor))
+    end)
+  end
+end
+```
+
+Com esse helper, o resolver passa a tratar **explicitamente** os dois caminhos do par
+`{:ok, _}` / `{:error, _}` — exatamente o estilo que você já conhece de Elixir, agora aplicado
+ao mundo web:
+
+```elixir
+defmodule MeuAppWeb.Resolvers.Blog do
+  alias MeuApp.Blog
+  alias MeuAppWeb.Schema.ChangesetErrors
+
+  def create_post(_parent, %{input: input}, _resolution) do
+    case Blog.create_post(input) do
+      {:ok, post} ->
+        {:ok, post}
+
+      {:error, changeset} ->
+        {:error, message: "Não foi possível criar o post", details: ChangesetErrors.transform_errors(changeset)}
+    end
+  end
+end
+```
+
+Agora, quando o cliente manda um post sem título (e o changeset exige `:title`), a resposta
+GraphQL traz erros **úteis**, dentro do array `errors`:
+
+```json
+{
+  "data": { "createPost": null },
+  "errors": [
+    {
+      "message": "Não foi possível criar o post",
+      "details": [
+        { "field": "title", "message": "can't be blank" }
+      ],
+      "path": ["createPost"]
+    }
+  ]
+}
+```
+
+O cliente — um formulário no React, por exemplo — consegue ler `details`, casar cada `field`
+com o campo do formulário e **mostrar o erro ao lado do input certo**. Isso só é possível
+porque traduzimos o changeset em vez de engolir o erro.
+
+:::tip[Vindo de POO]
+Num backend Spring/Rails, quando a validação falha você devolve `422 Unprocessable Entity` com
+um corpo JSON descrevendo **quais campos** falharam e **por quê**. O bloco `errors` do GraphQL
+cumpre o mesmo papel — só que ele é **parte do protocolo**, padronizado, e não um formato de
+corpo que cada API inventa do seu jeito. O helper `transform_errors/1` é o seu "serializador de
+erros de validação", o equivalente ao que o `MethodArgumentNotValidException` handler faz no
+Spring.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Não mapear os erros de validação.** Devolver `{:error, changeset}` cru é o erro número um. O
+Absinthe não sabe transformar um `%Ecto.Changeset{}` em mensagem, e o cliente recebe algo
+ininteligível (ou o resolver simplesmente quebra). **Sempre** passe o changeset por um helper
+como `transform_errors/1` antes de devolver no caminho de erro.
+
+```elixir
+# ❌ Erro: o changeset vaza cru, sem virar mensagem legível.
+def create_post(_parent, %{input: input}, _resolution) do
+  Blog.create_post(input)
+end
+
+# ✅ Certo: traduz o changeset para o formato de erro do GraphQL.
+def create_post(_parent, %{input: input}, _resolution) do
+  case Blog.create_post(input) do
+    {:ok, post} -> {:ok, post}
+    {:error, changeset} ->
+      {:error, message: "Falha na validação", details: ChangesetErrors.transform_errors(changeset)}
+  end
+end
+```
+:::
+
+Outros tropeços frequentes:
+
+- **Input mal modelado: usar um `object` como argumento.** Tipos de **saída** (`object`) não
+  podem ser usados como argumento — para entrada existe o `input_object`. Misturar os dois gera
+  erro de compilação do schema, do tipo `... is not a valid input type`.
+- **Esquecer o `non_null` nos campos obrigatórios do input.** Sem ele, o cliente pode mandar
+  `null` e o erro só aparece lá no banco, em vez de ser barrado **na borda** pelo próprio
+  GraphQL. O `non_null` faz a validação acontecer antes mesmo de o resolver rodar.
+- **Pôr mutations no bloco `query`.** Funciona, mas mente sobre a operação e perde a garantia de
+  execução **sequencial**. Escritas vão em `mutation`, sempre.
+- **Devolver a entidade do banco como input.** Reaproveitar o tipo `:post` (saída) como
+  `:post_input` (entrada) vaza campos que o cliente não deveria enviar (`id`, timestamps).
+  Modele um `input_object` enxuto, só com o que faz sentido **receber**.
+
+## 🛠️ Na prática
+
+Partindo do projeto Phoenix do módulo (com `absinthe` e `absinthe_plug` já no `mix.exs` e o
+Ecto configurado), os passos para ter uma mutation funcionando:
+
+```bash
+# 1. Gere o contexto e a migração do recurso (se ainda não existirem).
+mix phx.gen.context Blog Post posts title:string body:text
+
+# 2. Rode a migração no banco.
+mix ecto.migrate
+
+# 3. Garanta as dependências do Absinthe.
+mix deps.get
+```
+
+Em seguida, com o servidor no ar (`mix phx.server`), abra o **GraphiQL** — a interface
+interativa que costuma ficar montada em `/api/graphiql` no `router.ex`:
+
+```elixir
+# lib/meu_app_web/router.ex
+scope "/api" do
+  pipe_through :api
+
+  forward "/", Absinthe.Plug, schema: MeuAppWeb.Schema
+
+  if Application.compile_env(:meu_app, :dev_routes) do
+    forward "/graphiql", Absinthe.Plug.GraphiQL, schema: MeuAppWeb.Schema
+  end
+end
+```
+
+No GraphiQL, rode primeiro o **caso feliz** e depois um **caso de erro** (mandando um título
+vazio) para ver o bloco `errors` traduzido aparecer:
+
+```graphql
+mutation {
+  createPost(input: { title: "", body: "corpo válido" }) {
+    id
+    title
+  }
+}
+```
+
+Confira que a resposta traz `"data": { "createPost": null }` e um `errors` com
+`{ "field": "title", "message": "can't be blank" }`. Se aparecer, sua tradução de changeset
+está funcionando.
+
+## ✏️ Exercícios
+
+Para os exercícios, assuma o contexto `Blog`, a struct `Post` (com `:title` e `:body`) e o
+helper `ChangesetErrors.transform_errors/1` já prontos.
+
+**1. 🟢** Declare, no bloco `mutation` do schema, um campo `:delete_post` que recebe um
+argumento `:id` do tipo `non_null(:id)` e devolve um `:post`. Aponte-o para o resolver
+`Blog.delete_post/3`.
+
+**2. 🟢** Crie um `input_object` chamado `:comment_input` com os campos `:body`
+(`non_null(:string)`) e `:post_id` (`non_null(:id)`). Explique, em uma frase, por que ele é um
+`input_object` e não um `object`.
+
+**3. 🟡** Escreva o resolver `update_post/3`. Ele recebe `%{id: id, input: input}`, busca o
+post com `Blog.get_post/1`, e: se o post **não existir**, devolve `{:error, "Post não encontrado"}`;
+se existir, chama `Blog.update_post/2` e trata os dois caminhos do par
+`{:ok, _}` / `{:error, changeset}` (traduzindo o changeset no caso de erro).
+
+**4. 🟡** O resolver abaixo está **errado** — ele deixa o changeset vazar cru no caminho de
+erro. Corrija-o para devolver mensagens legíveis.
+
+```elixir
+def create_post(_parent, %{input: input}, _resolution) do
+  Blog.create_post(input)
+end
+```
+
+**5. 🔴** Escreva um resolver genérico `delete_post/3` que: receba `%{id: id}`, busque o post,
+devolva `{:error, "Post não encontrado"}` se ele não existir e, se existir, chame
+`Blog.delete_post/1`. Como `Repo.delete/1` também devolve `{:ok, _}` / `{:error, changeset}`,
+trate **os dois** caminhos, traduzindo o changeset em caso de falha (por exemplo, uma exclusão
+barrada por uma restrição de chave estrangeira).
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+mutation do
+  @desc "Remove um post pelo id"
+  field :delete_post, :post do
+    arg(:id, non_null(:id))
+    resolve(&MeuAppWeb.Resolvers.Blog.delete_post/3)
+  end
+end
+```
+
+**2.**
+
+```elixir
+input_object :comment_input do
+  field :body, non_null(:string)
+  field :post_id, non_null(:id)
+end
+```
+
+É um `input_object` porque esses dados chegam **como argumento** de uma mutation (são **entrada**
+do cliente). Tipos de **saída** (`object`) não podem ser usados como argumento — para receber
+dados, o GraphQL exige um tipo de entrada.
+
+**3.**
+
+```elixir
+def update_post(_parent, %{id: id, input: input}, _resolution) do
+  case Blog.get_post(id) do
+    nil ->
+      {:error, "Post não encontrado"}
+
+    post ->
+      case Blog.update_post(post, input) do
+        {:ok, post} ->
+          {:ok, post}
+
+        {:error, changeset} ->
+          {:error, message: "Não foi possível atualizar", details: ChangesetErrors.transform_errors(changeset)}
+      end
+  end
+end
+```
+
+**4.**
+
+```elixir
+def create_post(_parent, %{input: input}, _resolution) do
+  case Blog.create_post(input) do
+    {:ok, post} ->
+      {:ok, post}
+
+    {:error, changeset} ->
+      {:error, message: "Não foi possível criar o post", details: ChangesetErrors.transform_errors(changeset)}
+  end
+end
+```
+
+O problema do original é devolver `{:error, changeset}` cru: o Absinthe não traduz um
+`%Ecto.Changeset{}`, então o cliente recebe um erro inútil. O `case` separa o sucesso da falha
+e passa o changeset pelo helper antes de devolvê-lo.
+
+**5.**
+
+```elixir
+def delete_post(_parent, %{id: id}, _resolution) do
+  case Blog.get_post(id) do
+    nil ->
+      {:error, "Post não encontrado"}
+
+    post ->
+      case Blog.delete_post(post) do
+        {:ok, post} ->
+          {:ok, post}
+
+        {:error, changeset} ->
+          {:error, message: "Não foi possível remover", details: ChangesetErrors.transform_errors(changeset)}
+      end
+  end
+end
+```
+
+Mesmo uma exclusão pode falhar (por exemplo, uma restrição de chave estrangeira que impede
+remover um post com comentários). Por isso tratamos **os dois** caminhos: `Repo.delete/1`
+devolve `{:error, changeset}` quando a restrição barra a operação, e o helper traduz isso numa
+mensagem legível.
+
+</details>
+
+## 📎 Resumo
+
+- **Mutations** são as operações que **alteram** dados (criar/atualizar/remover) — o equivalente
+  GraphQL de `POST`/`PUT`/`DELETE`. Elas vivem num bloco `mutation` **separado** das queries.
+- A separação garante semântica: mutations são **alterações de estado** e rodam **em sequência**
+  numa mesma requisição.
+- Argumentos pequenos vão como `arg/2`; payloads grandes ganham um **`input_object`** — o
+  equivalente tipado de um **DTO de request**, distinto dos `object` de saída.
+- O **resolver** chama uma função do **contexto** que devolve `{:ok, registro}` ou
+  `{:error, changeset}`, e trata os dois caminhos com `case`.
+- **Sempre** traduza `{:error, changeset}` em mensagens legíveis (com
+  `traverse_errors/2`) antes de devolvê-lo — é isso que dá ao cliente erros úteis, campo a campo.
+
+## ➡️ Próximos passos
+
+Já sabemos ler e escrever dados. Mas muitas escritas só podem ser feitas por **quem está
+logado** — ninguém deveria criar um post em nome de outra pessoa. Na próxima lição vamos ver
+como o Absinthe identifica **o usuário da requisição** e como proteger queries e mutations com
+autenticação.
+
+👉 [Context e autenticação](./context-e-autenticacao)

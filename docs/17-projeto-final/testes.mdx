@@ -1,0 +1,618 @@
+---
+sidebar_position: 11
+title: "Testes"
+description: "Cobrir o TaskFlow com testes: contextos, controllers, LiveView, GraphQL e fixtures."
+---
+
+# Testes
+
+O TaskFlow já tem domínio, REST, LiveView, tempo real e GraphQL. Agora vamos **trancar tudo
+com testes** — para que cada refatoração futura grite quando quebrar algo. A boa notícia: você
+não precisa de um framework externo nem de um banco de mocks. O Elixir já traz o **ExUnit**, e o
+Phoenix gera os _case templates_ (`DataCase`, `ConnCase`) que montam e desmontam o banco para
+você, em paralelo.
+
+Toda a teoria de testes — `ExUnit`, `setup`, `async`, `describe`, fixtures, mocks com Mox e
+property-based com StreamData — foi ensinada em [Testes](/docs/testes). Aqui a gente **aplica**:
+cobre as quatro camadas do TaskFlow com a mesma régua, reusando os dados de teste e respeitando o
+escopo por usuário que o domínio impõe.
+
+## 🎯 O que vamos construir
+
+- Uma camada de **fixtures** (`AccountsFixtures`, `ProjectsFixtures`) que monta `User`, `Project`
+  e `Task` sem repetição.
+- Testes do **contexto `Projects`** com `DataCase`: criação, validação e o **escopo por usuário**.
+- Testes do **controller REST** com `ConnCase`: `conn` autenticada por token Bearer e respostas JSON.
+- Testes de **LiveView** com `Phoenix.LiveViewTest`: render, eventos (`move`) e formulários (`save`).
+- Testes de **integração GraphQL**: rodar uma query/mutation pelo schema com `current_user` no contexto.
+- A diferença entre **`async: true`** e os casos em que ele não cabe.
+
+## 📖 A base: `DataCase`, `ConnCase` e a Sandbox
+
+Quando você roda `mix phx.new` (e depois `mix phx.gen.auth`), o Phoenix já gera dois _case
+templates_ em `test/support/`. Eles são o ponto de partida de quase todo teste do TaskFlow:
+
+- **`TaskFlow.DataCase`** — para testar **contextos e schemas**. Importa `Ecto` e `Ecto.Query`,
+  e cuida da **Sandbox**: cada teste roda numa transação isolada que sofre _rollback_ no fim. Por
+  isso testes não sujam o banco um do outro — e podem rodar em paralelo.
+- **`TaskFlowWeb.ConnCase`** — para testar **controllers e LiveView**. Tudo do `DataCase`, mais
+  uma `conn` de teste (`Phoenix.ConnTest`) e o `@endpoint` configurado.
+
+O segredo do paralelismo é a **Ecto Sandbox**. Confira que ela está ligada no `test.exs`:
+
+```elixir
+# config/test.exs (trecho gerado)
+config :task_flow, TaskFlow.Repo,
+  pool: Ecto.Adapters.SQL.Sandbox,
+  pool_size: System.schedulers_online() * 2
+```
+
+E o `DataCase` faz o `checkout` da conexão a cada teste, marcando-a como `shared` só quando o teste
+**não** for `async`:
+
+```elixir
+# test/support/data_case.ex (trecho gerado)
+setup tags do
+  TaskFlow.DataCase.setup_sandbox(tags)
+  :ok
+end
+
+def setup_sandbox(tags) do
+  pid = Ecto.Adapters.SQL.Sandbox.start_owner!(TaskFlow.Repo, shared: not tags[:async])
+  on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(pid) end)
+end
+```
+
+:::tip[Vindo de POO]
+Em JUnit/Spring você normalmente roda os testes de banco em **série** (ou paga o preço de um banco
+recriado, ou abusa de mocks do repositório). A Sandbox do Ecto faz algo melhor: cada teste pega uma
+conexão própria dentro de uma **transação que nunca é commitada**. Isso significa **isolamento real
+contra o banco de verdade** — sem mockar o `Repo` — e ainda **em paralelo** (`async: true`). Você
+testa contra Postgres real, rápido e sem efeito colateral.
+:::
+
+## 📖 Fixtures: montando `User`, `Project` e `Task`
+
+Antes dos testes, precisamos de uma forma barata de criar dados. O `phx.gen.auth` já gera
+`TaskFlow.AccountsFixtures`. Vamos somar a ela um módulo de fixtures do domínio de projetos.
+
+O gerado para contas se parece com isto (mantido aqui para referência):
+
+```elixir
+# test/support/fixtures/accounts_fixtures.ex (gerado pelo phx.gen.auth)
+defmodule TaskFlow.AccountsFixtures do
+  @moduledoc "Helpers para criar usuários nos testes."
+
+  def unique_user_email, do: "user#{System.unique_integer()}@example.com"
+  def valid_user_password, do: "hello world!"
+
+  def valid_user_attributes(attrs \\ %{}) do
+    Enum.into(attrs, %{
+      email: unique_user_email(),
+      password: valid_user_password()
+    })
+  end
+
+  def user_fixture(attrs \\ %{}) do
+    {:ok, user} =
+      attrs
+      |> valid_user_attributes()
+      |> TaskFlow.Accounts.register_user()
+
+    user
+  end
+end
+```
+
+Agora o nosso módulo do domínio. Crie `test/support/fixtures/projects_fixtures.ex`:
+
+```elixir
+# test/support/fixtures/projects_fixtures.ex
+defmodule TaskFlow.ProjectsFixtures do
+  @moduledoc """
+  Helpers para montar projetos e tarefas nos testes, sempre escopados por um
+  usuário dono. Reusa o `user_fixture/0` quando o teste não passa um usuário.
+  """
+
+  import TaskFlow.AccountsFixtures
+
+  @doc "Cria um projeto do usuário dado (ou de um usuário novo, se omitido)."
+  def project_fixture(attrs \\ %{}) do
+    {user, attrs} = Map.pop_lazy(Map.new(attrs), :user, &user_fixture/0)
+
+    attrs =
+      Enum.into(attrs, %{
+        title: "Projeto #{System.unique_integer([:positive])}",
+        description: "Descrição de teste"
+      })
+
+    {:ok, project} = TaskFlow.Projects.create_project(user, attrs)
+    project
+  end
+
+  @doc "Cria uma tarefa dentro de um projeto (cria o projeto se não vier no attrs)."
+  def task_fixture(attrs \\ %{}) do
+    {project, attrs} = Map.pop_lazy(Map.new(attrs), :project, &project_fixture/0)
+
+    attrs =
+      Enum.into(attrs, %{
+        title: "Tarefa #{System.unique_integer([:positive])}",
+        status: :todo
+      })
+
+    {:ok, task} = TaskFlow.Projects.create_task(project, attrs)
+    task
+  end
+end
+```
+
+Repare na escolha de design: as fixtures chamam **as funções públicas do contexto**
+(`create_project/2`, `create_task/2`), não o `Repo` direto. Assim, um dado de teste percorre o
+**mesmo caminho** (changeset, `put_assoc`, validações) que o código de produção. Se a regra de
+criação mudar, as fixtures continuam fiéis à verdade.
+
+:::tip[Vindo de POO]
+Quem usa **factory_bot** (Ruby) ou **Mother/Builder** (Java) vai reconhecer a ideia: uma fábrica
+que entrega um objeto válido com o mínimo de configuração. A diferença em Elixir é que não há
+estado mágico nem ORM gordo — é uma **função pura de conveniência** que retorna uma struct. O
+`System.unique_integer/1` garante que nomes e e-mails não colidam entre testes paralelos.
+:::
+
+## 📖 Testando o contexto `Projects`
+
+A camada mais valiosa para cobrir primeiro é o **contexto**: é onde mora a regra de negócio. Usamos
+`DataCase` e podemos ligar `async: true`, porque a Sandbox isola cada teste.
+
+Crie `test/task_flow/projects_test.exs`:
+
+```elixir
+# test/task_flow/projects_test.exs
+defmodule TaskFlow.ProjectsTest do
+  use TaskFlow.DataCase, async: true
+
+  import TaskFlow.AccountsFixtures
+  import TaskFlow.ProjectsFixtures
+
+  alias TaskFlow.Projects
+  alias TaskFlow.Projects.{Project, Task}
+
+  describe "create_project/2" do
+    test "cria um projeto válido associado ao dono" do
+      user = user_fixture()
+
+      assert {:ok, %Project{} = project} =
+               Projects.create_project(user, %{title: "Lançar o app"})
+
+      assert project.title == "Lançar o app"
+      assert project.user_id == user.id
+    end
+
+    test "retorna {:error, changeset} sem título" do
+      user = user_fixture()
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Projects.create_project(user, %{title: ""})
+
+      assert %{title: ["can't be blank"]} = errors_on(changeset)
+    end
+  end
+
+  describe "list_projects/1 (escopo por usuário)" do
+    test "lista apenas os projetos do usuário" do
+      ana = user_fixture()
+      bruno = user_fixture()
+
+      projeto_da_ana = project_fixture(user: ana)
+      _projeto_do_bruno = project_fixture(user: bruno)
+
+      ids = Projects.list_projects(ana) |> Enum.map(& &1.id)
+
+      assert ids == [projeto_da_ana.id]
+    end
+  end
+
+  describe "get_project!/2 (escopo por usuário)" do
+    test "levanta 404 ao pedir projeto de outro usuário" do
+      ana = user_fixture()
+      bruno = user_fixture()
+      projeto_do_bruno = project_fixture(user: bruno)
+
+      assert_raise Ecto.NoResultsError, fn ->
+        Projects.get_project!(ana, projeto_do_bruno.id)
+      end
+    end
+  end
+
+  describe "update_task_status/2" do
+    test "move a tarefa entre status válidos" do
+      task = task_fixture(status: :todo)
+
+      assert {:ok, %Task{status: :doing}} =
+               Projects.update_task_status(task, :doing)
+    end
+  end
+
+  describe "add_comment/3" do
+    test "associa autor e tarefa no servidor" do
+      user = user_fixture()
+      task = task_fixture()
+
+      assert {:ok, comment} = Projects.add_comment(task, user, %{body: "Boa!"})
+      assert comment.body == "Boa!"
+      assert comment.user_id == user.id
+      assert comment.task_id == task.id
+    end
+  end
+end
+```
+
+Três técnicas que valem fixar:
+
+- **`errors_on/1`** vem do `DataCase` (é uma das poucas funções que ele gera). Ela transforma os
+  erros de um changeset num mapa `%{campo: ["mensagens"]}` — muito mais legível em asserts do que
+  vasculhar `changeset.errors` na mão.
+- **O escopo por usuário é o coração dos testes de autorização.** O teste de `get_project!/2`
+  garante o que o domínio promete: pedir o recurso de outra pessoa devolve o **mesmo 404** de um
+  recurso inexistente. É a sua trava de segurança, comprovada por um teste.
+- **`assert_raise Ecto.NoResultsError`** documenta que `get_project!/2` levanta (com `!`), em vez de
+  devolver `nil`. O `!` no nome é uma promessa; o teste a verifica.
+
+## 📖 Testando o controller REST (conn autenticada)
+
+A API REST exige um **token Bearer** no header `Authorization` (capítulo
+[Interface REST](./interface-rest)). Nos testes, geramos esse token com `Accounts.generate_api_token/1`
+e o colocamos na `conn` com `put_req_header/3`. Como tocamos a `conn` e o endpoint, usamos `ConnCase`
+— e mantemos `async: true`, porque cada conexão também roda na Sandbox.
+
+Crie `test/task_flow_web/controllers/api/project_controller_test.exs`:
+
+```elixir
+# test/task_flow_web/controllers/api/project_controller_test.exs
+defmodule TaskFlowWeb.Api.ProjectControllerTest do
+  use TaskFlowWeb.ConnCase, async: true
+
+  import TaskFlow.AccountsFixtures
+  import TaskFlow.ProjectsFixtures
+
+  alias TaskFlow.Accounts
+
+  # Devolve uma conn já com o header Authorization: Bearer <token> do usuário.
+  setup %{conn: conn} do
+    user = user_fixture()
+    token = Accounts.generate_api_token(user)
+
+    conn =
+      conn
+      |> put_req_header("accept", "application/json")
+      |> put_req_header("authorization", "Bearer #{token}")
+
+    %{conn: conn, user: user}
+  end
+
+  describe "GET /api/projects" do
+    test "lista só os projetos do usuário autenticado", %{conn: conn, user: user} do
+      meu = project_fixture(user: user, title: "Meu projeto")
+      _alheio = project_fixture(title: "Projeto de outro")
+
+      conn = get(conn, ~p"/api/projects")
+
+      assert %{"data" => [%{"id" => id, "title" => "Meu projeto"}]} = json_response(conn, 200)
+      assert id == meu.id
+    end
+
+    test "sem token responde 401", %{} do
+      # Uma conn limpa, sem o header de autorização do setup.
+      conn = build_conn() |> put_req_header("accept", "application/json")
+      conn = get(conn, ~p"/api/projects")
+
+      assert json_response(conn, 401)
+    end
+  end
+
+  describe "POST /api/projects" do
+    test "cria um projeto e devolve 201", %{conn: conn} do
+      params = %{"project" => %{"title" => "Novo projeto"}}
+
+      conn = post(conn, ~p"/api/projects", params)
+
+      assert %{"data" => %{"id" => id, "title" => "Novo projeto"}} = json_response(conn, 201)
+      assert is_integer(id)
+      assert get_resp_header(conn, "location") == ["/api/projects/#{id}"]
+    end
+
+    test "título em branco devolve 422 com erros", %{conn: conn} do
+      params = %{"project" => %{"title" => ""}}
+
+      conn = post(conn, ~p"/api/projects", params)
+
+      assert %{"errors" => %{"title" => ["can't be blank"]}} = json_response(conn, 422)
+    end
+  end
+end
+```
+
+O que esse teste cobre, de ponta a ponta:
+
+- **A autenticação real.** O `setup` gera um token de verdade e o passa no header — então o plug
+  `TaskFlowWeb.Plugs.ApiAuth` roda no caminho do teste, exatamente como em produção. O caso "sem
+  token responde 401" prova que a porta está trancada.
+- **`json_response(conn, 200)`** faz duas coisas: confirma o **status** e devolve o corpo já
+  **decodificado** como mapa, pronto para um pattern match. Se o status não bater, o teste falha com
+  uma mensagem clara.
+- **O escopo por usuário, de novo** — agora na borda HTTP. A listagem só traz `Meu projeto`, nunca o
+  `Projeto de outro`, porque o controller chama `Projects.list_projects(current_user)`.
+- **`~p"/api/projects"`** nos testes também é verificado em tempo de compilação. Se a rota mudar, o
+  teste nem compila — um alerta antes mesmo de rodar.
+
+## 📖 Testando o LiveView do board
+
+Para o `BoardLive` usamos `Phoenix.LiveViewTest`: ele monta o LiveView numa conn de teste, devolve o
+HTML renderizado e deixa você **disparar eventos** como o navegador faria. Como o board é escopado
+por usuário, primeiro precisamos de uma **sessão logada** — o `phx.gen.auth` gera o helper
+`register_and_log_in_user/1` em `ConnCase` justamente para isso.
+
+Crie `test/task_flow_web/live/board_live_test.exs`:
+
+```elixir
+# test/task_flow_web/live/board_live_test.exs
+defmodule TaskFlowWeb.BoardLiveTest do
+  use TaskFlowWeb.ConnCase, async: true
+
+  import Phoenix.LiveViewTest
+  import TaskFlow.ProjectsFixtures
+
+  # register_and_log_in_user/1 (gerado pelo phx.gen.auth) põe :user e uma
+  # :conn já logada nas assigns do contexto do teste.
+  setup :register_and_log_in_user
+
+  test "renderiza o board com as tarefas do projeto", %{conn: conn, user: user} do
+    project = project_fixture(user: user, title: "Sprint 1")
+    _task = task_fixture(project: project, title: "Escrever testes")
+
+    {:ok, _view, html} = live(conn, ~p"/projects/#{project}/board")
+
+    assert html =~ "Sprint 1"
+    assert html =~ "Escrever testes"
+  end
+
+  test "cria uma tarefa pelo formulário (evento save)", %{conn: conn, user: user} do
+    project = project_fixture(user: user)
+
+    {:ok, view, _html} = live(conn, ~p"/projects/#{project}/board")
+
+    html =
+      view
+      |> form("#task-form", task: %{title: "Tarefa via form"})
+      |> render_submit()
+
+    assert html =~ "Tarefa via form"
+  end
+
+  test "move uma tarefa de coluna (evento move)", %{conn: conn, user: user} do
+    project = project_fixture(user: user)
+    task = task_fixture(project: project, title: "Mover esta", status: :todo)
+
+    {:ok, view, _html} = live(conn, ~p"/projects/#{project}/board")
+
+    html =
+      view
+      |> element(~s{button[phx-value-id="#{task.id}"][phx-value-status="doing"]})
+      |> render_click()
+
+    assert html =~ "Mover esta"
+    assert %{status: :doing} = TaskFlow.Projects.get_task!(user, task.id)
+  end
+
+  test "levanta 404 ao abrir board de projeto alheio", %{conn: conn} do
+    alheio = project_fixture(title: "Não é seu")
+
+    assert_raise Ecto.NoResultsError, fn ->
+      live(conn, ~p"/projects/#{alheio}/board")
+    end
+  end
+end
+```
+
+Os pontos-chave do teste de LiveView:
+
+- **`live(conn, ~p"...")`** monta o LiveView e devolve `{:ok, view, html}`. O `html` é o render
+  inicial (estático); o `view` é um _handle_ para disparar eventos depois.
+- **`form("#task-form", ...) |> render_submit()`** simula o `phx-submit="save"` do formulário —
+  preenchendo os campos e enviando. O HTML de retorno já reflete o broadcast: a nova tarefa aparece
+  no stream da coluna, igual ao fluxo real (lembre que o `save` insere via `handle_info`).
+- **`element(...) |> render_click()`** dispara o `phx-click="move"` de um botão específico, casando
+  pelos atributos `phx-value-id` e `phx-value-status`. É a forma de testar um evento ligado a um
+  elemento sem montar HTML na mão.
+- **O caso de autorização** prova que `mount/3` (via `get_project!/2` escopado) **levanta o mesmo 404**
+  para quem tenta abrir o board de outro dono — a segurança vale também no LiveView, não só na API.
+  Como o `get_project!/2` levanta `Ecto.NoResultsError` já no `mount`, o teste usa `assert_raise`, não
+  um match de redirect.
+
+:::tip[Vindo de POO]
+Se você testou SPAs com **Cypress/Selenium**, sabe o custo: subir um navegador headless, esperar o
+JavaScript, lidar com _flakiness_. O `Phoenix.LiveViewTest` roda **no mesmo processo da BEAM**, sem
+navegador: ele instancia o LiveView de verdade, processa os eventos de verdade e te entrega o HTML
+de verdade — em milissegundos e sem _flake_. É teste de integração de UI com a velocidade de um
+teste de unidade.
+:::
+
+## 📖 Testando a integração GraphQL
+
+A API GraphQL tem **uma** rota (`/api/graphql`) e decide o acesso por `current_user` no **contexto
+do Absinthe** (capítulo [API GraphQL](./api-graphql)). Para testar, podemos rodar o documento
+diretamente pelo schema com `Absinthe.run/3`, injetando o `current_user` no contexto — sem nem
+passar pelo HTTP. É rápido e foca no que importa: resolvers e tipos.
+
+Crie `test/task_flow_web/schema/projects_integration_test.exs`:
+
+```elixir
+# test/task_flow_web/schema/projects_integration_test.exs
+defmodule TaskFlowWeb.Schema.ProjectsIntegrationTest do
+  use TaskFlow.DataCase, async: true
+
+  import TaskFlow.AccountsFixtures
+  import TaskFlow.ProjectsFixtures
+
+  alias TaskFlowWeb.Schema
+
+  @projects_query """
+  query {
+    projects {
+      id
+      title
+      tasks { id title status }
+    }
+  }
+  """
+
+  test "query :projects devolve só os projetos do current_user" do
+    user = user_fixture()
+    project = project_fixture(user: user, title: "Visível")
+    _task = task_fixture(project: project, title: "Tarefa A")
+    _alheio = project_fixture(title: "Invisível")
+
+    assert {:ok, %{data: data}} =
+             Absinthe.run(@projects_query, Schema, context: %{current_user: user})
+
+    assert [%{"title" => "Visível", "tasks" => [%{"title" => "Tarefa A"}]}] =
+             data["projects"]
+  end
+
+  @create_task_mutation """
+  mutation ($projectId: ID!, $title: String!) {
+    createTask(projectId: $projectId, title: $title) {
+      id
+      title
+      status
+    }
+  }
+  """
+
+  test "mutation :create_task cria a tarefa no projeto do usuário" do
+    user = user_fixture()
+    project = project_fixture(user: user)
+
+    variables = %{"projectId" => to_string(project.id), "title" => "Via GraphQL"}
+
+    assert {:ok, %{data: %{"createTask" => task}}} =
+             Absinthe.run(@create_task_mutation, Schema,
+               variables: variables,
+               context: %{current_user: user}
+             )
+
+    assert task["title"] == "Via GraphQL"
+    assert task["status"] == "TODO"
+  end
+
+  test "sem current_user a query é barrada pelo middleware" do
+    assert {:ok, %{errors: errors}} = Absinthe.run(@projects_query, Schema, context: %{})
+
+    assert Enum.any?(errors, &(&1.message =~ "não autenticado" or &1.message =~ "unauthorized"))
+  end
+end
+```
+
+Por que testar pelo schema, e não só pelo HTTP:
+
+- **`Absinthe.run(documento, Schema, opts)`** executa a query/mutation **direto no schema**, com o
+  `context` que você define. É o jeito enxuto de exercitar resolvers, tipos e o **Dataloader** (a
+  associação `tasks` resolve sem N+1) sem montar uma requisição HTTP completa.
+- **Injetar `current_user` no `context`** reproduz exatamente o que o plug `GraphQLContext` faz em
+  produção — só que sem o plug. Assim você testa a **autorização do middleware**: com usuário, a
+  query passa; sem usuário, o middleware barra e a resposta vem em `errors`.
+- **O enum `status` volta como `"TODO"`** (maiúsculas) porque o Absinthe serializa `Ecto.Enum` no
+  formato GraphQL. Esse detalhe é fácil de esquecer — e o teste o documenta.
+
+Se preferir um teste **de ponta a ponta** (passando pelo HTTP e pela autenticação Bearer), use
+`ConnCase` e faça um `post` em `~p"/api/graphql"` com o header `Authorization`, como no controller
+REST. Os dois níveis se complementam: o de schema é rápido e granular; o de HTTP cobre o pipeline
+inteiro.
+
+## 📖 `async: true`: quando liga, quando não
+
+Quase todos os testes acima usam `async: true` — e podem, porque a Sandbox isola cada um numa
+transação própria. Mas há casos em que o paralelismo **não** cabe:
+
+- Testes que dependem de **estado global mutável** — variáveis de ambiente, `Application.put_env`,
+  um processo nomeado único, ou um mock global (Mox em modo `:global`).
+- Testes de **PubSub/broadcast** entre processos, em que a Sandbox precisa do modo `shared` (a
+  conexão precisa ser visível por outro processo). Aí o `DataCase`/`ConnCase` já marca a conexão como
+  `shared: not tags[:async]`, então deixe o teste **síncrono** (`async: false`, o padrão) para que o
+  processo do PubSub enxergue os dados.
+
+A regra prática: **comece com `async: true`** e só desligue quando um teste tocar algo que outro
+teste possa ver ao mesmo tempo. Os testes do TaskFlow que cobrem o domínio, o controller, o LiveView
+e o schema são todos isolados — por isso rodam em paralelo, e a suíte inteira termina em segundos.
+
+## ⚠️ Armadilhas
+
+:::warning
+**Esquecer a sessão/token no `setup`.** Testar uma rota protegida sem `register_and_log_in_user`
+(LiveView/browser) ou sem o header Bearer (API) faz o teste falhar com 401/redirect — e parecer um
+bug do código quando é só o teste mal preparado. Centralize a autenticação num `setup` e reuse.
+:::
+
+Outros tropeços comuns:
+
+- **`async: true` num teste que usa PubSub.** Se o board precisa receber um broadcast de outro
+  processo (ou você dispara um job que lê o banco), a conexão da Sandbox precisa estar em modo
+  `shared` — o que exige `async: false`. Sintoma típico: o dado "some" no outro processo. Desligue o
+  async nesses casos.
+- **Comparar o JSON com a struct do Ecto.** A resposta da API é um **mapa com chaves string**
+  (`"title"`), não a struct. Faça o match contra `json_response(conn, 200)`, não contra o `%Project{}`.
+- **Selecionar elementos frágeis no LiveView.** Casar por texto que muda quebra fácil. Prefira
+  seletores estáveis: um `id` no formulário (`#task-form`) e atributos `phx-value-*` nos botões.
+- **Fixtures que furam o contexto.** Inserir dados com `Repo.insert!` cru na fixture pula as
+  validações e o `put_assoc` — e seu teste passa a validar um estado que **produção nunca cria**.
+  Monte os dados pelas funções do contexto, como fizemos.
+- **Esquecer de adicionar `test/support/fixtures` ao `elixirc_paths`.** O `mix.exs` gerado já inclui
+  `test/support` no ambiente `:test`; se você criar uma subpasta nova e os módulos "não existirem",
+  confira o `elixirc_paths(:test)`.
+
+## 🧩 Desafios
+
+Em vez de exercícios soltos, estenda a própria suíte do TaskFlow. Tente cada um antes de procurar a
+resposta — todos cabem com o que você já tem.
+
+**1. 🟢 Doctest no contexto.** Escolha uma função pequena e pura (por exemplo, um helper de
+formatação de prazo que você adicione ao domínio) e escreva um **doctest** no `@doc`. Depois ligue
+`doctest TaskFlow.Projects` no módulo de teste e rode. Veja a teoria em [Testes](/docs/testes).
+
+**2. 🟡 Property test do escopo.** Com **StreamData**, gere uma lista de pares (usuário, projeto) e
+verifique a **propriedade**: para todo usuário `u`, `list_projects(u)` devolve **exatamente** os
+projetos cujo `user_id == u.id` — nunca mais, nunca menos. É a sua garantia de escopo, provada para
+muitas entradas em vez de um caso fixo.
+
+**3. 🟡 Teste do broadcast.** Num teste **`async: false`**, assine o tópico do projeto
+(`Projects.subscribe(project.id)`), chame `create_task/2` e use `assert_receive {:task_created, _task}`
+para provar que o contexto publicou o evento. Esse é o teste que protege o tempo real do board.
+
+**4. 🔴 Teste do job Oban.** Para o `TaskFlow.Workers.DeadlineReminderWorker`, use o helper
+`Oban.Testing` (`use Oban.Testing, repo: TaskFlow.Repo`). Configure `config :task_flow, Oban, testing: :manual`
+no `test.exs`, enfileire o job e verifique com `assert_enqueued worker: TaskFlow.Workers.DeadlineReminderWorker`
+— depois rode `Oban.drain_queue/1` e confira o efeito (a notificação criada). Relembre a fila e o
+cron em [Mensageria](/docs/mensageria).
+
+## 📎 Resumo
+
+- O **ExUnit** + os _case templates_ gerados (`DataCase`, `ConnCase`) e a **Ecto Sandbox** dão
+  isolamento real contra o Postgres — sem mockar o `Repo` — e ainda em **paralelo** (`async: true`).
+- As **fixtures** (`AccountsFixtures`, `ProjectsFixtures`) montam `User`, `Project` e `Task` pelas
+  **funções do contexto**, então os dados de teste seguem o mesmo caminho da produção.
+- O **contexto `Projects`** é a camada mais valiosa a cobrir: criação, validação (`errors_on/1`) e o
+  **escopo por usuário** (o 404 de recurso alheio é um teste de segurança).
+- O **controller REST** roda com `conn` autenticada por **token Bearer** e casa contra
+  `json_response/2`; o **LiveView** usa `Phoenix.LiveViewTest` para render, `form/render_submit` e
+  `element/render_click`; o **GraphQL** roda pelo schema com `Absinthe.run/3` e `current_user` no
+  contexto.
+- **Ligue `async: true` por padrão** e desligue só quando o teste tocar estado global ou
+  PubSub/broadcast (que precisa do modo `shared`).
+
+## ➡️ Próximos passos
+
+Com a suíte verde, você tem uma rede de segurança para refatorar sem medo. Falta olhar o TaskFlow
+**rodando** — métricas, _traces_ e o LiveDashboard que mostram o que acontece em produção. No
+próximo capítulo, ligamos a observabilidade: a `TaskFlowWeb.Telemetry` com uma métrica customizada
+(o contador de tarefas criadas) e o painel protegido.
+
+👉 [Observabilidade](./observabilidade)

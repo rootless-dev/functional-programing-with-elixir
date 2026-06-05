@@ -1,0 +1,613 @@
+---
+sidebar_position: 6
+title: "O cliente JavaScript"
+description: "Conectar um front-end aos Channels com a biblioteca phoenix.js: join, push e receber eventos."
+---
+
+# O cliente JavaScript
+
+Até aqui construímos o **lado do servidor**: o `Socket` autentica a conexão, o `Channel`
+trata `join` e `handle_in`, o PubSub difunde e o Presence rastreia. Mas um cano de mensagens
+só tem graça quando há alguém na **outra ponta**. Nesta lição vamos para o **navegador** e
+conectar um front-end aos seus Channels usando a biblioteca oficial do Phoenix, a
+`phoenix.js` — a mesma que já vem instalada em todo projeto Phoenix novo.
+
+A boa notícia: o cliente é pequeno e simétrico ao servidor. Se você entendeu `join`, `push`
+e `broadcast` no Elixir, vai reconhecer cada um deles no JavaScript.
+
+## 🎯 O que você vai aprender
+
+- Onde mora a biblioteca **`phoenix.js`** num projeto Phoenix e como importá-la.
+- Como criar um **`Socket`** no cliente e **conectar**, passando o **token de autenticação**.
+- Como **entrar em um tópico** com `socket.channel("sala:123")` e `channel.join()`.
+- Como **enviar** mensagens com `channel.push("evento", payload)` e **receber** com
+  `channel.on("evento", callback)`.
+- Como usar o helper **`Presence`** no cliente (`new Presence(channel)`, `presence.onSync(...)`,
+  `Presence.list(presence, ...)`) para renderizar **quem está online**.
+- Como tratar **erros de conexão**, contar com a **reconexão automática** e **sair** de um
+  tópico com `channel.leave()`.
+
+## 📖 Onde a `phoenix.js` já está
+
+Quando você gera um projeto com `mix phx.new`, o Phoenix já adiciona a biblioteca
+JavaScript ao seu front-end. Ela vem como uma dependência local apontando para o próprio
+framework, declarada no `assets/package.json`:
+
+```json
+{
+  "dependencies": {
+    "phoenix": "file:../deps/phoenix",
+    "phoenix_html": "file:../deps/phoenix_html",
+    "phoenix_live_view": "file:../deps/phoenix_live_view"
+  }
+}
+```
+
+O ponto de entrada do JavaScript fica em `assets/js/app.js`, e o Phoenix já cria um arquivo
+de exemplo em `assets/js/user_socket.js` (em geral comentado). É a partir desses dois
+arquivos que vamos trabalhar. Como tudo é empacotado pelo **esbuild** (que já vem
+configurado), basta `import` — não há `npm install` extra a fazer para usar Channels.
+
+:::tip[Vindo de POO]
+Se você já mexeu com tempo real no front-end, provavelmente usou a **WebSocket API** crua do
+navegador, o cliente **Socket.IO** ou, vindo do mundo .NET, o cliente **SignalR**. A
+`phoenix.js` joga no mesmo time desses, mas com um detalhe importante: ela é o **par exato**
+do servidor Phoenix. Os nomes batem — `channel`, `join`, `push`, `on` — então você não fica
+traduzindo conceitos entre cliente e servidor. E, como veremos, **reconexão automática** e
+**heartbeat** já vêm de fábrica, sem você cabear nada (diferente de usar `new WebSocket(...)`
+na mão, onde você mesmo teria que reimplementar tudo isso).
+:::
+
+## 📖 Criando o `Socket` e conectando
+
+O primeiro passo no cliente espelha o servidor: assim como lá temos **um** `Socket` que é a
+porta de entrada de todas as conexões, aqui criamos **um** objeto `Socket` que abre a
+conexão WebSocket. Importamos a classe da `phoenix` e apontamos para o mesmo caminho que o
+servidor expõe (por padrão, `/socket`):
+
+```js
+// assets/js/user_socket.js
+import { Socket } from "phoenix"
+
+// Lê o token que o servidor escreveu na <meta> do root.html.heex.
+let token = document.querySelector("meta[name='user-token']").getAttribute("content")
+
+// O "/socket" precisa bater com o `socket "/socket", ..." declarado
+// no seu Endpoint, lá no lado do servidor.
+let socket = new Socket("/socket", {
+  params: { token: token }
+})
+
+socket.connect()
+
+export default socket
+```
+
+Repare no `params: { token: token }`. Lembra que, no servidor, a função
+`connect/3` do `Socket` recebia um mapa de parâmetros para **autenticar**? É **exatamente**
+esse mapa que estamos preenchendo aqui. Tudo que você colocar em `params` chega no
+`connect/3` do servidor como o argumento de parâmetros.
+
+Mas de onde vem esse `token`? O fluxo idiomático é o servidor **gerar** um token assinado
+(com `Phoenix.Token.sign/4`) e injetá-lo no HTML, numa tag **`<meta>`** no _layout raiz_
+(`lib/meu_app_web/components/layouts/root.html.heex`), para que o JavaScript o leia:
+
+```heex
+<meta name="user-token" content={@user_token} />
+```
+
+E, num _plug_ (ou no controller) que roda com o usuário já logado, você assina o token e o
+coloca em `conn.assigns` para o layout enxergar:
+
+```elixir
+token = Phoenix.Token.sign(MeuAppWeb.Endpoint, "user socket", usuario.id)
+conn = assign(conn, :user_token, token)
+```
+
+Assim, quando o cliente conecta, ele leva consigo a prova de **quem é** — e o servidor pode
+verificar com `Phoenix.Token.verify/4` dentro do `connect/3`.
+
+:::note
+Esses trechos são **ilustrativos**: o foco aqui é o cliente JavaScript. O caminho **completo**
+do token (plug → `conn.assigns` → `<meta>` no `root.html.heex` → `document.querySelector` no JS)
+já foi detalhado na lição de [WebSockets e Sockets](./websockets-e-sockets). Lá também explicamos
+que a `<meta>` (que usamos aqui) e a alternativa `window.userToken` via `<script>` são
+**equivalentes** — neste curso padronizamos a **`<meta>`**. O que importa agora é entender que o
+`params` do cliente é a ponte que carrega a autenticação até o servidor.
+:::
+
+Por fim, para que o `app.js` realmente abra a conexão, importe o socket nele:
+
+```js
+// assets/js/app.js
+import socket from "./user_socket.js"
+```
+
+Sem esse `import`, o arquivo `user_socket.js` nunca é executado e o socket jamais conecta —
+um esquecimento comum, que veremos de novo nos erros.
+
+## 📖 Entrando em um tópico com `channel` e `join`
+
+Com o socket conectado, **entrar em um tópico** é o passo seguinte. No servidor, um `join`
+dispara a função `join/3` do seu `Channel`; no cliente, é `channel.join()` que provoca isso.
+O nome do tópico precisa bater **exatamente** com o que o servidor roteia (por exemplo,
+`"sala:lobby"` ou `"sala:123"`):
+
+```js
+// Cria a referência ao canal do tópico "sala:123".
+// O segundo argumento é o payload de params que chega no join/3 do servidor.
+let channel = socket.channel("sala:123", {})
+
+channel.join()
+  .receive("ok", resp => {
+    console.log("Entrou na sala com sucesso", resp)
+  })
+  .receive("error", resp => {
+    console.log("Falhou ao entrar na sala", resp)
+  })
+  .receive("timeout", () => {
+    console.log("Servidor demorou demais para responder...")
+  })
+```
+
+Esse encadeamento de `.receive(...)` é a forma como a `phoenix.js` trata a **resposta** do
+`join`. Lembra que, no servidor, a função `join/3` devolvia `{:ok, socket}` ou
+`{:error, motivo}`? Pois é: `{:ok, resp}` no servidor vira o callback `"ok"` aqui, e
+`{:error, resp}` vira o callback `"error"`. O `"timeout"` é o caso em que o servidor não
+respondeu a tempo. É o mesmo par `{:ok, _}` / `{:error, _}` do Elixir, só que do outro lado
+da linha.
+
+## 📖 Enviando mensagens com `push`
+
+Para **mandar** um evento ao servidor, use `channel.push(evento, payload)`. Esse `evento` é
+a string que o servidor casa no `handle_in/3`, e o `payload` é o mapa que chega como segundo
+argumento dele:
+
+```js
+let input = document.querySelector("#mensagem")
+
+// Quando o usuário aperta Enter, enviamos o texto digitado.
+input.addEventListener("keypress", event => {
+  if (event.key === "Enter") {
+    channel.push("nova_mensagem", { texto: input.value })
+    input.value = ""
+  }
+})
+```
+
+No servidor, isso casa com uma cláusula como esta (apenas para você ver os dois lados
+conversando):
+
+```elixir
+def handle_in("nova_mensagem", %{"texto" => texto}, socket) do
+  broadcast!(socket, "nova_mensagem", %{texto: texto})
+  {:noreply, socket}
+end
+```
+
+O `push` também aceita `.receive(...)`, exatamente como o `join`, quando você quer saber se
+o servidor confirmou o envio (no servidor, isso corresponde a devolver `{:reply, {:ok, ...}, socket}`):
+
+```js
+channel.push("nova_mensagem", { texto: "olá" })
+  .receive("ok", resp => console.log("Servidor confirmou", resp))
+  .receive("error", resp => console.log("Servidor recusou", resp))
+  .receive("timeout", () => console.log("Sem resposta a tempo"))
+```
+
+## 📖 Recebendo eventos com `on`
+
+A parte que faz o "tempo real" valer a pena é **receber** o que o servidor empurra. Para
+isso, registre um callback com `channel.on(evento, callback)`. Toda vez que o servidor fizer
+`push` ou `broadcast` daquele evento, seu callback roda com o `payload`:
+
+```js
+// Reage a cada "nova_mensagem" difundida pelo servidor.
+channel.on("nova_mensagem", payload => {
+  let lista = document.querySelector("#mensagens")
+  let item = document.createElement("li")
+  item.innerText = payload.texto
+  lista.appendChild(item)
+})
+```
+
+Note a simetria perfeita: o servidor fez `broadcast!(socket, "nova_mensagem", %{texto: texto})`,
+e aqui o cliente reage com `channel.on("nova_mensagem", ...)`. O nome do evento
+(`"nova_mensagem"`) e a forma do payload (`%{texto: ...}` virando `payload.texto`) precisam
+**combinar** dos dois lados — é a mesma disciplina de "a forma tem que bater" que você já
+conhece do pattern matching, só que distribuída entre Elixir e JavaScript.
+
+:::tip[Vindo de POO]
+Esse par `push`/`on` é o equivalente direto do `socket.emit(...)` / `socket.on(...)` do
+**Socket.IO**, ou do `connection.invoke(...)` / `connection.on(...)` do **SignalR**. A
+diferença conceitual é que, no Phoenix, tudo acontece **dentro de um tópico** (`channel`):
+você não escuta o socket inteiro, e sim a "sala" em que entrou. Isso mantém o roteamento de
+mensagens organizado por assunto — e é o mesmo `"sala:123"` que o servidor usa para difundir
+só para quem está naquele tópico.
+:::
+
+## 📖 Mostrando quem está online com `Presence`
+
+Na lição de [Presence](./presence) montamos o **lado do servidor**: o `Channel` chama
+`Presence.track/3` no `after_join`, empurra o estado inicial com
+`push(socket, "presence_state", Presence.list(socket))` e o servidor passa a difundir
+`"presence_diff"` a cada entrada/saída. Faltava a outra ponta — e ela também vem pronta na
+`phoenix.js`, num helper chamado **`Presence`** (a versão JavaScript, irmã do módulo Elixir).
+
+Você importa o helper junto com o `Socket` e cria **um** objeto `Presence` amarrado ao
+`channel` do tópico:
+
+```js
+import { Socket, Presence } from "phoenix"
+
+// ...socket e channel já criados, como nas seções anteriores...
+let presence = new Presence(channel)
+```
+
+O `new Presence(channel)` faz, sozinho, o trabalho chato: ele **escuta** os eventos
+`"presence_state"` (o panorama inicial) e `"presence_diff"` (os deltas de quem entrou/saiu)
+que o servidor envia, e mantém uma **cópia local** sempre atualizada da lista de presença.
+Você não trata esses dois eventos na mão — o helper aplica os diffs por você.
+
+Para reagir, registre um callback com **`presence.onSync(callback)`**. Ele dispara toda vez
+que a lista muda (alguém entrou, alguém saiu, alguém abriu outra aba), e é o lugar natural
+para **redesenhar** a UI de "quem está online":
+
+```js
+let listaOnline = document.querySelector("#online")
+
+presence.onSync(() => {
+  // Limpa e redesenha a lista a cada mudança.
+  listaOnline.innerHTML = ""
+
+  // Presence.list transforma o estado interno numa lista pronta para renderizar.
+  Presence.list(presence, (id, { metas }) => {
+    let item = document.createElement("li")
+    // A chave (id) chega como "user:1"; o nome vem dos metas que o servidor mandou no track.
+    item.innerText = `${metas[0].nome} (${metas.length} aba(s))`
+    listaOnline.appendChild(item)
+    return item
+  })
+})
+```
+
+Repare em **`Presence.list(presence, callback)`**: é o ajudante que percorre o estado interno
+e chama seu `callback` uma vez por **usuário distinto** (a chave do mapa, ex.: `"user:1"`),
+entregando os `metas` daquele usuário — exatamente o mapa de metadados que o servidor passou
+em `Presence.track(socket, chave, metadados)`. Como cada aba/conexão vira uma entrada em
+`metas`, `metas.length` é uma forma simples de mostrar "quantas abas" aquela pessoa tem
+abertas. O retorno do `callback` vira um item da lista que `Presence.list` devolve, caso você
+prefira montar tudo de uma vez em vez de ir anexando no DOM.
+
+:::tip[Vindo de POO]
+Pense no `Presence` do cliente como um **observador** que mantém um estado sincronizado com o
+servidor: você não consulta "quem está online?" toda hora, você **assina** as mudanças (o
+`onSync`) e só descreve **como desenhar** a lista quando ela muda. É o mesmo espírito reativo
+do `channel.on(...)`, só que aplicado a uma estrutura de dados (a lista de presença) em vez de
+a um único evento.
+:::
+
+## 📖 Erros de conexão e reconexão automática
+
+Aqui está um dos motivos para usar a `phoenix.js` em vez da WebSocket API crua: ela já cuida
+de **reconectar** sozinha quando a conexão cai (Wi-Fi oscilou, servidor reiniciou, túnel
+fechou). Você não precisa programar isso — mas pode **observar** o que está acontecendo para
+dar feedback ao usuário:
+
+```js
+// Avisa o usuário quando a conexão cai e quando volta.
+socket.onError(() => {
+  console.log("Erro na conexão — tentando reconectar...")
+})
+
+socket.onClose(() => {
+  console.log("Conexão fechada")
+})
+
+socket.onOpen(() => {
+  console.log("Conexão (re)aberta")
+})
+```
+
+Quando a conexão volta, a `phoenix.js` faz mais do que reabrir o socket: ela **re-entra
+automaticamente** nos canais em que você estava. Ou seja, depois de uma queda, você continua
+recebendo os `broadcast` da `"sala:123"` sem reescrever nada — o cliente refaz o `join` por
+você. Por baixo, a biblioteca também envia um **heartbeat** periódico para manter a conexão
+viva e detectar quedas rapidamente.
+
+Você pode ajustar a estratégia de tentativas ao criar o socket, se quiser controlar o ritmo
+de reconexão:
+
+```js
+let socket = new Socket("/socket", {
+  params: { token: window.userToken },
+  // Intervalo (ms) entre tentativas de reconexão, conforme o número da tentativa.
+  reconnectAfterMs: tries => [1000, 2000, 5000, 10000][tries - 1] || 10000
+})
+```
+
+A regra prática: **não desligue** a reconexão e **dê feedback visual** com `onError`/`onOpen`
+(um aviso de "reconectando..." na tela), porque em rede real conexões caem o tempo todo.
+
+## 📖 Saindo de um tópico com `leave`
+
+O ciclo de vida do cliente fecha o círculo do `join`: assim como `channel.join()` **entra**
+em um tópico, **`channel.leave()`** faz a saída **explícita**. No servidor, isso encerra o
+processo daquele channel e dispara o `terminate/2` (se você o definiu) — e, como o processo
+morre, o `Presence` deixa de rastrear aquela conexão e difunde um `"presence_diff"` com a
+pessoa em `leaves`, sem você precisar avisar nada:
+
+```js
+// Sai do tópico de forma explícita (ex.: ao trocar de sala ou fechar um painel).
+channel.leave()
+  .receive("ok", () => console.log("Saiu da sala"))
+  .receive("error", resp => console.log("Erro ao sair", resp))
+```
+
+Na prática, você costuma chamar `leave()` quando o usuário **troca de sala** (sai de
+`"sala:123"` para entrar em `"sala:456"`) ou quando aquele pedaço da tela é desmontado. Não é
+obrigatório chamá-lo ao fechar a aba: quando a página descarrega, o socket cai, o processo do
+channel morre de qualquer jeito e o `Presence` registra a saída — o `leave()` explícito é para
+os casos em que você quer sair **sem** fechar a página inteira.
+
+:::note
+Não confunda **`channel.leave()`** com **`socket.disconnect()`**. O `leave()` sai de **um
+tópico**, mas mantém o socket (e os outros canais) vivos; o `disconnect()` fecha a **conexão
+WebSocket inteira**, derrubando todos os canais de uma vez.
+:::
+
+## 🛠️ Na prática
+
+Vamos montar um cliente mínimo de ponta a ponta. O servidor já deve ter um `Socket` em
+`/socket` e um `Channel` roteando `"sala:" <> id` (o que cobrimos nas lições anteriores).
+
+1. Confirme que a `phoenix.js` está disponível (todo projeto novo já a traz):
+
+```bash
+# A partir da raiz do projeto Phoenix:
+cd assets && npm install
+```
+
+2. Escreva o cliente em `assets/js/user_socket.js`:
+
+```js
+import { Socket } from "phoenix"
+
+let socket = new Socket("/socket", { params: { token: window.userToken } })
+socket.connect()
+
+let channel = socket.channel("sala:123", {})
+
+channel.join()
+  .receive("ok", () => console.log("Conectado à sala:123"))
+  .receive("error", resp => console.log("Erro no join", resp))
+
+channel.on("nova_mensagem", payload => {
+  console.log("Recebida:", payload.texto)
+})
+
+// Expõe uma função simples para testar no console do navegador.
+window.enviar = texto => channel.push("nova_mensagem", { texto })
+
+export default socket
+```
+
+3. Importe o socket no ponto de entrada:
+
+```js
+// assets/js/app.js
+import socket from "./user_socket.js"
+```
+
+4. Suba o servidor e abra a página no navegador:
+
+```bash
+mix phx.server
+```
+
+5. Abra o **console do navegador** (DevTools) e dispare uma mensagem. Abra **duas abas** para
+   ver o tempo real acontecendo — a mensagem enviada numa aba aparece na outra:
+
+```js
+// No console do navegador:
+enviar("Olá, mundo!")
+```
+
+Se tudo estiver certo, você verá o `console.log("Recebida: Olá, mundo!")` em **todas** as
+abas conectadas à `"sala:123"`, porque o servidor difundiu o evento para todos os inscritos
+no tópico.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de importar o socket no `app.js`.** Se você escreve todo o `user_socket.js` mas
+nunca faz `import socket from "./user_socket.js"` no `app.js`, o código **nunca roda** e o
+socket jamais conecta. Nenhum erro aparece — só um silêncio frustrante. Sempre confirme o
+`import` no ponto de entrada.
+:::
+
+Outros tropeços frequentes:
+
+- **Nome de tópico divergente do servidor.** Se o cliente faz `socket.channel("sala:123")`
+  mas o servidor só roteia `"room:" <> id`, o `join` falha (cai no callback `"error"` ou
+  estoura no servidor). O tópico precisa bater **exatamente**, incluindo o prefixo e o
+  separador `:`.
+- **Nome de evento divergente.** Você faz `channel.push("nova_mensagem", ...)` no cliente,
+  mas o servidor casa `handle_in("new_msg", ...)`. Como nenhuma cláusula casa, a mensagem é
+  ignorada. O mesmo vale para `channel.on("X", ...)` quando o servidor difunde `"Y"`: o
+  callback nunca dispara. Padronize os nomes entre os dois lados.
+- **Forma do payload diferente.** O servidor difunde `%{texto: t}`, mas o cliente lê
+  `payload.message`. O valor chega como `undefined`. Combine os nomes das chaves dos dois
+  lados.
+- **Desligar (ou nunca observar) a reconexão.** Confiar que a conexão "nunca cai" é receita
+  para um app que trava na primeira oscilação de rede. Deixe a reconexão automática ligada e
+  trate `onError`/`onOpen` para avisar o usuário.
+- **`params` do socket que o servidor não aceita.** Se você passa um `token` inválido (ou
+  esquece de passar) e o `connect/3` do servidor devolve `:error`, a conexão é **recusada** e
+  nenhum `join` vai funcionar. Verifique o token antes de culpar o canal.
+- **Esquecer o `presence.onSync(...)`.** Se você cria `new Presence(channel)` mas nunca
+  registra o `onSync`, o helper até mantém a lista internamente, só que nada é **redesenhado**
+  na tela — a UI de "quem está online" fica congelada. Toda renderização de presença mora
+  dentro do `onSync`.
+
+## ✏️ Exercícios
+
+Para estes exercícios, assuma um projeto Phoenix com um `Socket` em `/socket` e um `Channel`
+que roteia o tópico `"sala:" <> id`.
+
+**1. 🟢** Escreva o trecho de JavaScript que cria um `Socket` apontando para `/socket`,
+passando `{ token: window.userToken }` em `params`, e chama `connect()`. Em seguida, exporte
+o socket como `default`.
+
+**2. 🟢** A partir de um `socket` já conectado, entre no tópico `"sala:lobby"` e registre
+callbacks para os três casos do `join`: `"ok"`, `"error"` e `"timeout"`, imprimindo uma
+mensagem em cada um.
+
+**3. 🟡** No canal do exercício 2, faça duas coisas: (a) registre um `channel.on` para o
+evento `"nova_mensagem"` que adicione `payload.texto` como um `<li>` dentro de um elemento
+`#mensagens`; (b) envie uma `nova_mensagem` com o payload `{ texto: "oi" }`.
+
+**4. 🟡** Adicione **feedback de conexão**: usando `socket.onError` e `socket.onOpen`, mostre
+no console "Reconectando..." quando der erro e "Conectado!" quando (re)abrir.
+
+**5. 🟡** A partir do `channel` do exercício 2, monte a lista de **quem está online**: crie um
+`Presence` com `new Presence(channel)` e, no `presence.onSync(...)`, limpe o elemento
+`#online` e use `Presence.list(presence, ...)` para adicionar um `<li>` por usuário com o
+texto `metas[0].nome`. (O servidor já manda `nome` nos metas via `Presence.track`.)
+
+**6. 🟢** Escreva o `channel.leave()` que sai do tópico atual de forma explícita, imprimindo
+`"Saiu"` no console quando o servidor confirmar com `"ok"`.
+
+**7. 🔴** O servidor casa `handle_in("entrar_sala", %{"sala" => sala}, socket)` e, em caso de
+sucesso, responde com `{:reply, {:ok, %{membros: n}}, socket}`. Escreva o `channel.push` que
+envia `"entrar_sala"` com `{ sala: "geral" }` e trata as três respostas (`"ok"`, `"error"`,
+`"timeout"`), imprimindo o número de membros no caso de sucesso.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```js
+import { Socket } from "phoenix"
+
+let socket = new Socket("/socket", {
+  params: { token: window.userToken }
+})
+
+socket.connect()
+
+export default socket
+```
+
+**2.**
+
+```js
+let channel = socket.channel("sala:lobby", {})
+
+channel.join()
+  .receive("ok", resp => console.log("Entrou no lobby", resp))
+  .receive("error", resp => console.log("Erro ao entrar", resp))
+  .receive("timeout", () => console.log("Tempo esgotado no join"))
+```
+
+**3.**
+
+```js
+// (a) reage a cada mensagem difundida pelo servidor
+channel.on("nova_mensagem", payload => {
+  let lista = document.querySelector("#mensagens")
+  let item = document.createElement("li")
+  item.innerText = payload.texto
+  lista.appendChild(item)
+})
+
+// (b) envia uma mensagem
+channel.push("nova_mensagem", { texto: "oi" })
+```
+
+**4.**
+
+```js
+socket.onError(() => console.log("Reconectando..."))
+socket.onOpen(() => console.log("Conectado!"))
+```
+
+A `phoenix.js` reabre o socket e re-entra nos canais sozinha; aqui só **observamos** os
+eventos para dar feedback. O `onError` dispara na queda e o `onOpen`, quando a conexão
+(re)abre.
+
+**5.**
+
+```js
+import { Presence } from "phoenix"
+
+let presence = new Presence(channel)
+let listaOnline = document.querySelector("#online")
+
+presence.onSync(() => {
+  listaOnline.innerHTML = ""
+  Presence.list(presence, (id, { metas }) => {
+    let item = document.createElement("li")
+    item.innerText = metas[0].nome
+    listaOnline.appendChild(item)
+    return item
+  })
+})
+```
+
+O `new Presence(channel)` escuta `"presence_state"`/`"presence_diff"` sozinho; nós só
+redesenhamos a lista no `onSync`, e o `Presence.list(presence, ...)` chama o callback uma vez
+por usuário distinto, entregando os `metas` que o servidor mandou no `track`.
+
+**6.**
+
+```js
+channel.leave()
+  .receive("ok", () => console.log("Saiu"))
+```
+
+O `leave()` encerra o channel **daquele tópico** no servidor (o processo morre e o `Presence`
+difunde a saída), mas mantém o socket e os demais canais vivos.
+
+**7.**
+
+```js
+channel.push("entrar_sala", { sala: "geral" })
+  .receive("ok", resp => console.log("Entrou! Membros:", resp.membros))
+  .receive("error", resp => console.log("Recusado", resp))
+  .receive("timeout", () => console.log("Sem resposta a tempo"))
+```
+
+O `{:reply, {:ok, %{membros: n}}, socket}` do servidor vira o callback `"ok"` com
+`resp.membros` igual a `n`. É o mesmo `{:ok, _}` / `{:error, _}` do Elixir, agora atravessando
+o WebSocket até o navegador.
+
+</details>
+
+## 📎 Resumo
+
+- A biblioteca **`phoenix.js`** já vem em todo projeto Phoenix (em `assets`, via
+  `deps/phoenix`); basta `import { Socket } from "phoenix"`.
+- Crie **um** `Socket`, passe a autenticação em **`params`** (em geral um token assinado pelo
+  servidor) e chame **`connect()`** — e não esqueça de importar o socket no `app.js`.
+- **`socket.channel("sala:123")`** + **`channel.join()`** entram em um tópico; o resultado é
+  tratado com `.receive("ok"/"error"/"timeout", ...)`, o espelho de `{:ok, _}` / `{:error, _}`.
+- **`channel.push("evento", payload)`** envia (casa com `handle_in/3` no servidor) e
+  **`channel.on("evento", callback)`** recebe (dispara a cada `push`/`broadcast`).
+- O nome do **tópico**, o nome do **evento** e a **forma do payload** precisam **bater** dos
+  dois lados — divergências fazem mensagens sumirem em silêncio.
+- O helper **`Presence`** (`new Presence(channel)`) mantém a lista de online sincronizada
+  sozinho; você reage no **`presence.onSync(...)`** e renderiza com **`Presence.list(presence, ...)`**.
+- A `phoenix.js` faz **reconexão automática** e **heartbeat** de fábrica, e re-entra nos
+  canais após uma queda; use `onError`/`onOpen`/`onClose` para dar feedback ao usuário.
+- **`channel.leave()`** sai de um tópico de forma explícita (ao trocar de sala, por exemplo);
+  é o par do `channel.join()` e não é o mesmo que `socket.disconnect()` (que fecha o socket todo).
+
+## ➡️ Próximos passos
+
+Você já tem as duas pontas da linha: o servidor (Socket, Channel, PubSub, Presence) e o
+cliente JavaScript. Está na hora de costurar tudo em uma aplicação de verdade — entrar em
+salas, enviar mensagens, ver quem está online e tratar reconexões — em um chat completo.
+
+👉 [Mini-projeto: chat em tempo real](./mini-projeto)

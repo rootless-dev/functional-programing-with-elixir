@@ -1,0 +1,401 @@
+---
+sidebar_position: 3
+title: "Maps e keyword lists"
+description: "Estruturas chave-valor: maps para dados e keyword lists para opcoes."
+---
+
+# Maps e keyword lists
+
+Quase todo programa precisa associar **chaves** a **valores**: o nome de um campo ao seu
+conteúdo, o id de um produto ao seu preço, o nome de uma opção ao seu ajuste. Elixir tem
+**duas** estruturas chave-valor que parecem fazer a mesma coisa, mas têm papéis diferentes:
+o **map** e a **keyword list**. Saber quando usar cada uma evita muita confusão.
+
+## 🎯 O que você vai aprender
+
+- Como **criar**, **acessar** e **atualizar** maps (`%{}`) — e a diferença entre `map[chave]`
+  e `map.chave`.
+- As funções mais úteis do módulo `Map`.
+- O que são **keyword lists** e por que elas são a forma idiomática de passar **opções** para
+  funções.
+- Quando escolher **map** e quando escolher **keyword list**.
+
+## 📖 Maps: a estrutura chave-valor de propósito geral
+
+Um **map** guarda pares chave-valor. As chaves podem ser de **qualquer tipo**, e a busca é
+rápida. Você cria um map com `%{}`:
+
+```elixir
+# Chaves do tipo atom têm uma sintaxe curta: `chave: valor`
+usuario = %{nome: "Ana", idade: 30}
+
+# Chaves de outros tipos (string, número...) usam a seta `=>`
+precos = %{"banana" => 5, "uva" => 12}
+```
+
+A forma `%{nome: "Ana"}` é apenas açúcar sintático para `%{:nome => "Ana"}`. Use a versão
+curta sempre que as chaves forem atoms — é o caso mais comum quando o map representa um
+"registro" com campos conhecidos.
+
+### Acessar valores: `map[chave]` vs `map.chave`
+
+Existem **duas** formas de ler um valor, e a diferença entre elas é importante:
+
+```elixir
+usuario = %{nome: "Ana", idade: 30}
+
+usuario[:nome]   # => "Ana"
+usuario[:email]  # => nil   (chave ausente devolve nil, sem erro)
+
+usuario.nome     # => "Ana"
+```
+
+- **`map[chave]`** (acesso por colchetes) funciona com **qualquer** tipo de chave e devolve
+  `nil` quando a chave **não existe**. É seguro para dados que podem ou não ter aquele campo.
+- **`map.chave`** (acesso por ponto) só funciona com chaves **atom** e **levanta um erro** se
+  a chave não existir. Use quando você tem **certeza** de que o campo está lá — assim um campo
+  faltando vira um erro óbvio em vez de um `nil` silencioso.
+
+```elixir
+usuario.email
+# ** (KeyError) key :email not found in:
+#
+#     %{nome: "Ana", idade: 30}
+```
+
+Para chaves que não são atoms, **só** o acesso por colchetes funciona:
+
+```elixir
+precos["banana"]  # => 5
+```
+
+:::tip[Vindo de POO]
+O map é o primo do `HashMap` (Java), do `Dictionary` (C#) ou do `dict` (Python). A grande
+diferença é a **imutabilidade**: você nunca faz `map.put(...)` mutando o objeto no lugar.
+Toda "alteração" devolve um **map novo**, e o original continua intacto — exatamente como
+você viu na lição sobre imutabilidade.
+:::
+
+### Atualizar: `%{map | chave: valor}` vs `Map.put`
+
+Como tudo em Elixir é imutável, "atualizar" significa **criar um map novo**. Há duas formas,
+e elas servem a propósitos diferentes:
+
+```elixir
+usuario = %{nome: "Ana", idade: 30}
+
+# 1. Sintaxe de atualização `|` — SÓ atualiza chaves que JÁ EXISTEM
+mais_velha = %{usuario | idade: 31}
+# => %{nome: "Ana", idade: 31}
+
+# 2. Map.put — atualiza se existe, ADICIONA se não existe
+com_email = Map.put(usuario, :email, "ana@ex.com")
+# => %{nome: "Ana", idade: 30, email: "ana@ex.com"}
+
+# O original nunca muda:
+usuario
+# => %{nome: "Ana", idade: 30}
+```
+
+A sintaxe `%{map | chave: valor}` é uma **proteção**: se você tentar atualizar uma chave que
+não existe, ela **levanta um erro**, evitando que um campo digitado errado vire um campo novo
+sem você perceber.
+
+```elixir
+%{usuario | email: "x"}
+# ** (KeyError) key :email not found in:
+#
+#     %{nome: "Ana", idade: 30}
+```
+
+Regra prática: use `%{map | ...}` para **alterar** campos existentes (mais seguro) e
+`Map.put` quando quiser **acrescentar** campos novos.
+
+### Funções úteis do módulo `Map`
+
+O módulo `Map` traz funções para tudo o que você precisa fazer com um map. As mais usadas:
+
+```elixir
+usuario = %{nome: "Ana", idade: 30}
+
+Map.get(usuario, :nome)            # => "Ana"
+Map.get(usuario, :email, "sem")    # => "sem"  (valor padrão para chave ausente)
+
+Map.fetch(usuario, :nome)          # => {:ok, "Ana"}
+Map.fetch(usuario, :email)         # => :error
+Map.fetch!(usuario, :idade)        # => 30  (a versão com `!` levanta erro se faltar)
+
+Map.put(usuario, :cidade, "Recife") # => %{nome: "Ana", idade: 30, cidade: "Recife"}
+Map.delete(usuario, :idade)         # => %{nome: "Ana"}
+
+Map.has_key?(usuario, :nome)       # => true
+Map.keys(usuario)                  # => [:nome, :idade]
+Map.values(usuario)                # => ["Ana", 30]
+
+# Atualiza um valor a partir do valor atual, com padrão se a chave faltar
+Map.update(usuario, :idade, 0, fn idade -> idade + 1 end)
+# => %{nome: "Ana", idade: 31}
+```
+
+Note o par `Map.fetch` / `Map.fetch!`: o primeiro devolve a tupla `{:ok, valor}` ou `:error`
+(ótimo para tratar com pattern matching e `case`); o segundo, com `!`, levanta erro quando a
+chave falta. Essa convenção de "versão segura" e "versão que explode com `!`" aparece em
+toda a biblioteca padrão.
+
+## 📖 Keyword lists: opções e ordem
+
+Uma **keyword list** parece um map de atoms, mas por baixo é uma **lista de tuplas** no
+formato `{atom, valor}`. Estas duas linhas são exatamente a mesma coisa:
+
+```elixir
+[cor: "azul", tamanho: 10]
+[{:cor, "azul"}, {:tamanho, 10}]
+```
+
+A forma com `chave: valor` é só açúcar sintático. Por ser uma **lista**, uma keyword list
+tem três propriedades que um map **não** tem:
+
+1. **Mantém a ordem** de inserção.
+2. **Permite chaves repetidas**.
+3. Só aceita **atoms** como chave.
+
+Você acessa valores como num map, e o módulo `Keyword` tem funções equivalentes:
+
+```elixir
+opts = [cor: "azul", tamanho: 10]
+
+opts[:cor]                 # => "azul"
+opts[:peso]                # => nil
+Keyword.get(opts, :cor)    # => "azul"
+Keyword.get(opts, :peso, 0) # => 0  (valor padrão)
+
+# Chaves repetidas: o map descartaria duplicatas, a keyword list não
+Keyword.get_values([nivel: 1, nivel: 2], :nivel)  # => [1, 2]
+```
+
+### O uso clássico: opções de funções
+
+A keyword list existe principalmente para um propósito: passar **opções nomeadas** para uma
+função. Por convenção, ela vai como **último argumento**, e o Elixir deixa você omitir os
+colchetes nesse caso:
+
+```elixir
+defmodule Saudacao do
+  # `opts \\ []` define uma keyword list vazia como valor padrão
+  def cumprimentar(nome, opts \\ []) do
+    saudacao = Keyword.get(opts, :saudacao, "Olá")
+    "#{saudacao}, #{nome}!"
+  end
+end
+
+Saudacao.cumprimentar("Ana")
+# => "Olá, Ana!"
+
+# Sem colchetes porque é o último argumento — fica parecendo argumentos nomeados
+Saudacao.cumprimentar("Ana", saudacao: "Bom dia")
+# => "Bom dia, Ana!"
+```
+
+Você já usou isso sem perceber: `IO.inspect(valor, label: "x")` passa a keyword list
+`[label: "x"]` como opções.
+
+:::tip[Vindo de POO]
+Linguagens como Python e C# têm **argumentos nomeados** (`funcao(nome="Ana", cor="azul")`).
+A keyword list de opções é o equivalente idiomático em Elixir: `funcao("Ana", cor: "azul")`.
+Cada chamada fica autoexplicativa, e a função define padrões sensatos para o que você omitir.
+:::
+
+## 📖 Map ou keyword list: qual escolher?
+
+A regra mental é simples:
+
+- Use **map** para **dados** — um registro com campos, uma coleção de chaves dinâmicas, algo
+  que você vai acessar, atualizar e casar com pattern matching. Não importa a ordem, e cada
+  chave é única.
+- Use **keyword list** para **opções de funções** — uma lista curta de ajustes, onde a ordem
+  pode importar e a sintaxe `chave: valor` sem colchetes deixa a chamada elegante.
+
+| Característica          | Map (`%{}`)              | Keyword list (`[k: v]`)       |
+|------------------------|-------------------------|-------------------------------|
+| Por baixo é...         | tabela de chave-valor    | lista de tuplas `{atom, val}` |
+| Tipos de chave         | qualquer um             | só atoms                      |
+| Mantém a ordem?        | não (sem garantia)      | sim                           |
+| Chaves repetidas?      | não                     | sim                           |
+| Uso típico             | dados / registros       | opções de funções             |
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e acompanhe cada resultado:
+
+```elixir
+# 1. Criar e acessar um map
+iex> usuario = %{nome: "Ana", idade: 30}
+%{nome: "Ana", idade: 30}
+iex> usuario[:nome]
+"Ana"
+iex> usuario[:email]
+nil
+iex> usuario.nome
+"Ana"
+
+# 2. Acesso por ponto a uma chave ausente levanta erro
+iex> usuario.email
+** (KeyError) key :email not found in:
+
+    %{nome: "Ana", idade: 30}
+
+# 3. Atualizar (cria um map novo; o original não muda)
+iex> %{usuario | idade: 31}
+%{nome: "Ana", idade: 31}
+iex> Map.put(usuario, :cidade, "Recife")
+%{nome: "Ana", idade: 30, cidade: "Recife"}
+iex> usuario
+%{nome: "Ana", idade: 30}
+
+# 4. Funções do módulo Map
+iex> Map.get(usuario, :email, "desconhecido")
+"desconhecido"
+iex> Map.keys(usuario)
+[:nome, :idade]
+
+# 5. Keyword list e acesso
+iex> opts = [cor: "azul", tamanho: 10]
+[cor: "azul", tamanho: 10]
+iex> opts[:cor]
+"azul"
+iex> [cor: "azul"] == [{:cor, "azul"}]
+true
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Usar `map.chave` numa chave que pode faltar.** O acesso por ponto **levanta `KeyError`**
+  quando a chave não existe. Se o campo é opcional, use `map[:chave]` (devolve `nil`) ou
+  `Map.get/3` com um valor padrão.
+- **Tentar `%{map | nova_chave: valor}` para adicionar um campo.** A sintaxe `|` só atualiza
+  chaves **existentes** e levanta erro caso contrário. Para acrescentar, use `Map.put`.
+- **Confundir map com keyword list.** `%{cor: "azul"}` (com `%`) é um map; `[cor: "azul"]`
+  (lista) é uma keyword list. Eles **não** são iguais (`%{a: 1} == [a: 1]` é `false`) e não
+  servem para o mesmo papel: dados → map, opções → keyword list.
+- **Esperar ordem ou chaves repetidas num map.** Map não garante ordem e não guarda chaves
+  duplicadas. Se você precisa de ordem ou repetição, é caso para keyword list (ou outra
+  estrutura).
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Crie o map `livro = %{titulo: "Elixir em Ação", paginas: 350}`. Em seguida, leia o
+título usando o acesso por ponto e o número de páginas usando o acesso por colchetes.
+
+**2. 🟢** A partir do `livro` do exercício anterior, produza um **novo** map com `paginas`
+igual a `360`, sem alterar o original. Depois, produza outro map acrescentando a chave
+`:autor` com o valor `"Saša Jurić"`. Qual sintaxe você usa em cada caso e por quê?
+
+**3. 🟡** Dado `usuario = %{nome: "Bia"}`, escreva uma expressão que devolva o valor da chave
+`:idade` **ou** o número `0` caso ela não exista — sem levantar erro.
+
+**4. 🟡** Escreva uma função `descontar(preco, opts \\ [])` que aceite uma opção `:percentual`
+(padrão `10`) e devolva o preço já com o desconto aplicado. Teste com
+`descontar(200)` e `descontar(200, percentual: 25)`.
+
+**5. 🔴** Sem rodar, **preveja** o resultado de cada linha e depois confira no IEx. Explique
+por que duas delas dão erro:
+
+```elixir
+config = %{host: "localhost", porta: 4000}
+config.host
+config.timeout
+%{config | porta: 5000}
+%{config | timeout: 30}
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+livro = %{titulo: "Elixir em Ação", paginas: 350}
+livro.titulo    # => "Elixir em Ação"
+livro[:paginas] # => 350
+```
+
+**2.**
+
+```elixir
+livro = %{titulo: "Elixir em Ação", paginas: 350}
+
+# Atualizar campo existente -> sintaxe `|` (mais segura)
+novo = %{livro | paginas: 360}
+# => %{titulo: "Elixir em Ação", paginas: 360}
+
+# Acrescentar campo novo -> Map.put (a sintaxe `|` daria KeyError)
+com_autor = Map.put(livro, :autor, "Saša Jurić")
+# => %{titulo: "Elixir em Ação", paginas: 350, autor: "Saša Jurić"}
+```
+
+Usa-se `%{livro | paginas: 360}` para atualizar porque a chave já existe e queremos a
+proteção contra erros de digitação; usa-se `Map.put` para `:autor` porque a chave é nova e a
+sintaxe `|` não permite adicionar.
+
+**3.**
+
+```elixir
+usuario = %{nome: "Bia"}
+Map.get(usuario, :idade, 0)  # => 0
+# (também serviria: usuario[:idade] || 0)
+```
+
+**4.**
+
+```elixir
+defmodule Loja do
+  def descontar(preco, opts \\ []) do
+    percentual = Keyword.get(opts, :percentual, 10)
+    preco - preco * percentual / 100
+  end
+end
+
+Loja.descontar(200)                  # => 180.0
+Loja.descontar(200, percentual: 25)  # => 150.0
+```
+
+**5.**
+
+```elixir
+config = %{host: "localhost", porta: 4000}
+config.host          # => "localhost"  (chave existe)
+config.timeout       # ** (KeyError): acesso por ponto exige chave existente
+%{config | porta: 5000}  # => %{host: "localhost", porta: 5000}  (atualiza chave existente)
+%{config | timeout: 30}  # ** (KeyError): a sintaxe `|` só atualiza chaves existentes
+```
+
+As linhas `config.timeout` e `%{config | timeout: 30}` dão erro porque a chave `:timeout`
+**não existe** no map, e tanto o acesso por ponto quanto a sintaxe de atualização `|`
+exigem chaves já presentes.
+
+</details>
+
+## 📌 Resumo
+
+- **Map** (`%{}`) é a estrutura chave-valor de propósito geral, para **dados**. Aceita
+  qualquer tipo de chave; chaves únicas; sem ordem garantida.
+- Acesse com `map[chave]` (devolve `nil` se faltar) ou `map.chave` (só atoms; **levanta
+  erro** se faltar — bom para campos obrigatórios).
+- Atualize com `%{map | chave: valor}` (só chaves **existentes**) ou `Map.put` (atualiza ou
+  **acrescenta**). Tudo cria um map **novo**; o original é imutável.
+- O módulo `Map` traz `get`, `fetch`/`fetch!`, `put`, `delete`, `has_key?`, `keys`, `values`,
+  `update` e muito mais.
+- **Keyword list** (`[chave: valor]`) é uma **lista de tuplas `{atom, valor}`**: mantém ordem,
+  permite chaves repetidas e é a forma idiomática de passar **opções** para funções (último
+  argumento, sem colchetes).
+
+## ➡️ Próximos passos
+
+Maps são ótimos para dados flexíveis, mas quando você tem um registro com **campos fixos e
+conhecidos** — e quer garantias e nomes — entram as **structs**, que são maps com um molde.
+
+👉 [Structs](./structs)

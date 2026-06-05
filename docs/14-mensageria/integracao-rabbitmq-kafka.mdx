@@ -1,0 +1,656 @@
+---
+sidebar_position: 6
+title: "Integração com RabbitMQ e Kafka"
+description: "Conectar o Elixir a brokers de mensagens externos para integrar sistemas."
+---
+
+# Integração com RabbitMQ e Kafka
+
+Até aqui você viu como o próprio BEAM já é um sistema de mensagens: processos trocam
+mensagens com `send` e `receive`, e ferramentas como Oban guardam jobs no Postgres. Mas em
+sistemas reais quase sempre existe **outro mundo** lá fora — um serviço em Java, um worker em
+Python, um data pipeline — e todos precisam conversar. É aí que entram os **brokers de
+mensagens externos**: RabbitMQ e Kafka. Nesta lição você vai entender o modelo mental de
+cada um, quando escolher qual, e como o Elixir se conecta a eles.
+
+## 🎯 O que você vai aprender
+
+- O que é um **broker de mensagens** e por que ele desacopla serviços.
+- O modelo do **RabbitMQ**: _exchanges_, _queues_, _bindings_ e **ack/nack**.
+- O modelo do **Kafka**: **log particionado**, _topics_, _offsets_ e **consumer groups**.
+- Como publicar e consumir com a lib **amqp** (RabbitMQ) e com **Broadway** (`broadway_rabbitmq` e `broadway_kafka`).
+- **Quando usar RabbitMQ** (roteamento flexível, filas de tarefas) **vs Kafka** (event streaming, alto volume, replay).
+
+:::note
+Esta lição é mais **conceitual**: rodar de verdade exige um broker externo (RabbitMQ ou
+Kafka) no ar e as dependências instaladas. Os trechos de código são **ilustrativos e
+corretos** em termos de API atual, mas o foco é o **modelo mental**. No final, a seção "Na
+prática" mostra como subir um broker local com Docker para experimentar.
+:::
+
+## 📖 O que é um broker, e por que usar um
+
+Um **broker de mensagens** é um serviço intermediário que recebe mensagens de quem
+**produz** (_producers_) e as entrega a quem **consome** (_consumers_). Em vez de o serviço A
+chamar o serviço B diretamente (acoplamento forte, B precisa estar no ar **agora**), A apenas
+**publica** uma mensagem no broker e segue a vida. B consome quando puder.
+
+Isso traz três ganhos centrais:
+
+- **Desacoplamento**: produtor e consumidor não se conhecem; só conhecem o broker.
+- **Resiliência**: se o consumidor cair, as mensagens **esperam** no broker em vez de se perderem.
+- **Absorção de picos** (_buffering_): o broker segura uma rajada de mensagens e o consumidor processa no seu ritmo.
+
+:::tip[Vindo de POO]
+Se você vem de Java/Spring, RabbitMQ e Kafka são os mesmos brokers que você usaria lá — com
+Spring AMQP, Spring Cloud Stream ou o cliente Kafka oficial. Em .NET seria MassTransit ou o
+`Confluent.Kafka`; em Node, `amqplib` ou `kafkajs`. **O broker é o mesmo**; o que muda é só a
+biblioteca cliente. A diferença do Elixir é que cada consumidor roda sobre o BEAM: você ganha
+**concorrência barata** e **supervisão** de graça, então processar milhares de mensagens em
+paralelo, com reinício automático em caso de falha, é o comportamento natural — não algo que
+você precise montar com pools de threads na mão.
+:::
+
+## 📖 RabbitMQ: o modelo de exchanges, queues e bindings
+
+O RabbitMQ implementa o protocolo **AMQP**. A peça que confunde quem chega é que o produtor
+**não publica direto numa fila** — ele publica numa **exchange**, e a exchange decide para
+quais **filas** a mensagem vai, seguindo regras chamadas **bindings**.
+
+Pense assim:
+
+- **Exchange**: a "central de correios". Recebe a mensagem e decide o roteamento.
+- **Queue** (fila): onde a mensagem **espera** até alguém consumir.
+- **Binding**: a regra que liga uma exchange a uma fila (muitas vezes com uma _routing key_).
+- **Routing key**: um rótulo na mensagem que a exchange usa para decidir o destino.
+
+Os tipos de exchange mais comuns:
+
+- `direct`: entrega para filas cuja _binding key_ é **igual** à routing key.
+- `topic`: roteamento por **padrões** (ex.: `pedido.*` casa com `pedido.criado` e `pedido.pago`).
+- `fanout`: ignora a routing key e **copia** para **todas** as filas ligadas (broadcast).
+
+O grande trunfo do RabbitMQ é justamente esse **roteamento flexível**: você decide, no
+broker, quem recebe o quê.
+
+### Publicando com a lib `amqp`
+
+A biblioteca de baixo nível para AMQP em Elixir é a `amqp`. No `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:amqp, "~> 4.0"}
+  ]
+end
+```
+
+Publicar uma mensagem é abrir uma conexão, um canal, declarar a fila e enviar:
+
+```elixir
+# Abre conexão e canal com o RabbitMQ
+{:ok, conexao} = AMQP.Connection.open("amqp://guest:guest@localhost")
+{:ok, canal} = AMQP.Channel.open(conexao)
+
+# Garante que a fila existe (idempotente) e que sobrevive a um restart do broker
+AMQP.Queue.declare(canal, "pedidos", durable: true)
+
+# Publica. A string "" é a exchange default (direct), a routing key é o nome da fila.
+AMQP.Basic.publish(canal, "", "pedidos", Jason.encode!(%{id: 1, total: 250}),
+  persistent: true
+)
+```
+
+Duas opções importantes aparecem aqui. `durable: true` faz a **fila** sobreviver a um
+reinício do broker; `persistent: true` faz a **mensagem** ser gravada em disco. As duas
+juntas são o que você quer para não perder mensagens.
+
+:::note[De onde vem o `Jason`?]
+O broker transporta **bytes**, não structs do Elixir: por isso convertemos o mapa para uma
+string com `Jason.encode!/1` antes de publicar, e de volta com `Jason.decode!/1` ao consumir.
+O **`Jason`** é a biblioteca de JSON mais usada no ecossistema; você a declara nas deps com
+`{:jason, "~> 1.4"}`. No Elixir recente (1.18+) há também o módulo **`JSON` nativo** da
+linguagem, que serve como alternativa. JSON é só **uma** convenção de formato — você poderia
+usar outra (Protobuf, Avro, etc.); o importante é que produtor e consumidor combinem o mesmo.
+:::
+
+### Consumindo e o ciclo de **ack/nack**
+
+Consumir tem uma sutileza que é o coração do RabbitMQ: o **reconhecimento** (_acknowledgement_).
+Quando você recebe uma mensagem, o broker ainda a considera "em uso". Só quando você manda um
+**ack** ele a remove de vez. Se você nunca confirma — ou se o consumidor cai antes de
+confirmar — o broker **reentrega** a mensagem a outro consumidor.
+
+```elixir
+defmodule Consumidor do
+  use GenServer
+
+  def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+
+  @impl true
+  def init(_) do
+    {:ok, conexao} = AMQP.Connection.open("amqp://guest:guest@localhost")
+    {:ok, canal} = AMQP.Channel.open(conexao)
+    AMQP.Queue.declare(canal, "pedidos", durable: true)
+
+    # Recebe no máximo 10 mensagens não confirmadas por vez (controle de fluxo)
+    AMQP.Basic.qos(canal, prefetch_count: 10)
+
+    # Registra este processo como consumidor da fila
+    {:ok, _tag} = AMQP.Basic.consume(canal, "pedidos")
+    {:ok, canal}
+  end
+
+  # Mensagem entregue: o payload chega como mensagem normal do processo
+  @impl true
+  def handle_info({:basic_deliver, payload, %{delivery_tag: tag}}, canal) do
+    case processar(payload) do
+      :ok ->
+        # Confirma: o broker pode descartar a mensagem
+        AMQP.Basic.ack(canal, tag)
+
+      :erro ->
+        # Rejeita e pede reentrega (requeue: true)
+        AMQP.Basic.nack(canal, tag, requeue: true)
+    end
+
+    {:noreply, canal}
+  end
+
+  defp processar(payload) do
+    # Jason.decode/1 (sem o "!") devolve {:ok, _} ou {:error, _} em vez de levantar:
+    # assim um payload corrompido vira :erro de verdade, e o ramo de nack acima dispara.
+    case Jason.decode(payload) do
+      {:ok, pedido} ->
+        IO.inspect(pedido, label: "pedido")
+        :ok
+
+      {:error, _motivo} ->
+        :erro
+    end
+  end
+end
+```
+
+O padrão é sempre o mesmo: **processe, depois confirme**. Se você der `ack` **antes** de
+processar e o processo morrer no meio, a mensagem some — perdida para sempre. Confirmar **só
+no fim** é o que garante o **at-least-once** (entrega ao menos uma vez).
+
+### Dead-letter queue: para onde vão as mensagens que sempre falham
+
+Há um problema com `nack(..., requeue: true)`: uma mensagem **venenosa** (que falha **sempre**,
+por ex. um JSON corrompido) volta para a fila, é reentregue, falha de novo, volta de novo — um
+**laço infinito** que entope o consumo. A solução clássica do RabbitMQ é uma **dead-letter
+queue** (DLQ): uma fila **separada** para onde as mensagens rejeitadas são desviadas, em vez de
+voltarem ao fluxo normal.
+
+O mecanismo é configurado **na declaração da fila**, com dois argumentos: `x-dead-letter-exchange`
+aponta a exchange para onde mandar os "mortos", e (opcionalmente) `x-dead-letter-routing-key`
+define a routing key usada lá. Você liga essa exchange a uma fila de descarte:
+
+```elixir
+# 1. A exchange e a fila de descarte (a DLQ propriamente dita)
+AMQP.Exchange.declare(canal, "pedidos.dlx", :fanout, durable: true)
+AMQP.Queue.declare(canal, "pedidos.mortos", durable: true)
+AMQP.Queue.bind(canal, "pedidos.mortos", "pedidos.dlx")
+
+# 2. A fila principal, declarada apontando para a dead-letter exchange
+AMQP.Queue.declare(canal, "pedidos",
+  durable: true,
+  arguments: [{"x-dead-letter-exchange", :longstr, "pedidos.dlx"}]
+)
+```
+
+Com isso, ao rejeitar uma mensagem **sem** requeue, ela é roteada para a DLQ em vez de voltar:
+
+```elixir
+# requeue: false => não volta à fila; vai para a dead-letter exchange configurada
+AMQP.Basic.nack(canal, tag, requeue: false)
+```
+
+A partir daí, a fila `pedidos.mortos` acumula tudo que falhou de vez. Você inspeciona essas
+mensagens com calma (um humano, um job de auditoria), conserta a causa e, se for o caso,
+**reinjeta** na fila principal. A regra: use `requeue: true` para falhas **transitórias** (o
+banco piscou) e mande para a **DLQ** as falhas **permanentes** (payload inválido), para não
+entrar em laço.
+
+:::note
+No Kafka **não existe** esse conceito de DLQ embutido, porque consumir não remove a mensagem —
+o que existe é o **offset**. Diante de uma mensagem venenosa, o padrão é gravá-la num **tópico
+de erro** à parte (uma "dead-letter topic" que você cria) e **avançar o offset** para não
+travar a partição. O Broadway com `broadway_kafka` segue exatamente essa lógica.
+:::
+
+## 📖 Kafka: o modelo de log de eventos particionado
+
+O Kafka parece um broker, mas o modelo mental é **bem diferente**. Em vez de filas das quais
+a mensagem **some** quando consumida, o Kafka é um **log de eventos**: um registro **append-only**
+(só adiciona ao fim) que **mantém** as mensagens por um tempo configurado (horas, dias ou para
+sempre), **independentemente** de quem já as leu.
+
+As peças:
+
+- **Topic**: o "nome" do log de eventos (ex.: `pedidos`).
+- **Partition** (partição): cada topic é dividido em N partições. Cada partição é um log
+  ordenado e independente — é a unidade de **paralelismo**.
+- **Offset**: a posição numérica de uma mensagem dentro da partição. Ler é **avançar o offset**.
+- **Consumer group**: um grupo de consumidores que **dividem** as partições entre si e
+  guardam, em conjunto, até onde já leram (o offset).
+
+A diferença que mais surpreende quem vem do RabbitMQ: consumir **não apaga** a mensagem.
+Vários grupos de consumidores podem ler o **mesmo** topic, cada um no seu próprio ritmo e na
+sua própria posição. E você pode **voltar no tempo** (_replay_): basta reposicionar o offset
+para o começo e reprocessar tudo. Isso é impossível com filas tradicionais.
+
+### Consumer groups: o conceito que **não dá** para ignorar
+
+Dentro de um consumer group, **cada partição é consumida por exatamente um** consumidor do
+grupo. Isso significa:
+
+- Se o topic tem **4 partições** e o grupo tem **4 consumidores**, cada um pega 1 partição — paralelismo máximo.
+- Se você sobe **8 consumidores** para 4 partições, 4 deles ficam **ociosos**: não há partição sobrando.
+- O **número de partições** é o teto do paralelismo de um grupo. Escolha-o pensando em quanto quer escalar.
+
+A ordem das mensagens é garantida **dentro de uma partição**, não no topic inteiro. Por isso a
+**chave** (_key_) da mensagem importa: mensagens com a mesma chave (ex.: o mesmo `usuario_id`)
+caem sempre na **mesma** partição e, assim, são processadas **em ordem** relativa entre si.
+
+### Consumindo Kafka com `brod` (cliente de baixo nível)
+
+O cliente Kafka mais usado no ecossistema Erlang/Elixir é o `brod`. No `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:brod, "~> 4.3"}
+  ]
+end
+```
+
+Na configuração, você declara o cliente apontando para os _brokers_ (os servidores Kafka):
+
+```elixir
+# config/config.exs
+config :brod,
+  clients: [
+    kafka_client: [
+      endpoints: [{~c"localhost", 9092}],
+      auto_start_producers: true
+    ]
+  ]
+```
+
+Produzir é direto: você escolhe o topic, a partição (ou uma estratégia) e a mensagem.
+
+```elixir
+:brod.produce_sync(:kafka_client, "pedidos", :hash, "usuario-42",
+  Jason.encode!(%{id: 1, total: 250})
+)
+```
+
+Repare na chave `"usuario-42"` com a estratégia `:hash`: o `brod` calcula um hash da chave
+para escolher a partição, garantindo que todo evento desse usuário vá para a **mesma**
+partição. Consumir com `brod` puro envolve implementar um _subscriber_ e gerenciar offsets na
+mão — funcional, porém verboso. Na prática, a maioria dos projetos Elixir consome Kafka
+através do **Broadway**, como veremos a seguir.
+
+## 📖 Broadway: o jeito idiomático de consumir
+
+`amqp` e `brod` são clientes de baixo nível: você cuida de conexões, canais, ack, offsets,
+concorrência e reinício. O **Broadway** é uma camada acima que entrega tudo isso pronto —
+**pipelines de processamento de dados** com concorrência, _batching_, _back-pressure_
+(controle de fluxo automático) e tratamento de falhas, sobre vários brokers, com **a mesma
+API**.
+
+Você escreve o **mesmo** pipeline; só troca o _producer_ conforme o broker:
+
+- `broadway_rabbitmq` para RabbitMQ.
+- `broadway_kafka` para Kafka.
+- `broadway_sqs`, `broadway_cloud_pub_sub` etc. para serviços de nuvem.
+
+### Pipeline para RabbitMQ
+
+No `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:broadway, "~> 1.2"},
+    {:broadway_rabbitmq, "~> 0.8"},
+    {:jason, "~> 1.4"}
+  ]
+end
+```
+
+O pipeline:
+
+```elixir
+defmodule App.PedidosPipeline do
+  use Broadway
+
+  alias Broadway.Message
+
+  def start_link(_opts) do
+    Broadway.start_link(__MODULE__,
+      name: __MODULE__,
+      producer: [
+        module:
+          {BroadwayRabbitMQ.Producer,
+           queue: "pedidos",
+           connection: "amqp://guest:guest@localhost",
+           qos: [prefetch_count: 50]},
+        concurrency: 1
+      ],
+      processors: [
+        default: [concurrency: 10]
+      ],
+      batchers: [
+        default: [batch_size: 100, batch_timeout: 1_000, concurrency: 2]
+      ]
+    )
+  end
+
+  # Chamado por mensagem, em paralelo entre os 10 processors
+  @impl true
+  def handle_message(_processor, %Message{data: data} = message, _context) do
+    pedido = Jason.decode!(data)
+    Message.update_data(message, fn _ -> pedido end)
+  end
+
+  # Chamado por lote (batch), bom para escritas em massa no banco
+  @impl true
+  def handle_batch(_batcher, messages, _batch_info, _context) do
+    pedidos = Enum.map(messages, & &1.data)
+    App.Pedidos.inserir_muitos(pedidos)
+    messages
+  end
+end
+```
+
+O detalhe que muda a vida: **você não chama ack/nack na mão**. Se `handle_message` retorna a
+mensagem normalmente, o Broadway dá **ack** automático ao broker. Se a função **levanta uma
+exceção**, o Broadway marca a mensagem como falha (**nack**) e cuida do resto. Toda a
+mecânica de confirmação que escrevemos à mão com a lib `amqp` vira **automática**.
+
+### Pipeline para Kafka
+
+Trocar para Kafka é, essencialmente, **trocar o producer**. O `handle_message` e o
+`handle_batch` permanecem iguais:
+
+```elixir
+defp deps do
+  [
+    {:broadway, "~> 1.2"},
+    {:broadway_kafka, "~> 0.4"},
+    {:jason, "~> 1.4"}
+  ]
+end
+```
+
+```elixir
+producer: [
+  module:
+    {BroadwayKafka.Producer,
+     hosts: [localhost: 9092],
+     group_id: "grupo-pedidos",
+     topics: ["pedidos"]},
+  concurrency: 1
+]
+```
+
+Aqui aparece o `group_id`: é o **consumer group**. Suba **várias instâncias** da sua
+aplicação com o **mesmo** `group_id` e o Broadway, via `broadway_kafka`, distribui as
+partições entre elas automaticamente. No Kafka, o "ack" é, na verdade, **commit do offset**:
+quando uma mensagem é processada com sucesso, o Broadway avança o offset daquele grupo — é
+assim que ele sabe onde retomar se reiniciar.
+
+:::note[`{~c"localhost", 9092}` ou `[localhost: 9092]`?]
+Você viu o host do Kafka escrito de **duas formas**: no `brod`, como tupla com charlist —
+`endpoints: [{~c"localhost", 9092}]`; aqui no `broadway_kafka`, como keyword —
+`hosts: [localhost: 9092]`. **Não há mágica nem diferença de significado**: são apenas as APIs
+de duas bibliotecas distintas, cada uma com o formato que escolheu. O `brod` é o cliente de
+baixo nível (e segue a tradição Erlang das charlists); o `broadway_kafka` expõe uma config mais
+"elixirística". Use o formato que a **lib daquele trecho** pede.
+:::
+
+## 📖 RabbitMQ ou Kafka? Quando usar cada um
+
+Não é "qual é melhor", e sim "qual modelo casa com o seu problema":
+
+**Prefira RabbitMQ quando:**
+
+- Você precisa de **roteamento flexível** (uma exchange `topic` mandando `pedido.pago` para um lugar e `pedido.cancelado` para outro).
+- O caso é uma **fila de tarefas** (_work queue_): cada mensagem é uma **tarefa** a executar uma vez, e some depois.
+- Você quer **prioridades**, _dead-letter queues_, _TTL_ por mensagem — recursos ricos de fila.
+- O volume é moderado e a latência baixa por mensagem importa mais que vazão bruta.
+
+**Prefira Kafka quando:**
+
+- Você está fazendo **event streaming**: um fluxo contínuo de eventos que **vários** consumidores diferentes querem ler.
+- O **volume é altíssimo** (centenas de milhares de mensagens por segundo) e você precisa escalar por partições.
+- Você precisa de **replay**: reprocessar o histórico, alimentar um sistema novo a partir de eventos antigos, fazer _event sourcing_.
+- Você quer **reter** os eventos por um período como uma fonte de verdade, não descartá-los após o consumo.
+
+Um resumo de uma frase: **RabbitMQ é uma fila inteligente** (a mensagem é entregue e some);
+**Kafka é um log durável** (a mensagem fica, e cada leitor tem seu próprio marcador de
+posição).
+
+:::tip[Vindo de POO]
+A confusão clássica de quem chega do mundo Java/Spring é tratar o Kafka como "um RabbitMQ
+mais rápido" e tentar usá-lo como fila de tarefas. **Não é a mesma coisa.** No RabbitMQ, dois
+consumidores na **mesma** fila **dividem** o trabalho — cada mensagem vai para um deles. No
+Kafka, dois consumidores em **grupos diferentes** recebem **cópias** do **mesmo** evento, e a
+divisão de trabalho acontece dentro de **um** grupo, limitada pelo número de partições. Se
+você modelar o Kafka como fila e esquecer os consumer groups, vai processar tudo em
+duplicidade ou de forma serial sem entender por quê.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Não confirmar (ack) as mensagens — ou confirmar cedo demais.** No RabbitMQ com a lib
+`amqp`, se você esquecer o `AMQP.Basic.ack`, as mensagens ficam acumulando como "não
+confirmadas" e, ao reiniciar o consumidor, são **todas reentregues** — você processa em
+duplicidade e o `prefetch_count` acaba bloqueando o fluxo. O **espelho** desse erro é dar
+`ack` **antes** de processar: se o processo morre no meio, a mensagem **some**. A regra é
+sempre **processar primeiro, confirmar depois**. (O Broadway faz isso por você — mais um
+motivo para usá-lo.)
+:::
+
+Outros tropeços frequentes:
+
+- **Ignorar consumer groups no Kafka.** Subir 10 consumidores num topic de 3 partições **não**
+  dá 10x de paralelismo: 7 ficam ociosos. O paralelismo de um grupo é limitado pelo **número
+  de partições**. Planeje as partições pensando no quanto quer escalar.
+- **Esperar que o Kafka apague a mensagem após consumir.** Ele não apaga; a retenção é por
+  **tempo/tamanho**, não por consumo. Se você "consumir" e esperar a fila esvaziar como no
+  RabbitMQ, vai estranhar — o log continua lá.
+- **Publicar sem `durable`/`persistent` no RabbitMQ** e depois reclamar que perdeu mensagens
+  num restart do broker. Fila e mensagem precisam ser **duráveis** para sobreviver a quedas.
+- **Esquecer a chave da mensagem no Kafka** quando a **ordem** importa. Sem chave, as
+  mensagens se espalham pelas partições e a ordem relativa se perde. Use a chave (ex.: o ID da
+  entidade) para fixar a partição.
+- **Confundir o broker com a memória de processos do BEAM.** `send`/`receive` é comunicação
+  **dentro** do nó (ou do cluster Erlang). Brokers externos são para falar com **outros
+  sistemas e linguagens**. Use o broker para integração; use o BEAM para a concorrência interna.
+
+## ✏️ Exercícios
+
+Estes exercícios são **conceituais** — pense (ou rascunhe a resposta) **antes** de abrir a
+solução.
+
+**1. 🟢** Explique, com suas palavras, a diferença entre uma **exchange** e uma **queue** no
+RabbitMQ. Por que o produtor publica numa exchange e não diretamente na fila?
+
+**2. 🟢** No RabbitMQ, por que a regra "processe primeiro, confirme (ack) depois" é tão
+importante? O que acontece se você inverter a ordem e o processo morrer no meio?
+
+**3. 🟡** Um topic Kafka chamado `pagamentos` tem **3 partições**. Você sobe um consumer group
+`relatorios` com **5 consumidores**. Quantos vão efetivamente processar mensagens e quantos
+ficarão ociosos? E se você quiser que **outro** sistema também leia **todos** os eventos de
+`pagamentos` sem competir com o `relatorios`, o que você faz?
+
+**4. 🟡** Para cada cenário, decida **RabbitMQ ou Kafka** e justifique em uma frase:
+- (a) Enviar e-mails de confirmação de pedido (cada pedido gera um e-mail, e só um).
+- (b) Um fluxo de cliques de usuários que o time de dados, o time de _ML_ e o time de _billing_ querem consumir, cada um do seu jeito.
+- (c) Reprocessar 6 meses de eventos para alimentar um novo serviço de _analytics_.
+
+**5. 🔴** Você tem um pipeline Broadway consumindo do RabbitMQ e precisa migrá-lo para o
+Kafka. Descreva **o que muda** e **o que permanece** no código do módulo. Em seguida, explique
+por que, no Kafka, você precisa definir um `group_id`, mas no RabbitMQ não.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** A **exchange** é o ponto de **entrada e roteamento**: o produtor publica nela e ela
+decide, pelas regras de _binding_ e pela _routing key_, para quais filas a mensagem vai. A
+**queue** é onde a mensagem **espera** até um consumidor pegá-la. O produtor publica na
+exchange (e não na fila) justamente para **desacoplar** quem produz de quem consome: o mesmo
+evento pode ser roteado para uma, várias ou nenhuma fila sem o produtor saber — basta mudar os
+bindings no broker, sem tocar no código do produtor.
+
+**2.** Porque o RabbitMQ só descarta a mensagem **depois** do `ack`. Se você confirma **antes**
+de processar e o processo morre no meio, a mensagem já foi removida do broker e está **perdida
+para sempre** — ninguém vai reprocessá-la. Confirmando **depois**, se o processo cair antes do
+`ack`, o broker percebe a conexão perdida e **reentrega** a mensagem a outro consumidor. É o
+que garante a entrega **at-least-once** (ao menos uma vez).
+
+**3.** Com **3 partições**, apenas **3** dos 5 consumidores do grupo `relatorios` recebem
+partições e processam; os outros **2 ficam ociosos**, esperando o caso de algum cair para
+assumir seu lugar. Para que **outro** sistema leia **todos** os eventos sem competir, basta
+criá-lo com um **consumer group diferente** (ex.: `auditoria`): cada grupo mantém seu próprio
+offset e recebe uma **cópia** de todos os eventos do topic, independentemente do `relatorios`.
+
+**4.**
+- (a) **RabbitMQ** — é uma **fila de tarefas**: cada pedido gera **uma** tarefa (enviar o e-mail) que é executada uma vez e some.
+- (b) **Kafka** — é **event streaming** com **múltiplos consumidores independentes**; cada time usa seu próprio consumer group e lê o mesmo fluxo sem atrapalhar os outros.
+- (c) **Kafka** — só ele oferece **replay**: reposicionar o offset para o início e reprocessar o histórico retido. RabbitMQ descarta a mensagem após o consumo, então não há histórico para reprocessar.
+
+**5.** **O que permanece:** a lógica de negócio — `handle_message/3` e `handle_batch/4`
+continuam **idênticos**, pois operam sobre `Broadway.Message`, abstração comum aos dois
+producers. **O que muda:** apenas a chave `:producer` em `start_link`, trocando
+`BroadwayRabbitMQ.Producer` (com `queue:` e `connection:`) por `BroadwayKafka.Producer` (com
+`hosts:`, `topics:` e `group_id:`). Trocam-se também as dependências no `mix.exs`
+(`broadway_rabbitmq` por `broadway_kafka`).
+
+O `group_id` é necessário no Kafka porque **consumir não apaga** a mensagem: o broker precisa
+saber, **por grupo**, até qual **offset** cada um já leu, para entregar a partir dali e dividir
+as partições entre os membros do grupo. No RabbitMQ a mensagem é **removida da fila** ao ser
+confirmada; quem está conectado à fila simplesmente recebe a próxima — não há "posição de
+leitura" a guardar, logo não há conceito de consumer group.
+
+</details>
+
+## 📌 Resumo
+
+- Um **broker** desacopla produtores de consumidores, dá **resiliência** (mensagens esperam) e
+  **absorve picos** — essencial para integrar sistemas e linguagens diferentes.
+- **RabbitMQ** roteia via **exchanges → bindings → queues**; a mensagem é **entregue e some**.
+  O ciclo de **ack/nack** garante entrega: **processe, depois confirme**.
+- **Kafka** é um **log particionado** e durável: a mensagem **fica**, e cada **consumer group**
+  guarda seu próprio **offset**. Permite **replay** e vários leitores independentes.
+- No Kafka, o **número de partições** é o teto do paralelismo de um grupo; a **chave** da
+  mensagem decide a partição e preserva a **ordem** relativa.
+- Use as libs de baixo nível **`amqp`** (RabbitMQ) e **`brod`** (Kafka), ou — idiomaticamente —
+  **Broadway** com `broadway_rabbitmq`/`broadway_kafka`, que dá **ack/nack/offsets,
+  concorrência e back-pressure** prontos.
+- **RabbitMQ** para roteamento flexível e filas de tarefas; **Kafka** para event streaming,
+  alto volume e replay.
+
+## 🛠️ Na prática
+
+Para experimentar localmente, suba um broker com Docker.
+
+**RabbitMQ** (com painel de administração em `http://localhost:15672`, login `guest`/`guest`):
+
+```bash
+docker run -d --name rabbitmq \
+  -p 5672:5672 -p 15672:15672 \
+  rabbitmq:3-management
+```
+
+**Kafka** (modo KRaft, sem ZooKeeper, exposto em `localhost:9092`):
+
+```bash
+docker run -d --name kafka \
+  -p 9092:9092 \
+  apache/kafka:latest
+```
+
+Depois, num projeto Phoenix/Elixir, adicione as dependências do tema escolhido ao `mix.exs`,
+rode `mix deps.get` e inicie seu pipeline Broadway dentro da árvore de supervisão da aplicação:
+
+```elixir
+# lib/app/application.ex
+def start(_type, _args) do
+  children = [
+    App.Repo,
+    AppWeb.Endpoint,
+    App.PedidosPipeline
+  ]
+
+  Supervisor.start_link(children, strategy: :one_for_one, name: App.Supervisor)
+end
+```
+
+Com o broker no ar e o pipeline supervisionado, publique algumas mensagens (pelo painel do
+RabbitMQ ou via `:brod.produce_sync` no IEx) e acompanhe o consumo nos logs.
+
+### Roteiro rodável: produzir → consumir no RabbitMQ (ponta a ponta)
+
+Vamos fechar o ciclo de verdade, sem Broadway, usando só a lib `amqp` e o `Consumidor` que
+escrevemos acima. É um roteiro **opcional**, mas é o que transforma o conceito em algo que você
+**viu acontecer**.
+
+**1. Suba o RabbitMQ** (comando da seção acima) e confirme que o painel abre em
+`http://localhost:15672` (login `guest`/`guest`).
+
+**2. Num projeto Mix com `{:amqp, "~> 4.0"}` e `{:jason, "~> 1.4"}` nas deps**, abra o IEx:
+
+```bash
+mix deps.get
+iex -S mix
+```
+
+**3. Suba o consumidor** (ele declara a fila `pedidos` e fica escutando):
+
+```elixir
+iex> Consumidor.start_link([])
+{:ok, #PID<0.345.0>}
+```
+
+**4. Publique 3 mensagens** abrindo um canal de produtor no próprio IEx:
+
+```elixir
+iex> {:ok, conexao} = AMQP.Connection.open("amqp://guest:guest@localhost")
+iex> {:ok, canal} = AMQP.Channel.open(conexao)
+
+iex> for id <- 1..3 do
+...>   AMQP.Basic.publish(canal, "", "pedidos", Jason.encode!(%{id: id, total: id * 100}))
+...> end
+[:ok, :ok, :ok]
+```
+
+**5. Observe o consumo nos logs.** O `Consumidor` recebe cada mensagem, faz `IO.inspect` do
+pedido decodificado e dá **ack** — você verá no terminal:
+
+```text
+pedido: %{"id" => 1, "total" => 100}
+pedido: %{"id" => 2, "total" => 200}
+pedido: %{"id" => 3, "total" => 300}
+```
+
+**6. Veja a fila esvaziar.** No painel, em **Queues → pedidos**, o contador "Ready" volta a
+**0**: as três mensagens foram confirmadas (ack) e **removidas** — exatamente o ciclo
+produzir → consumir → confirmar que descrevemos. Para sentir o **at-least-once**, publique
+uma mensagem e mate o `Consumidor` (`Process.exit(pid, :kill)`) **antes** do ack: a mensagem
+volta para a fila e é reentregue quando você sobe o consumidor de novo.
+
+## ➡️ Próximos passos
+
+Você já tem o panorama dos brokers externos e de como o Elixir conversa com eles. Antes de
+juntar tudo no mini-projeto, falta fechar uma lacuna prática que vem aparecendo desde o início
+do módulo: como **enviar um e-mail de verdade** (não mais um `Logger.info` de mentira),
+compondo a mensagem com o Swoosh e entregando-a fora da requisição, na fila do Oban.
+
+👉 [E-mail com Swoosh](./email-com-swoosh)

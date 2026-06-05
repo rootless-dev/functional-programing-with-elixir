@@ -1,0 +1,609 @@
+---
+sidebar_position: 3
+title: "Telemetry"
+description: "O padrão de instrumentação do ecossistema: emitir e capturar eventos de medição."
+---
+
+# Telemetry
+
+Como você descobre **quanto tempo** uma requisição demorou, **quantas** queries o Ecto
+disparou ou **quantos** jobs do Oban falharam — sem encher o código de `IO.inspect` e sem
+acoplar cada biblioteca ao seu sistema de métricas? A resposta do ecossistema BEAM é a
+biblioteca `:telemetry`: um padrão simples de **eventos de medição** que Phoenix, Ecto,
+Oban e praticamente toda lib séria já emitem. Você só precisa **escutar**.
+
+:::note
+Este é um tema **ilustrativo de produção**. Os exemplos pressupõem um projeto Phoenix com
+as dependências `:telemetry`, `:telemetry_metrics` e `:telemetry_poller` (o Phoenix já
+gera tudo isso para você). Você não precisa rodar nada para entender o modelo — mas, num
+projeto real, esses eventos já estão saindo agora mesmo.
+:::
+
+## 🎯 O que você vai aprender
+
+- O que é um **evento** de telemetria: um nome (lista de átomos), **measurements** e **metadata**.
+- Como **emitir** eventos com `:telemetry.execute/3` e medir duração com `:telemetry.span/3`.
+- Como **capturar** eventos anexando um _handler_ com `:telemetry.attach/4`.
+- Como **declarar métricas** (`counter`, `summary`, `last_value`, `distribution`) com `Telemetry.Metrics`.
+- O papel do módulo **`Telemetry`** que o Phoenix gera — a árvore de supervisão da telemetria.
+- Como **testar** com ExUnit que um evento `:telemetry` foi de fato emitido.
+
+## 📖 O modelo: eventos, measurements e metadata
+
+Um **evento** de telemetria tem três partes:
+
+1. **Nome** — uma **lista de átomos** que identifica o evento, do mais geral ao mais
+   específico. Por exemplo, `[:phoenix, :endpoint, :stop]` é emitido quando uma requisição
+   termina de passar pelo endpoint do Phoenix.
+2. **Measurements** — um mapa de **números** medidos naquele instante (durações, tamanhos,
+   contagens). Ex.: `%{duration: 1_200_000}`.
+3. **Metadata** — um mapa com o **contexto** do evento (qual rota, qual usuário, qual query).
+   Não é número; é "quem/onde/o quê".
+
+O fluxo é desacoplado: **quem emite** o evento não sabe **quem escuta** — e pode não haver
+ninguém escutando. Emitir um evento sem _handlers_ é baratíssimo, então as bibliotecas
+emitem o tempo todo, sem medo.
+
+```elixir
+# Emitir um evento manualmente:
+:telemetry.execute(
+  [:loja, :pagamento, :concluido],   # nome (lista de átomos)
+  %{valor: 4990, duracao_ms: 320},   # measurements (números)
+  %{gateway: "stripe", moeda: "BRL"} # metadata (contexto)
+)
+```
+
+Repare na convenção: durações em geral vêm em **unidades nativas** (nanossegundos no BEAM),
+e nomes terminam em verbos de ciclo de vida como `:start`, `:stop` e `:exception`. Você
+verá esse padrão em todas as libs.
+
+:::tip[Vindo de POO]
+Se você usou **Micrometer** (Spring Boot) ou **Dropwizard Metrics** no mundo Java, a ideia é
+parecida — instrumentar a aplicação sem que o código de negócio conheça o backend de
+métricas. Mas há uma diferença de filosofia. No Micrometer, você normalmente **chama** um
+`MeterRegistry` para registrar um `Timer` ou `Counter` direto no ponto medido — o ponto de
+medição **conhece** o registro de métricas.
+
+Em Telemetry, o ponto medido só **emite um evento** (`:telemetry.execute`) e **não conhece
+ninguém**. Quem decide o que fazer com isso — contar, somar, exportar para o Prometheus —
+são os _handlers_, configurados em **outro lugar**. É o padrão **publish/subscribe** aplicado
+a métricas: o emissor e o consumidor ficam totalmente independentes, e você pode trocar o
+backend sem tocar no código instrumentado.
+:::
+
+## 📖 Capturando eventos: `:telemetry.attach/4`
+
+Para **escutar** um evento, você anexa um _handler_: uma função que o `:telemetry` chama
+toda vez que aquele evento é emitido. A assinatura do _handler_ é sempre a mesma — recebe o
+nome do evento, os measurements, a metadata e um termo de configuração.
+
+```elixir
+:telemetry.attach(
+  "log-pagamentos",                      # id único do handler (string)
+  [:loja, :pagamento, :concluido],       # evento a escutar
+  &MeuApp.Telemetria.tratar_evento/4,    # função handler (aridade 4)
+  nil                                    # config extra passada ao handler
+)
+```
+
+E o _handler_:
+
+```elixir
+defmodule MeuApp.Telemetria do
+  require Logger
+
+  def tratar_evento([:loja, :pagamento, :concluido], measurements, metadata, _config) do
+    Logger.info(
+      "Pagamento via #{metadata.gateway}: R$ #{measurements.valor / 100} " <>
+        "em #{measurements.duracao_ms}ms"
+    )
+  end
+end
+```
+
+O id (`"log-pagamentos"`) precisa ser **único** no sistema: é por ele que você desanexa
+depois com `:telemetry.detach/1`. Para escutar **vários** eventos com o mesmo _handler_, use
+`:telemetry.attach_many/4` passando uma **lista** de nomes de evento.
+
+```elixir
+:telemetry.attach_many(
+  "metricas-http",
+  [
+    [:phoenix, :endpoint, :stop],
+    [:phoenix, :router_dispatch, :exception]
+  ],
+  &MeuApp.Telemetria.tratar_http/4,
+  nil
+)
+```
+
+:::note
+_Handlers_ anexados em tempo de execução com `attach` são **globais** e ficam num registro
+em memória. Em código de aplicação você raramente faz isso na mão — usa o
+`Telemetry.Metrics` (mais adiante), que cuida de anexar os _handlers_ para você. O `attach`
+direto é útil para **scripts**, **testes** e _handlers_ ad hoc.
+:::
+
+## 📖 Medindo duração com `:telemetry.span/3`
+
+Quase sempre você quer saber **quanto tempo** um bloco demorou. Fazer isso na mão (capturar
+`System.monotonic_time`, rodar o código, subtrair, emitir) é repetitivo e fácil de errar.
+Para isso existe `:telemetry.span/3`: ele emite automaticamente um evento `:start` antes e
+um `:stop` (ou `:exception`) depois, **com a duração já calculada**.
+
+```elixir
+:telemetry.span(
+  [:loja, :checkout],          # prefixo: vira [:loja, :checkout, :start] e [..., :stop]
+  %{carrinho_id: id},          # metadata inicial
+  fn ->
+    resultado = processar_checkout(id)
+    # A função deve devolver {resultado, metadata_extra}:
+    {resultado, %{itens: length(resultado.itens)}}
+  end
+)
+```
+
+Com isso, sem você medir nada manualmente, o `:telemetry` emite:
+
+- `[:loja, :checkout, :start]` com `%{system_time: ...}` e a metadata inicial;
+- `[:loja, :checkout, :stop]` com `%{duration: ...}` (já calculada) quando a função retorna;
+- `[:loja, :checkout, :exception]` com `%{duration: ...}` e os dados do erro se a função
+  **levantar** uma exceção.
+
+Esse é exatamente o mecanismo que o Phoenix e o Ecto usam internamente — por isso você
+recebe `[:phoenix, :endpoint, :stop]` com `duration` de graça, sem ninguém ter cronometrado
+na mão.
+
+## 📖 Declarando métricas com `Telemetry.Metrics`
+
+Anexar _handlers_ manualmente para **agregar** números seria trabalhoso. O pacote
+`Telemetry.Metrics` resolve isso de forma declarativa: você **descreve** quais métricas quer
+extrair de quais eventos, e ele se encarrega de anexar os _handlers_ certos.
+
+São cinco tipos de métrica, cada um respondendo a uma pergunta diferente:
+
+```elixir
+import Telemetry.Metrics
+
+[
+  # "Quantas vezes isso aconteceu?" — conta ocorrências do evento.
+  counter("loja.pagamento.concluido.count"),
+
+  # "Qual o último valor visto?" — bom para gauges (fila, memória).
+  last_value("vm.memory.total", unit: {:byte, :megabyte}),
+
+  # "Qual a soma acumulada?" — total de um measurement ao longo do tempo.
+  sum("loja.pagamento.concluido.valor"),
+
+  # "Como se distribui? (média, máx, percentis)" — estatísticas de duração.
+  summary("phoenix.endpoint.stop.duration", unit: {:native, :millisecond}),
+
+  # "Em quais faixas (buckets) caem os valores?" — histograma p/ Prometheus.
+  distribution("phoenix.endpoint.stop.duration",
+    unit: {:native, :millisecond},
+    reporter_options: [buckets: [50, 100, 250, 500, 1000]]
+  )
+]
+```
+
+A string `"phoenix.endpoint.stop.duration"` é lida assim: o **evento** é
+`[:phoenix, :endpoint, :stop]` e o **measurement** a observar é `:duration` (a última parte).
+O `unit: {:native, :millisecond}` converte da unidade nativa do BEAM para milissegundos —
+crucial, porque `:duration` vem em unidade nativa e ninguém quer ler "1200000" em vez de "1.2".
+
+Você pode ainda **quebrar** uma métrica por dimensão com `tags`, lendo da metadata:
+
+```elixir
+summary("phoenix.endpoint.stop.duration",
+  unit: {:native, :millisecond},
+  tags: [:route],
+  tag_values: fn metadata ->
+    # Use o PADRÃO da rota (ex.: "/usuarios/:id"), não o caminho concreto.
+    %{route: metadata.conn.private[:phoenix_route] || "unmatched"}
+  end
+)
+```
+
+Assim a mesma métrica de duração passa a ser fatiada **por rota**. O `tag_values` é uma
+função que transforma a metadata bruta nas tags que você quer expor — útil porque a metadata
+do Phoenix traz a `conn` inteira, e você só quer um campo dela.
+
+:::warning[Use o padrão da rota, não o caminho concreto]
+Repare que extraímos o **padrão** da rota (`/usuarios/:id`), e **não** o caminho concreto
+(`metadata.conn.request_path`, que seria `/usuarios/42`). É uma diferença que parece detalhe,
+mas é decisiva: o caminho concreto tem um valor **diferente para cada id**, e cada valor de
+tag vira uma série temporal separada — milhões delas, em produção. Isso é o problema de **alta
+cardinalidade**, que veremos a fundo na [lição de Prometheus](./metricas-prometheus). Como
+regra: tags só devem ter um conjunto **pequeno e fechado** de valores. Em apps Phoenix
+geralmente é mais simples ainda — o evento `[:phoenix, :router_dispatch, :stop]` já entrega a
+metadata `:route` com o padrão pronto, sem `tag_values`.
+:::
+
+:::tip[Vindo de POO]
+Os cinco tipos de métrica casam quase 1:1 com o que você já conhece de Micrometer/Prometheus:
+`counter` é um **Counter**, `last_value` é um **Gauge**, `summary`/`distribution` são
+**Timer/Histogram**. A diferença é **onde** eles vivem: aqui você os declara numa lista,
+desacoplados do ponto medido, e um **reporter** (Prometheus, StatsD, console) decide como
+exportá-los. Trocar de backend é trocar o reporter — a lista de métricas não muda.
+:::
+
+## 📖 O módulo `Telemetry` que o Phoenix gera
+
+Quando você cria um projeto com `mix phx.new`, o gerador cria um arquivo
+`lib/meu_app_web/telemetry.ex`. Ele é um **`Supervisor`** que vive na árvore de supervisão da
+aplicação e tem duas responsabilidades: definir a lista de **métricas** (a função
+`metrics/0`) e ligar o **`:telemetry_poller`**, que periodicamente emite eventos sobre a VM
+(memória, processos, run queue).
+
+```elixir
+defmodule MeuAppWeb.Telemetry do
+  use Supervisor
+  import Telemetry.Metrics
+
+  def start_link(arg) do
+    Supervisor.start_link(__MODULE__, arg, name: __MODULE__)
+  end
+
+  @impl true
+  def init(_arg) do
+    children = [
+      # Emite [:vm, :memory], [:vm, :total_run_queue_lengths] etc. a cada 10s.
+      {:telemetry_poller, measurements: periodic_measurements(), period: 10_000}
+      # Em produção você adicionaria aqui o reporter, ex.:
+      # {TelemetryMetricsPrometheus, metrics: metrics()}
+    ]
+
+    Supervisor.init(children, strategy: :one_for_one)
+  end
+
+  # A "fonte da verdade" das métricas da aplicação.
+  def metrics do
+    [
+      # Métricas do Phoenix
+      summary("phoenix.endpoint.stop.duration", unit: {:native, :millisecond}),
+      summary("phoenix.router_dispatch.stop.duration",
+        tags: [:route],
+        unit: {:native, :millisecond}
+      ),
+
+      # Métricas do Ecto (queries)
+      summary("meu_app.repo.query.total_time", unit: {:native, :millisecond}),
+      summary("meu_app.repo.query.query_time", unit: {:native, :millisecond}),
+
+      # Métricas da VM
+      last_value("vm.memory.total", unit: {:byte, :megabyte}),
+      last_value("vm.total_run_queue_lengths.total")
+    ]
+  end
+
+  defp periodic_measurements do
+    [
+      # {Modulo, :funcao, [args]} — chamada periodicamente para emitir eventos.
+      # {MeuApp.Metricas, :emitir_pedidos_pendentes, []}
+    ]
+  end
+end
+```
+
+A função `metrics/0` é o **catálogo** das métricas da sua app. Em desenvolvimento ela
+alimenta o `LiveDashboard`; em produção, você passa essa mesma lista para um **reporter**
+(como o `TelemetryMetricsPrometheus`) que a expõe num endpoint `/metrics`. É exatamente esse
+o assunto da próxima lição.
+
+No `mix.exs`, as dependências envolvidas são:
+
+```elixir
+defp deps do
+  [
+    {:telemetry, "~> 1.3"},
+    {:telemetry_metrics, "~> 1.1"},
+    {:telemetry_poller, "~> 1.2"}
+    # {:telemetry_metrics_prometheus, "~> 1.1"} # na próxima lição
+  ]
+end
+```
+
+## 📖 Na prática: instrumentando uma função sua
+
+Junte as peças. Suponha uma função de negócio que processa um pedido e você quer **medir
+duração** e **contar** sucessos e falhas, tudo via telemetria.
+
+```elixir
+defmodule MeuApp.Pedidos do
+  def processar(pedido_id) do
+    :telemetry.span(
+      [:meu_app, :pedidos, :processar],
+      %{pedido_id: pedido_id},
+      fn ->
+        resultado = faz_o_trabalho(pedido_id)
+        {resultado, %{status: elem(resultado, 0)}}
+      end
+    )
+  end
+
+  defp faz_o_trabalho(_id), do: {:ok, %{itens: 3}}
+end
+```
+
+E, no catálogo de métricas, você declara o que extrair desses eventos:
+
+```elixir
+def metrics do
+  [
+    # Duração de cada processamento de pedido, em ms.
+    summary("meu_app.pedidos.processar.stop.duration",
+      unit: {:native, :millisecond}
+    ),
+    # Contagem de processamentos, fatiada por status (:ok / :error).
+    counter("meu_app.pedidos.processar.stop.duration", tags: [:status]),
+    # Contagem de exceções levantadas durante o processamento.
+    counter("meu_app.pedidos.processar.exception.duration")
+  ]
+end
+```
+
+Pronto: sem nenhum código de métrica dentro de `processar/1`, você ganhou duração, contagem
+por status e contagem de exceções — tudo derivado dos eventos que o `span` emite.
+
+## 🧪 Testando que o evento foi emitido
+
+Instrumentação não testada quebra **em silêncio**: você refatora a função, o nome do evento
+muda sem querer, e a métrica para de subir — ninguém percebe até faltar dado num plantão. A
+boa notícia é que testar telemetria com **ExUnit** (o que você viu no [módulo de
+Testes](/docs/testes)) é simples, e usa um truque elegante de processos.
+
+A ideia: no teste, você **anexa um _handler_** ao evento que está testando, e esse _handler_
+apenas **manda uma mensagem para o próprio processo de teste** (`self()`). Depois você chama a
+função instrumentada e usa `assert_receive` para confirmar que a mensagem chegou — ou seja,
+que o evento **foi emitido**, com os measurements e a metadata esperados.
+
+```elixir
+defmodule MeuApp.PedidosTest do
+  use ExUnit.Case, async: true
+
+  test "processar/1 emite o evento :stop com a duração" do
+    test_pid = self()
+    handler_id = "test-#{System.unique_integer()}"
+
+    # 1) Anexa um handler que reenvia o evento para o processo de teste.
+    :telemetry.attach(
+      handler_id,
+      [:meu_app, :pedidos, :processar, :stop],
+      fn evento, measurements, metadata, _config ->
+        send(test_pid, {:telemetry_evento, evento, measurements, metadata})
+      end,
+      nil
+    )
+
+    # 2) Garante que o handler é removido ao fim do teste (handlers são globais).
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    # 3) Dispara a função instrumentada.
+    MeuApp.Pedidos.processar(42)
+
+    # 4) Confirma que o evento chegou, com o measurement e a metadata esperados.
+    assert_receive {:telemetry_evento, [:meu_app, :pedidos, :processar, :stop], measurements,
+                    metadata}
+
+    assert is_integer(measurements.duration)
+    assert metadata.status == :ok
+  end
+end
+```
+
+Três pontos merecem atenção:
+
+- O `send(test_pid, ...)` funciona porque o _handler_ roda **no mesmo processo** que emitiu o
+  evento — e, num teste síncrono, esse é o próprio processo de teste. Por isso a mensagem cai
+  direto na caixa de entrada onde o `assert_receive` espera.
+- O `handler_id` precisa ser **único** (daí o `System.unique_integer()`): _handlers_ são um
+  registro **global**, e dois testes com o mesmo id colidiriam.
+- O `on_exit(fn -> :telemetry.detach(handler_id) end)` **limpa** o _handler_ ao fim do teste.
+  Sem isso, ele continuaria anexado e vazaria para os testes seguintes.
+
+:::tip
+A própria biblioteca `:telemetry` oferece o helper `:telemetry_test.attach_event_handlers/4`
+(do pacote `:telemetry`), que faz exatamente esse "anexar e reenviar para `self()`" com menos
+cerimônia — útil quando você testa **vários** eventos. O padrão manual acima, porém, mostra o
+que acontece por baixo e basta para a maioria dos casos.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Handler pesado no caminho quente.** O _handler_ roda **no mesmo processo** que emitiu o
+evento, **de forma síncrona**. Se o evento `[:phoenix, :endpoint, :stop]` é emitido a cada
+requisição e o seu _handler_ faz I/O lento — grava no banco, chama uma API, faz um log
+custoso — você acabou de **somar essa latência a toda requisição** e ainda serializou tudo.
+
+```elixir
+# RUIM: bloqueia o request inteiro a cada chamada
+def tratar([:phoenix, :endpoint, :stop], m, meta, _) do
+  Repo.insert!(%Metrica{rota: meta.conn.request_path, duracao: m.duration}) # I/O no caminho quente!
+end
+```
+
+A regra de ouro: _handlers_ devem ser **rápidos e não-bloqueantes** — apenas atualizar um
+contador em memória, mandar para um `GenServer`/buffer, ou incrementar uma métrica. Trabalho
+pesado vai para **outro processo** (uma `Task`, um worker, um job do Oban).
+:::
+
+Outros tropeços frequentes:
+
+- **Nome de evento divergente.** O evento que você escuta precisa bater **exatamente** com o
+  que é emitido — átomo por átomo. `[:phoenix, :endpoint, :stop]` não é
+  `[:phoenix, :endpoint, :end]`. Se o _handler_ "não dispara", quase sempre o nome está
+  errado. Confira na documentação da lib qual é o nome real.
+- **Confundir measurements com metadata.** `Telemetry.Metrics` agrega **números**
+  (measurements) e fatia por **contexto** (metadata via `tags`). Tentar fazer `summary` de
+  algo que está na metadata (e não é número) não vai funcionar.
+- **Esquecer a `unit:` na duração.** Durações vêm em **unidade nativa**. Sem
+  `unit: {:native, :millisecond}` você vai ver números enormes e sem sentido nos gráficos.
+- **Levantar exceção dentro do handler.** Se o seu _handler_ falhar, o `:telemetry` o
+  **desanexa** automaticamente (e loga um aviso) — e aí ele para de funcionar **silenciosamente**.
+  Trate erros dentro do _handler_.
+- **Achar que emitir evento é caro.** Não é. Sem _handlers_, `:telemetry.execute` é quase um
+  no-op. Pode instrumentar à vontade.
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Para os que envolvem `attach`, você pode testar num
+`iex -S mix` de um projeto Phoenix ou num `.exs` com a dep `:telemetry`.
+
+**1. 🟢** Escreva a chamada `:telemetry.execute/3` que emite o evento
+`[:meu_app, :email, :enviado]` com o measurement `duracao` igual a `150` e a metadata com o
+campo `provedor` igual a `"ses"`.
+
+**2. 🟢** Anexe um _handler_ com id `"log-email"` ao evento do exercício 1 que escreva no
+`Logger` a frase `"E-mail enviado via ses em 150ms"`, usando os dados recebidos.
+
+**3. 🟡** Você tem uma função `MeuApp.Relatorios.gerar/1`. Reescreva-a usando
+`:telemetry.span/3` com o prefixo `[:meu_app, :relatorios, :gerar]`, passando `relatorio_id`
+na metadata inicial e devolvendo o número de linhas geradas como metadata extra no `:stop`.
+
+**4. 🟡** Declare, com `Telemetry.Metrics`, duas métricas a partir do evento
+`[:meu_app, :relatorios, :gerar, :stop]`: (a) um `summary` da `duration` em milissegundos e
+(b) um `counter` do total de relatórios gerados.
+
+**5. 🔴** Explique por que o _handler_ abaixo é problemático e reescreva-o para não bloquear
+o caminho quente:
+
+```elixir
+def tratar([:phoenix, :endpoint, :stop], measurements, metadata, _config) do
+  HTTPoison.post!("https://metricas.exemplo.com", Jason.encode!(%{
+    rota: metadata.conn.request_path,
+    duracao: measurements.duration
+  }))
+end
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+:telemetry.execute(
+  [:meu_app, :email, :enviado],
+  %{duracao: 150},
+  %{provedor: "ses"}
+)
+```
+
+**2.**
+
+```elixir
+defmodule MeuApp.Telemetria do
+  require Logger
+
+  def log_email([:meu_app, :email, :enviado], measurements, metadata, _config) do
+    Logger.info("E-mail enviado via #{metadata.provedor} em #{measurements.duracao}ms")
+  end
+end
+
+:telemetry.attach(
+  "log-email",
+  [:meu_app, :email, :enviado],
+  &MeuApp.Telemetria.log_email/4,
+  nil
+)
+```
+
+Depois de anexar, emitir o evento do exercício 1 fará o _handler_ logar a frase.
+
+**3.**
+
+```elixir
+defmodule MeuApp.Relatorios do
+  def gerar(relatorio_id) do
+    :telemetry.span(
+      [:meu_app, :relatorios, :gerar],
+      %{relatorio_id: relatorio_id},
+      fn ->
+        linhas = monta_linhas(relatorio_id)
+        {linhas, %{total_linhas: length(linhas)}}
+      end
+    )
+  end
+
+  defp monta_linhas(_id), do: [%{a: 1}, %{a: 2}, %{a: 3}]
+end
+```
+
+O `span` emite `[:meu_app, :relatorios, :gerar, :start]` e
+`[:meu_app, :relatorios, :gerar, :stop]` com `:duration` já calculada, e a metadata do
+`:stop` inclui `total_linhas`.
+
+**4.**
+
+```elixir
+import Telemetry.Metrics
+
+[
+  summary("meu_app.relatorios.gerar.stop.duration",
+    unit: {:native, :millisecond}
+  ),
+  counter("meu_app.relatorios.gerar.stop.duration")
+]
+```
+
+O `counter` conta **ocorrências** do evento — não importa qual measurement você cita na
+string, ele apenas incrementa a cada `:stop`. O `summary` é quem usa de fato o measurement
+`:duration` para calcular média, máximo e percentis.
+
+**5.**
+
+O _handler_ faz uma chamada **HTTP síncrona** (`HTTPoison.post!`) dentro do evento
+`[:phoenix, :endpoint, :stop]`, que dispara **a cada requisição**. Como o _handler_ roda no
+mesmo processo da requisição, **toda requisição** passa a esperar por essa chamada de rede —
+somando latência (e risco de travar se o destino cair) a cada acesso. Além disso, se a
+chamada levantar exceção, o `:telemetry` desanexa o _handler_ e a coleta para em silêncio.
+
+Reescrita não-bloqueante: apenas **dispare** o trabalho num processo separado e retorne
+imediatamente.
+
+```elixir
+def tratar([:phoenix, :endpoint, :stop], measurements, metadata, _config) do
+  dados = %{
+    rota: metadata.conn.request_path,
+    duracao: measurements.duration
+  }
+
+  Task.Supervisor.start_child(MeuApp.TaskSupervisor, fn ->
+    HTTPoison.post!("https://metricas.exemplo.com", Jason.encode!(dados))
+  end)
+
+  :ok
+end
+```
+
+Melhor ainda, na prática real: não exporte métrica via HTTP por requisição. Use um
+**reporter** (Prometheus/StatsD) que **agrega em memória** e expõe os números de uma vez —
+exatamente o tema da próxima lição.
+
+</details>
+
+## 📎 Resumo
+
+- Um **evento** de telemetria tem **nome** (lista de átomos), **measurements** (números) e
+  **metadata** (contexto). O emissor não conhece o consumidor — é _publish/subscribe_.
+- **Emita** com `:telemetry.execute/3` e **meça duração** com `:telemetry.span/3`, que gera
+  eventos `:start`/`:stop`/`:exception` com a `duration` já calculada.
+- **Capture** anexando _handlers_ com `:telemetry.attach/4` (ou `attach_many/4`). _Handlers_
+  rodam **síncronos no caminho quente** — mantenha-os leves.
+- **Declare métricas** com `Telemetry.Metrics`: `counter`, `last_value`, `sum`, `summary` e
+  `distribution`, lendo measurements e fatiando por `tags` da metadata.
+- O módulo **`Telemetry`** gerado pelo Phoenix é um `Supervisor` que centraliza a função
+  `metrics/0` e liga o `:telemetry_poller` (métricas da VM).
+- **Teste** a emissão de eventos com ExUnit: anexe um _handler_ que faz `send(self(), ...)` e
+  confirme com `assert_receive` — não esqueça de `:telemetry.detach/1` no `on_exit`.
+- Phoenix, Ecto e Oban **já emitem** eventos — você só precisa escutar e agregar.
+
+## ➡️ Próximos passos
+
+Você já sabe **emitir** e **capturar** eventos e **declarar** métricas. Falta o último elo:
+expor essas métricas para um sistema externo coletar e desenhar gráficos. Na próxima lição
+vamos plugar um **reporter Prometheus** na sua função `metrics/0` e servir um endpoint
+`/metrics` pronto para o scraping.
+
+👉 [Métricas com Prometheus](./metricas-prometheus)

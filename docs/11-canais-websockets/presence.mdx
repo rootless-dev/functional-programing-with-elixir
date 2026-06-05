@@ -1,0 +1,479 @@
+---
+sidebar_position: 5
+title: "Presence"
+description: "Saber quem está online em tempo real, de forma distribuída e sem banco, com Phoenix.Presence."
+---
+
+# Presence
+
+Você já consegue difundir mensagens com PubSub e Channels. Falta uma pergunta que aparece
+em quase todo app de tempo real: **quem está online agora?** Quem está nesta sala de chat?
+Quantas pessoas estão vendo este documento? O `Phoenix.Presence` responde isso — e o faz de
+um jeito surpreendente: **distribuído**, automático e **sem tocar no banco de dados**.
+
+## 🎯 O que você vai aprender
+
+- O que é **presença** e por que mantê-la "na mão" (numa lista de sessões) é mais difícil do
+  que parece.
+- Como definir um módulo de presença com `use Phoenix.Presence`.
+- Como **rastrear** um cliente com `Presence.track/3` no `join` de um Channel.
+- Como obter o estado atual com `Presence.list/1` e reagir a mudanças com o evento
+  **`presence_diff`**.
+- Por que tudo isso funciona **entre vários nós** do cluster sem você configurar nada — graças
+  a um **CRDT**.
+
+:::note
+Os exemplos desta lição são **ilustrativos**: mostram a API e o fluxo corretos do Phoenix
+1.7+/1.8. Para vê-los rodando de verdade você precisa de um projeto Phoenix com um Channel já
+funcionando (vimos isso nas lições anteriores) e, no fim do módulo, o cliente JavaScript.
+:::
+
+## 📖 O problema: "quem está online?" é mais difícil do que parece
+
+Imagine uma sala de chat. Você quer mostrar, do lado da tela, a lista de pessoas conectadas
+àquela sala. A ideia ingênua: manter uma lista em algum lugar, **adicionar** quando alguém
+entra e **remover** quando alguém sai.
+
+Parece simples, mas desmonta rápido:
+
+- A pessoa **fechou a aba** sem avisar. Quem remove ela da lista? E se a internet caiu?
+- A mesma pessoa abre **três abas**. São três conexões, um único usuário — você quer contar
+  "Ana" uma vez ou três?
+- Seu app cresceu e agora roda em **três servidores**. A conexão da Ana está no nó A; a do
+  Bruno, no nó C. Como cada nó sabe quem está nos **outros**?
+- Um servidor **caiu**. Todas as presenças que viviam nele precisam sumir da lista — em todos
+  os outros nós, automaticamente.
+
+Resolver isso na mão, com um banco ou um Redis no meio, dá trabalho e ainda fica frágil. O
+`Phoenix.Presence` foi feito exatamente para esses casos: ele rastreia presença **por
+tópico**, lida com desconexões automaticamente (cada conexão é um processo monitorado pelo
+BEAM) e **sincroniza entre todos os nós** do cluster.
+
+:::tip[Vindo de POO]
+No mundo Spring/Rails, "quem está online" normalmente vira uma **tabela de sessões ativas**
+(ou chaves em um Redis) que você atualiza na conexão e na desconexão, com um _heartbeat_ e
+um _job_ de limpeza para varrer sessões mortas — e tudo isso fica **bem** mais complicado
+quando há várias instâncias por trás de um balanceador.
+
+O `Presence` inverte a lógica: não há tabela central nem _cron_ de limpeza. O estado vive na
+**memória** dos nós e se replica sozinho. Quando um processo de conexão morre (aba fechada,
+queda de rede, servidor que caiu), o BEAM avisa e a presença some — em **todos** os nós, sem
+você escrever uma linha de "remover da lista".
+:::
+
+## 📖 Como isso funciona sem banco: um CRDT
+
+A pergunta natural é: se não há um banco nem um servidor central guardando a lista, **como**
+três nós concordam sobre quem está online?
+
+A resposta é um **CRDT** (_Conflict-free Replicated Data Type_, "tipo de dado replicado sem
+conflito"). É uma estrutura de dados pensada para ser **replicada em vários lugares e mesclada
+sem conflito**, mesmo que as atualizações cheguem fora de ordem. Cada nó mantém sua visão da
+presença e, periodicamente, troca pequenas atualizações com os outros via PubSub. As regras
+de mesclagem garantem que todos **convergem** para o mesmo estado final — sem precisar de um
+"chefe" coordenando.
+
+Você **não** precisa entender os detalhes do CRDT para usar o `Presence`. O importante é a
+consequência prática: presença distribuída, tolerante a falhas e **sem infraestrutura
+extra** — é tudo BEAM e PubSub.
+
+## 📖 Setup: o PubSub e o módulo de presença
+
+O `Presence` usa o `Phoenix.PubSub` por baixo (é por ele que o estado é difundido entre os nós). Em um
+projeto gerado com `mix phx.new`, o PubSub já vem configurado na árvore de supervisão. Você
+verá algo assim em `lib/meu_app/application.ex`:
+
+```elixir
+defmodule MeuApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      MeuAppWeb.Telemetry,
+      MeuApp.Repo,
+      {Phoenix.PubSub, name: MeuApp.PubSub},
+      # ... outros filhos ...
+      MeuAppWeb.Endpoint
+    ]
+
+    opts = [strategy: :one_for_one, name: MeuApp.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Agora criamos o **módulo de presença**. Ele é curtíssimo: `use Phoenix.Presence` gera todas
+as funções (`track`, `list`, `untrack`, etc.) para nós. Crie
+`lib/meu_app_web/channels/presence.ex`:
+
+```elixir
+defmodule MeuAppWeb.Presence do
+  use Phoenix.Presence,
+    otp_app: :meu_app,
+    pubsub_server: MeuApp.PubSub
+end
+```
+
+E adicione esse módulo à árvore de supervisão, **logo após** o PubSub (a ordem importa: o
+PubSub precisa estar de pé antes da presença):
+
+```elixir
+children = [
+  MeuAppWeb.Telemetry,
+  MeuApp.Repo,
+  {Phoenix.PubSub, name: MeuApp.PubSub},
+  MeuAppWeb.Presence,
+  # ... outros filhos ...
+  MeuAppWeb.Endpoint
+]
+```
+
+:::note
+Substitua `MeuApp`/`MeuAppWeb` pelo nome real do seu projeto. Se você gerou o app com
+`mix phx.new sala`, os módulos serão `Sala` e `SalaWeb`, e o PubSub será `Sala.PubSub`.
+:::
+
+## 📖 `track`: registrando a presença no `join`
+
+A presença é rastreada **por conexão**. O lugar natural para começar a rastrear é o `join`
+do Channel: quando alguém entra no tópico, registramos sua presença ali.
+
+Há um detalhe importante de fluxo: dentro do `join`, o socket ainda não terminou de subir, então
+não chamamos `track` direto na função `join/3`. Em vez disso, devolvemos a conexão e nos
+**enviamos uma mensagem** (`send(self(), :after_join)`) para rastrear logo depois, já com o
+socket pronto, no `handle_info/2`.
+
+```elixir
+defmodule MeuAppWeb.SalaChannel do
+  use MeuAppWeb, :channel
+
+  alias MeuAppWeb.Presence
+
+  @impl true
+  def join("sala:" <> _id, _params, socket) do
+    # Agenda o rastreamento para logo após o join terminar.
+    send(self(), :after_join)
+    {:ok, socket}
+  end
+
+  @impl true
+  def handle_info(:after_join, socket) do
+    # Registra esta conexão na presença do tópico do socket.
+    # A identidade vem do :current_user que o connect/3 guardou.
+    user = socket.assigns.current_user
+
+    {:ok, _ref} =
+      Presence.track(socket, "user:#{user.id}", %{
+        nome: user.name,
+        online_em: System.system_time(:second)
+      })
+
+    # Envia o estado atual de presença só para quem acabou de entrar.
+    push(socket, "presence_state", Presence.list(socket))
+
+    {:noreply, socket}
+  end
+end
+```
+
+Vamos destrinchar o `Presence.track(socket, chave, metadados)`:
+
+- O **`socket`** carrega o tópico (`socket.topic`, algo como `"sala:lobby"`) e o processo que
+  será monitorado. Quando esse processo morre — aba fechada, queda de rede —, a presença é
+  removida sozinha.
+- A **chave** (`"user:#{user.id}"`, derivada de `socket.assigns.current_user.id`) identifica
+  **quem** está presente. Usar o **id do usuário** (e não o id do socket) é o que faz três abas
+  da mesma pessoa contarem como **um** usuário com três conexões, em vez de três usuários.
+- Os **metadados** (`%{...}`) são um mapa livre que você anexa: nome, avatar, "digitando...",
+  o que precisar exibir no front-end.
+
+:::tip[Vindo de POO]
+Repare que **não existe** um `untrack` espalhado pelo código para o caso de a pessoa cair. Em
+um sistema OO tradicional você precisaria de um `try/finally`, de um listener de "desconectou"
+ou de um _job_ de limpeza para sessões órfãs. Aqui, a presença está **amarrada ao ciclo de
+vida do processo** da conexão: o BEAM monitora o processo e, quando ele termina por **qualquer**
+motivo, a presença some. É o supervisor cuidando da limpeza por você.
+:::
+
+## 📖 `list`: o estado atual da presença
+
+`Presence.list(socket)` (ou `Presence.list("sala:lobby")` por tópico) devolve um mapa
+**agrupado pela chave**. Cada usuário vira uma entrada cujo valor traz uma lista de `metas` —
+uma entrada de metadados **por conexão** daquele usuário. É assim que a estrutura fica:
+
+```elixir
+%{
+  "user:1" => %{
+    metas: [
+      %{nome: "Ana", online_em: 1717512000, phx_ref: "F2c..."},
+      %{nome: "Ana", online_em: 1717512050, phx_ref: "G9d..."}
+    ]
+  },
+  "user:2" => %{
+    metas: [
+      %{nome: "Bruno", online_em: 1717512030, phx_ref: "H1e..."}
+    ]
+  }
+}
+```
+
+Leia com atenção: `"user:1"` (a Ana) tem **duas** `metas` — ela está conectada por **duas
+abas**. O `"user:2"` (o Bruno) tem uma só. Cada `phx_ref` é uma referência única que o
+Presence gera por conexão; você não precisa criá-la nem se preocupar com ela.
+
+Para a UI, o que importa geralmente é: **quantos usuários distintos** estão online (as
+chaves do mapa) e **o que mostrar** de cada um (qualquer `meta` serve para nome/avatar). No
+cliente, a biblioteca oficial do Phoenix oferece um helper `Presence.list` que transforma
+esse mapa em algo fácil de renderizar — veremos isso na próxima lição.
+
+## 📖 `presence_diff`: reagindo às mudanças
+
+Mandar o estado inteiro toda vez que **qualquer** coisa muda seria um desperdício. Por isso o
+Presence funciona em **dois tempos**:
+
+1. **Estado inicial** — quando você entra, recebe o panorama completo uma vez (foi o
+   `push(socket, "presence_state", ...)` que fizemos no `after_join`).
+2. **Diffs incrementais** — a partir daí, o Presence difunde automaticamente um evento
+   **`presence_diff`** sempre que alguém entra ou sai. O diff traz só **o que mudou**: um mapa
+   com `joins` (quem entrou) e `leaves` (quem saiu).
+
+O `presence_diff` é enviado para **todos** os clientes do tópico, **de graça** — você não
+precisa difundi-lo na mão. A forma dele é:
+
+```elixir
+%{
+  joins: %{
+    "user:3" => %{metas: [%{nome: "Clara", phx_ref: "K7m..."}]}
+  },
+  leaves: %{
+    "user:2" => %{metas: [%{nome: "Bruno", phx_ref: "H1e..."}]}
+  }
+}
+```
+
+No **servidor**, na maioria das vezes você nem trata o diff: ele vai direto para os clientes,
+que atualizam a UI. Mas, se quiser reagir no servidor (por exemplo, registrar um log quando
+alguém entra), você pode interceptar. Diferente de versões antigas, no Phoenix atual o módulo
+de presença já te dá um _callback_ `handle_metas/4` em vez de exigir `intercept`:
+
+```elixir
+defmodule MeuAppWeb.Presence do
+  use Phoenix.Presence,
+    otp_app: :meu_app,
+    pubsub_server: MeuApp.PubSub
+
+  # Chamado quando metas entram/saem de um tópico.
+  def handle_metas(topic, %{joins: joins, leaves: leaves}, _presences, state) do
+    for {user_id, _metas} <- joins do
+      require Logger
+      Logger.info("#{user_id} entrou em #{topic}")
+    end
+
+    for {user_id, _metas} <- leaves do
+      require Logger
+      Logger.info("#{user_id} saiu de #{topic}")
+    end
+
+    {:ok, state}
+  end
+end
+```
+
+Mas, repito: o caso **comum** é não escrever nada disso. O servidor só rastreia; **quem
+trata o diff é o cliente**. É lá, no JavaScript, que `presence_diff` vira "adicionar o avatar
+da Clara" e "remover o do Bruno" na tela.
+
+## 📖 Na prática: o passo a passo
+
+Juntando tudo, eis o roteiro para adicionar presença a um Channel que já existe:
+
+```bash
+# 1. (Se ainda não tiver um projeto) gere um app Phoenix com PubSub já configurado:
+mix phx.new sala
+cd sala
+mix deps.get
+
+# 2. (Se ainda não tiver) gere um socket e um channel:
+mix phx.gen.socket User
+mix phx.gen.channel Sala
+```
+
+Depois, no código:
+
+1. **Crie o módulo de presença** em `lib/sala_web/channels/presence.ex` com
+   `use Phoenix.Presence`.
+2. **Adicione-o à árvore de supervisão** logo após o `{Phoenix.PubSub, ...}` em
+   `application.ex`.
+3. **No `join` do Channel**, faça `send(self(), :after_join)` e devolva `{:ok, socket}`.
+4. **No `handle_info(:after_join, socket)`**, chame `Presence.track/3` e empurre o
+   `Presence.list/1` com `push(socket, "presence_state", ...)`.
+5. **No cliente**, escute `"presence_state"` e `"presence_diff"` e atualize a lista de online
+   (próxima lição).
+
+Reinicie o servidor com `mix phx.server`, abra a página em **duas abas** e veja a contagem
+mudar quando você fecha uma delas. Sem banco, sem _cron_, sem Redis.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Rastrear no lugar errado — usando o id do socket em vez do id do usuário.** Se você passar
+`socket.id` (único por conexão) como chave do `track`, a **mesma** pessoa com três abas vira
+**três** "usuários online". Quase sempre você quer agrupar por **usuário**: use o id que veio
+do `connect/3` (`socket.assigns.current_user.id`). As múltiplas conexões aparecem corretamente
+como múltiplas `metas` **dentro** daquela chave.
+:::
+
+Outros tropeços frequentes:
+
+- **Chamar `track` antes do socket estar pronto.** Rastrear direto dentro de `join/3` pode
+  falhar porque o socket ainda está subindo. Use o truque do `send(self(), :after_join)` e
+  rastreie no `handle_info/2`.
+
+- **Esquecer de tratar o `presence_diff` no cliente.** Se você só lê o `presence_state` uma
+  vez, a lista **congela**: ninguém aparece nem some depois. O estado inicial vem **uma vez**;
+  as atualizações chegam pelos **diffs**. Trate os dois.
+
+- **Esperar a estrutura errada de `list`.** O retorno é um mapa **agrupado por chave**, e cada
+  valor tem uma **lista de `metas`** (uma por conexão), não um único registro. Iterar como se
+  fosse "um usuário = um registro" ignora as conexões múltiplas e quebra a contagem.
+
+- **Achar que precisa de banco ou de difundir o diff na mão.** Não precisa. O Presence vive na
+  memória, sincroniza entre nós via PubSub e **já difunde** o `presence_diff` para o tópico
+  automaticamente.
+
+- **Não adicionar o módulo de presença à árvore de supervisão.** Sem isso, o processo do
+  Presence nunca sobe e qualquer `track`/`list` falha. Ele tem que estar entre os `children`,
+  depois do PubSub.
+
+- **Ler um assign que o `connect/3` nunca guardou.** Aqui o `track` usa
+  `socket.assigns.current_user` — que só existe porque, na lição de
+  [WebSockets e Sockets](./websockets-e-sockets), o `connect/3` fez
+  `assign(socket, :current_user, user)`. Se o seu `connect/3` guardou outra coisa (ex.: só
+  `:user_id`), ler `current_user` aqui estoura um `** (KeyError) key :current_user not found`.
+  Mantenha a identidade **coerente de ponta a ponta**: o que o Presence lê tem que ser o que o
+  `connect/3` guardou.
+
+## ✏️ Exercícios
+
+Pense em cada um **antes** de abrir a solução. Vários são conceituais — a ideia é firmar o
+modelo mental, já que rodar de verdade exige o projeto e o cliente.
+
+**1. 🟢** Defina o módulo `SalaWeb.Presence` para um projeto gerado com `mix phx.new sala`
+(PubSub `Sala.PubSub`). Mostre também a linha que você adicionaria na lista de `children` da
+árvore de supervisão.
+
+**2. 🟢** Em uma frase, explique por que usar `socket.assigns.current_user.id` como chave do
+`track` é melhor do que usar `socket.id` quando o mesmo usuário pode abrir várias abas.
+
+**3. 🟡** Complete o `handle_info(:after_join, socket)` de um `SalaChannel` para: (a) rastrear
+o usuário com a chave `"user:#{socket.assigns.current_user.id}"` e metadados
+`%{nome: socket.assigns.current_user.name}`; e (b) empurrar o estado atual de presença para
+quem acabou de entrar com o evento `"presence_state"`. (Lembre-se: o `connect/3` da lição de
+[WebSockets e Sockets](./websockets-e-sockets) guardou `:current_user`, então é dele que sai a
+identidade aqui.)
+
+**4. 🟡** Dado o retorno de `Presence.list/1` abaixo, responda: quantos **usuários distintos**
+estão online e quantas **conexões** existem no total?
+
+```elixir
+%{
+  "user:1" => %{metas: [%{nome: "Ana"}, %{nome: "Ana"}]},
+  "user:2" => %{metas: [%{nome: "Bruno"}]},
+  "user:3" => %{metas: [%{nome: "Clara"}, %{nome: "Clara"}, %{nome: "Clara"}]}
+}
+```
+
+**5. 🔴** Explique, com suas palavras, o que é um `presence_diff`, quais duas chaves ele traz
+e por que o Presence prefere enviar diffs em vez de mandar o estado completo a cada mudança.
+Em seguida, descreva o que o **cliente** deve fazer com cada uma dessas chaves.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+# lib/sala_web/channels/presence.ex
+defmodule SalaWeb.Presence do
+  use Phoenix.Presence,
+    otp_app: :sala,
+    pubsub_server: Sala.PubSub
+end
+```
+
+E na árvore de supervisão (`lib/sala/application.ex`), entre os `children` e **depois** do
+PubSub:
+
+```elixir
+children = [
+  # ...
+  {Phoenix.PubSub, name: Sala.PubSub},
+  SalaWeb.Presence,
+  # ...
+  SalaWeb.Endpoint
+]
+```
+
+**2.** Porque `socket.id` é único **por conexão**, então três abas virariam três "usuários"
+diferentes; já `socket.assigns.current_user.id` agrupa todas as conexões da mesma pessoa sob
+**uma** chave (com várias `metas`), contando-a como **um** usuário online.
+
+**3.**
+
+```elixir
+@impl true
+def handle_info(:after_join, socket) do
+  user = socket.assigns.current_user
+
+  {:ok, _ref} =
+    Presence.track(socket, "user:#{user.id}", %{
+      nome: user.name
+    })
+
+  push(socket, "presence_state", Presence.list(socket))
+
+  {:noreply, socket}
+end
+```
+
+**4.** Há **3 usuários distintos** (as três chaves: `"user:1"`, `"user:2"`, `"user:3"`) e
+**6 conexões** no total (2 metas da Ana + 1 do Bruno + 3 da Clara). Os usuários distintos são
+a contagem das **chaves**; as conexões são a soma do tamanho de cada lista de `metas`.
+
+**5.** Um `presence_diff` é o evento que o Presence difunde **automaticamente** sempre que a
+presença de um tópico muda. Ele traz duas chaves: **`joins`** (quem **entrou** desde o último
+estado) e **`leaves`** (quem **saiu**), cada uma como um mapa de chave para `metas`. O Presence
+prefere diffs porque mandar o **estado completo** a cada mudança seria caro e repetitivo —
+o diff carrega só **o delta**, o que mudou.
+
+No cliente, a regra é:
+- para cada entrada em **`joins`**, **adicionar/atualizar** aquele usuário na lista de online;
+- para cada entrada em **`leaves`**, **remover** aquele usuário (na prática, decrementar a
+  conexão; só some da tela quando a **última** meta daquele usuário sai).
+
+</details>
+
+## 📎 Resumo
+
+- **Presence** responde "quem está online?" por tópico, de forma **distribuída** e **sem
+  banco** — o estado vive na memória dos nós e se sincroniza sozinho via **PubSub**, com base
+  em um **CRDT**.
+- Você define o módulo com **`use Phoenix.Presence`** e o coloca na **árvore de supervisão**,
+  logo depois do PubSub.
+- **`Presence.track(socket, chave, metas)`** registra uma conexão; amarrada ao **processo**, a
+  presença some sozinha quando a conexão cai. Use o **id do usuário** como chave para agrupar
+  múltiplas abas em um único usuário.
+- **`Presence.list/1`** devolve um mapa **agrupado por chave**, com uma lista de **`metas`**
+  (uma por conexão) em cada valor.
+- O evento **`presence_diff`** (com **`joins`** e **`leaves`**) é difundido **automaticamente**
+  a cada mudança; o estado completo vem **uma vez** no `presence_state`. O **cliente** é quem
+  costuma tratar o diff e atualizar a UI.
+
+## ➡️ Próximos passos
+
+Montamos toda a presença no **servidor**: rastrear, listar e difundir diffs. Falta o outro
+lado da linha — escutar `presence_state` e `presence_diff` no navegador e transformar isso na
+**lista de online** que o usuário vê. É hora de descer ao **cliente JavaScript**.
+
+👉 [O cliente JavaScript](./cliente-js)

@@ -1,0 +1,514 @@
+---
+sidebar_position: 8
+title: "Subscriptions"
+description: "Atualizações em tempo real via GraphQL subscriptions sobre WebSocket, integradas ao Phoenix."
+---
+
+# Subscriptions
+
+Até agora o GraphQL foi sempre uma conversa de **pergunta e resposta**: o cliente manda uma
+`query` (leitura) ou uma `mutation` (escrita), o servidor responde **uma vez**, e a conexão
+acaba. Mas e quando o dado **muda sozinho** — outra pessoa criou uma tarefa, um pedido mudou
+de status, uma mensagem chegou — e você quer que a tela **reaja na hora**, sem ninguém
+apertar "atualizar"? Para isso existe o terceiro tipo de operação do GraphQL: a
+**subscription**. Nesta lição você vai entender como o cliente **assina** um evento e passa a
+**receber dados empurrados** pelo servidor em tempo real, por cima do mesmo **WebSocket** do
+Phoenix que você já viu em Channels.
+
+:::note
+Esta lição é **ilustrativa**: ela mostra a API e o fluxo corretos do Absinthe, mas para rodar
+de ponta a ponta você precisa do projeto Phoenix do módulo de pé, com schema, mutations e o
+socket configurados. Foque em entender **as peças** e como elas se encaixam.
+:::
+
+## 🎯 O que você vai aprender
+
+- O que é uma **subscription** e por que ela troca o modelo "pergunta-resposta" por **push**
+  em tempo real.
+- Como ligar o **`Absinthe.Phoenix.Socket`** ao endpoint do Phoenix, reaproveitando o
+  **WebSocket** e o **PubSub** que você já conhece de Channels.
+- Como declarar o bloco **`subscription`** no schema, com **`config`** (a chave do tópico) e
+  **`trigger`** (ligar a uma mutation que dispara a publicação).
+- Como publicar manualmente um evento com **`Absinthe.Subscription.publish/3`**.
+- Como o **cliente** assina uma subscription e recebe as atualizações.
+
+## 📖 O modelo muda: de "puxar" para "receber"
+
+Uma `query` e uma `mutation` seguem o ritmo do **request/response**: o cliente **puxa** o
+dado quando quer. Se a informação muda no servidor depois disso, o cliente **não fica
+sabendo** — a não ser que pergunte de novo. A gambiarra clássica para "tempo real" sobre esse
+modelo é o **polling**: o cliente repergunta a cada poucos segundos, na esperança de pegar
+novidades. É desperdício: a maioria das perguntas volta sem nada de novo.
+
+Uma **subscription** inverte a direção. O cliente **assina** um evento **uma vez** e mantém
+uma conexão **aberta**. A partir daí, é o **servidor** quem **empurra** (push) um payload
+toda vez que aquele evento acontece. Sem polling, sem reperguntar: o dado chega quando há
+dado novo.
+
+Para manter essa conexão aberta e bidirecional, o GraphQL sobre Phoenix usa um **WebSocket**
+— exatamente o transporte que sustenta os **Channels** do módulo anterior. E, por baixo, a
+distribuição dos eventos para todos os assinantes interessados é feita pelo **Phoenix
+PubSub**. Ou seja: subscriptions **não são uma tecnologia nova** que você precisa aprender do
+zero; são uma camada de GraphQL **montada sobre** o WebSocket e o PubSub que você já viu.
+
+:::tip[Vindo de POO]
+Se você já fez "tempo real" no mundo OO, conhece as opções: **Server-Sent Events (SSE)** —
+um fluxo HTTP unidirecional do servidor para o cliente — e **WebSockets** crus (via
+`@ServerEndpoint` no Java/JSR-356, `Socket.IO` no Node, ou `ActionCable` no Rails). Em todos
+eles **você** escreve o código que decide quem recebe o quê: mantém a lista de conexões,
+serializa a mensagem, faz o "broadcast".
+
+Uma **subscription** do GraphQL é uma camada **declarativa** por cima disso. Você não gerencia
+conexões na mão: declara **qual campo** pode ser assinado, **qual chave de tópico** agrupa os
+interessados (`config`) e **qual evento** dispara o envio (`trigger`). O Absinthe + Phoenix
+cuidam do WebSocket, do roteamento via PubSub e de **rodar o resolver** para entregar a cada
+assinante **exatamente os campos que ele pediu** — algo que o `ActionCable` ou um WebSocket
+cru não fazem, porque eles não conhecem o seu schema.
+:::
+
+## 📖 Passo 1 — Configurar o socket de subscriptions
+
+Subscriptions precisam de um **WebSocket** dedicado e do **PubSub** ligado ao Absinthe. São
+três ajustes. Comece garantindo as dependências no `mix.exs` (além do `absinthe` e
+`absinthe_plug` que já temos):
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    # ... deps do projeto ...
+    {:absinthe, "~> 1.7"},
+    {:absinthe_plug, "~> 1.5"},
+    {:absinthe_phoenix, "~> 2.0"}
+  ]
+end
+```
+
+```bash
+mix deps.get
+```
+
+O `absinthe_phoenix` é a peça que **conecta** o Absinthe ao mundo de WebSocket/PubSub do
+Phoenix. Em seguida, suba o **endpoint de subscriptions** dentro da árvore de supervisão da
+aplicação. No `application.ex`, adicione o `Absinthe.Subscription` **depois** do seu
+`Endpoint` (ele precisa do PubSub que o endpoint usa):
+
+```elixir
+# lib/minha_api/application.ex
+def start(_type, _args) do
+  children = [
+    MinhaApi.Repo,
+    {Phoenix.PubSub, name: MinhaApi.PubSub},
+    MinhaApiWeb.Endpoint,
+    # Liga o subsistema de subscriptions do Absinthe ao seu Endpoint:
+    {Absinthe.Subscription, MinhaApiWeb.Endpoint}
+  ]
+
+  opts = [strategy: :one_for_one, name: MinhaApi.Supervisor]
+  Supervisor.start_link(children, opts)
+end
+```
+
+Agora prepare o **`Endpoint`** para usar o Absinthe nos sockets. No `endpoint.ex`, marque o
+módulo com `use Absinthe.Phoenix.Endpoint` e declare o **socket** que o cliente vai usar para
+assinar:
+
+```elixir
+# lib/minha_api_web/endpoint.ex
+defmodule MinhaApiWeb.Endpoint do
+  use Phoenix.Endpoint, otp_app: :minha_api
+  use Absinthe.Phoenix.Endpoint
+
+  socket "/socket", MinhaApiWeb.UserSocket,
+    websocket: true,
+    longpoll: false
+
+  # ... plugs habituais (Plug.Static, Plug.Parsers, Router, etc.) ...
+end
+```
+
+Por fim, crie o **socket** em si. É um `Phoenix.Socket` comum, mas equipado com
+`Absinthe.Phoenix.Socket`, dizendo **qual schema** ele atende:
+
+```elixir
+# lib/minha_api_web/channels/user_socket.ex
+defmodule MinhaApiWeb.UserSocket do
+  use Phoenix.Socket
+  use Absinthe.Phoenix.Socket, schema: MinhaApiWeb.Schema
+
+  @impl true
+  def connect(_params, socket, _connect_info) do
+    {:ok, socket}
+  end
+
+  @impl true
+  def id(_socket), do: nil
+end
+```
+
+Repare como o **`schema:`** aparece **duas vezes** na configuração: aqui no socket e, no Passo
+1, no `Absinthe.Subscription`. Os dois precisam apontar para o **mesmo** módulo de schema —
+um descasamento aqui é uma fonte clássica de "assino e nunca recebo nada".
+
+## 📖 Passo 2 — Declarar o bloco `subscription` no schema
+
+Assim como o schema tem um bloco `query` (leituras) e um `mutation` (escritas), ele ganha
+agora um bloco **`subscription`** com os campos que o cliente pode **assinar**. Cada campo de
+subscription tem duas peças novas: **`config`** e **`trigger`**.
+
+Vamos usar o cenário do módulo: tarefas (`Task`) que aparecem para todos em tempo real.
+Primeiro, suponha que já temos o tipo `:task` e uma mutation `:create_task` (do que vimos em
+lições anteriores):
+
+```elixir
+# lib/minha_api_web/schema.ex
+defmodule MinhaApiWeb.Schema do
+  use Absinthe.Schema
+
+  object :task do
+    field :id, :id
+    field :title, :string
+    field :done, :boolean
+  end
+
+  query do
+    # ... campos de leitura ...
+  end
+
+  mutation do
+    @desc "Cria uma nova tarefa."
+    field :create_task, :task do
+      arg :title, non_null(:string)
+      resolve &MinhaApiWeb.Resolvers.Tasks.create_task/3
+    end
+  end
+
+  subscription do
+    @desc "Recebe cada nova tarefa assim que ela é criada."
+    field :task_created, :task do
+      # config: define a CHAVE do tópico que agrupa os assinantes.
+      config fn _args, _resolution ->
+        {:ok, topic: "tasks"}
+      end
+
+      # trigger: liga esta subscription à mutation que a dispara.
+      trigger :create_task, topic: fn _task ->
+        "tasks"
+      end
+    end
+  end
+end
+```
+
+Vale destrinchar **cada peça**, porque é aqui que mora a confusão:
+
+- O bloco **`subscription do ... end`** é o terceiro tipo raiz, irmão de `query` e `mutation`.
+  Cada `field` dentro dele é algo que o cliente pode **assinar** — e o tipo do campo
+  (`:task`) é a forma do dado que será **empurrado** a cada evento.
+
+- **`config`** define a **chave do tópico**. Pense no tópico como uma "sala": todos os
+  clientes que assinaram com o **mesmo** tópico formam um grupo, e o evento é entregue a esse
+  grupo. Aqui usamos um tópico fixo, `"tasks"` (todo mundo no mesmo grupo). Se você quisesse
+  uma subscription **por usuário** (ex.: "minhas notificações"), usaria os `args` para montar
+  um tópico dinâmico — algo como `{:ok, topic: "user:#{args.user_id}"}`. O `config` roda no
+  momento em que o cliente **assina**.
+
+- **`trigger`** liga a subscription a uma **mutation**. Ele diz: "toda vez que a mutation
+  `:create_task` rodar com sucesso, calcule o tópico a partir do resultado dela e **publique**
+  para os assinantes daquele tópico". A função recebe o **valor de retorno** do resolver da
+  mutation (aqui, a tarefa criada) e devolve **qual** tópico notificar. Como o `topic` do
+  `trigger` precisa **bater** com o `topic` do `config`, ambos retornam `"tasks"`.
+
+O fluxo completo fica assim: o cliente assina `task_created` (entra no grupo `"tasks"`) →
+alguém roda a mutation `create_task` → o `trigger` calcula o tópico `"tasks"` → o Absinthe
+executa o **resolver do campo de subscription** com a tarefa criada como dado raiz → o
+resultado é empurrado pelo WebSocket a **todos** os assinantes daquele tópico, cada um
+recebendo **só os campos que pediu**.
+
+:::note
+Por padrão, o dado que o resolver da subscription recebe é o **resultado da mutation** (a
+tarefa criada). Se você não declarar um `resolve` no campo de subscription, o Absinthe
+simplesmente **repassa** esse valor — o que costuma ser exatamente o que você quer.
+:::
+
+## 📖 Passo 3 — Publicar manualmente (sem trigger)
+
+Nem todo evento nasce de uma mutation. Às vezes o que dispara a atualização é um **processo
+de fundo**, um **job agendado**, uma mensagem vinda de **outro serviço** ou um GenServer. Para
+esses casos, o `trigger` (que está amarrado a uma mutation) não serve, e você publica **na
+mão** com `Absinthe.Subscription.publish/3`:
+
+```elixir
+# Em qualquer lugar do código (um GenServer, um worker, um contexto...):
+def notificar_nova_tarefa(task) do
+  Absinthe.Subscription.publish(
+    MinhaApiWeb.Endpoint,
+    task,                      # o dado que vai para o resolver da subscription
+    task_created: "tasks"      # campo_da_subscription: tópico
+  )
+end
+```
+
+Os três argumentos são:
+
+1. O **`Endpoint`** — o mesmo que você registrou no `Absinthe.Subscription` lá no
+   `application.ex`. É por ele que o evento será roteado via PubSub.
+2. O **dado** (`task`) que será entregue ao resolver do campo de subscription — equivalente ao
+   que o `trigger` repassaria automaticamente.
+3. Uma **lista** `campo: tópico` dizendo **qual** subscription publicar e em **qual** tópico.
+   Aqui, `task_created: "tasks"` — exatamente o campo e o tópico que o `config` definiu.
+
+Na prática, `trigger` e `publish/3` fazem a **mesma** publicação; o `trigger` é apenas o
+açúcar declarativo para o caso comum "mutation → evento", enquanto o `publish/3` te dá o
+controle manual para todos os outros casos. Você pode usar os dois no mesmo schema.
+
+:::tip[Vindo de POO]
+Esse `Absinthe.Subscription.publish/3` é o irmão GraphQL do `broadcast` que você viu em
+**Channels** (`MinhaApiWeb.Endpoint.broadcast("tasks", "new", payload)`) — e do
+`ActionCable.server.broadcast` no Rails ou de um `messagingTemplate.convertAndSend(...)` no
+Spring (STOMP/SockJS). A diferença é o **nível**: no Channel cru você decide o **evento** e o
+**payload** byte a byte; com a subscription você publica um **dado de domínio** (a `task`) e o
+Absinthe ainda **roda o seu schema** em cima dele para entregar a cada assinante a forma que
+**ele** pediu. É broadcast com a inteligência do GraphQL embutida.
+:::
+
+## 📖 Passo 4 — Como o cliente assina
+
+Do lado do cliente, uma subscription se **parece** com uma query, mas começa com a palavra
+`subscription`. Ela descreve **qual** campo assinar e **quais** campos do retorno trazer:
+
+```graphql
+subscription {
+  taskCreated {
+    id
+    title
+    done
+  }
+}
+```
+
+Toda vez que uma nova tarefa for criada (via mutation ou `publish/3`), o servidor empurra um
+payload com **exatamente** esses três campos:
+
+```json
+{
+  "data": {
+    "taskCreated": {
+      "id": "42",
+      "title": "Estudar subscriptions",
+      "done": false
+    }
+  }
+}
+```
+
+Para abrir e manter o WebSocket, o cliente JavaScript usa o socket do Phoenix junto com o
+`@absinthe/socket`. O esqueleto típico:
+
+```js
+import { Socket as PhoenixSocket } from "phoenix"
+import * as AbsintheSocket from "@absinthe/socket"
+
+// 1. Abre o WebSocket no mesmo caminho declarado no endpoint.ex ("/socket"):
+const phoenixSocket = new PhoenixSocket("ws://localhost:4000/socket")
+const absintheSocket = AbsintheSocket.create(phoenixSocket)
+
+// 2. Cria a notificação para a subscription desejada:
+const operation = `
+  subscription {
+    taskCreated {
+      id
+      title
+      done
+    }
+  }
+`
+const notifier = AbsintheSocket.send(absintheSocket, { operation })
+
+// 3. Observa: o callback de "result" roda A CADA evento empurrado.
+AbsintheSocket.observe(absintheSocket, notifier, {
+  onResult: ({ data }) => {
+    console.log("Nova tarefa:", data.taskCreated)
+  }
+})
+```
+
+O ponto central: depois do `observe`, **nada mais é puxado**. A função `onResult` é chamada
+sozinha, **toda vez** que o servidor publica no tópico que esse cliente assinou. É o push em
+ação.
+
+:::note
+No GraphiQL/Playground você também pode testar subscriptions: escreva a operação `subscription`
+e execute — a aba fica **aberta aguardando**, e cada evento aparece em tempo real conforme você
+roda a mutation `createTask` em **outra** aba. É a forma mais rápida de ver o fluxo funcionando
+sem escrever cliente nenhum.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Socket de subscription não configurado.** O sintoma é cruel: a query e a mutation funcionam
+normalmente (porque vão por HTTP, via `Absinthe.Plug`), mas a subscription **conecta e nunca
+recebe nada** — ou nem conecta. Quase sempre falta uma destas quatro peças:
+
+```elixir
+# 1. No application.ex — subir o subsistema de subscriptions:
+{Absinthe.Subscription, MinhaApiWeb.Endpoint}
+
+# 2. No endpoint.ex — marcar o endpoint e declarar o socket:
+use Absinthe.Phoenix.Endpoint
+socket "/socket", MinhaApiWeb.UserSocket, websocket: true
+
+# 3. No user_socket.ex — equipar o socket com o schema:
+use Absinthe.Phoenix.Socket, schema: MinhaApiWeb.Schema
+```
+
+Faltando qualquer uma, a subscription silenciosamente não entrega. Confira as **quatro** (as
+três acima mais o `{Phoenix.PubSub, ...}` na árvore de supervisão) antes de procurar bug em
+outro lugar.
+:::
+
+Outros tropeços frequentes:
+
+- **Tópico divergente entre `config` e `trigger`/`publish`.** Se o `config` registra o
+  assinante no tópico `"tasks"` mas o `trigger` (ou o `publish/3`) publica em `"task"` (ou
+  `"tasks:all"`, ou qualquer string diferente), o evento vai para um grupo **vazio** e ninguém
+  recebe. Os dois lados precisam produzir **exatamente** a mesma string de tópico. Esse é, de
+  longe, o erro mais comum depois do socket — e o mais difícil de notar, porque **nada
+  quebra**: simplesmente não chega.
+- **Schema diferente no socket e no `Absinthe.Subscription`.** Ambos têm de apontar para o
+  **mesmo** módulo de schema. Se um aponta para `MinhaApiWeb.Schema` e o outro para um schema
+  antigo/errado, a publicação não encontra o campo de subscription.
+- **Esquecer o `Phoenix.PubSub` na árvore de supervisão.** O `Absinthe.Subscription` distribui
+  os eventos **via PubSub**. Sem o PubSub rodando (ou com nome diferente do que o endpoint
+  espera), a publicação não tem por onde sair.
+- **`trigger` em algo que não é mutation.** O `trigger` só dispara a partir de **mutations**
+  do schema. Para eventos que nascem fora de uma mutation (jobs, GenServers, webhooks), use
+  `Absinthe.Subscription.publish/3` — o `trigger` não enxerga esses casos.
+
+## ✏️ Exercícios
+
+Estes exercícios são de **configuração e raciocínio** — você consolida o fluxo. Para os que
+pedem código, escreva o trecho assumindo o schema de tarefas desta lição.
+
+**1. 🟢** Em uma frase, explique a diferença entre uma `query` e uma `subscription` do ponto
+de vista de **quem inicia a entrega do dado** (quem "puxa" vs. quem "empurra").
+
+**2. 🟢** Liste as **quatro** peças de configuração necessárias para uma subscription funcionar
+(as do `application.ex`, do `endpoint.ex` e do `user_socket.ex`) e diga, em poucas palavras, o
+papel de cada uma.
+
+**3. 🟡** Escreva o bloco `subscription` para um campo `:task_updated`, do tipo `:task`, que
+usa um tópico **fixo** `"tasks"` e é disparado pela mutation `:update_task`.
+
+**4. 🟡** Um colega diz: "configurei tudo, a subscription conecta, mas **nunca** recebo as
+tarefas novas". O `config` registra o tópico `"tasks"` e o `trigger` publica no tópico
+`"task"`. Qual é o bug e como corrigir?
+
+**5. 🔴** Uma tarefa muda de status por um **job agendado** (não por uma mutation). Escreva a
+função em Elixir que **publica** o evento `:task_updated` para o tópico `"tasks"` usando
+`Absinthe.Subscription.publish/3`, e explique por que aqui **não** dá para usar `trigger`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Numa `query`, é o **cliente** quem inicia: ele **puxa** o dado pedindo uma resposta
+única (request/response). Numa `subscription`, depois de assinar uma vez, é o **servidor** quem
+inicia: ele **empurra** (push) um novo payload a cada evento, com a conexão WebSocket mantida
+aberta.
+
+**2.** As quatro peças:
+
+```elixir
+# 1. application.ex — sobe o subsistema de subscriptions (roteia via PubSub):
+{Absinthe.Subscription, MinhaApiWeb.Endpoint}
+
+# 2. endpoint.ex — habilita o Absinthe no endpoint:
+use Absinthe.Phoenix.Endpoint
+
+# 3. endpoint.ex — declara o WebSocket que o cliente vai usar:
+socket "/socket", MinhaApiWeb.UserSocket, websocket: true
+
+# 4. user_socket.ex — equipa o socket com o schema do Absinthe:
+use Absinthe.Phoenix.Socket, schema: MinhaApiWeb.Schema
+```
+
+A 1 liga o subsistema de eventos ao PubSub; a 2 ensina o endpoint a falar Absinthe; a 3 abre
+o canal WebSocket onde os clientes assinam; a 4 conecta esse socket ao seu schema (para o
+Absinthe saber quais campos podem ser assinados). Some a isso o `{Phoenix.PubSub, ...}` já
+presente na árvore de supervisão.
+
+**3.**
+
+```elixir
+subscription do
+  @desc "Recebe a tarefa atualizada sempre que ela muda."
+  field :task_updated, :task do
+    config fn _args, _resolution ->
+      {:ok, topic: "tasks"}
+    end
+
+    trigger :update_task, topic: fn _task ->
+      "tasks"
+    end
+  end
+end
+```
+
+**4.** O bug é **tópico divergente**: o `config` registra o assinante no grupo `"tasks"`, mas
+o `trigger` publica no grupo `"task"` (sem o `s`). Como são strings diferentes, o evento vai
+para um grupo onde **ninguém** está inscrito, e o assinante real (em `"tasks"`) nunca recebe —
+sem erro nenhum, o que torna o bug traiçoeiro. A correção é fazer os dois produzirem a **mesma**
+string: trocar o `trigger` para publicar em `"tasks"`.
+
+**5.**
+
+```elixir
+defmodule MinhaApi.Jobs.AtualizaTarefa do
+  def executar(task) do
+    # ... lógica que muda a tarefa ...
+
+    Absinthe.Subscription.publish(
+      MinhaApiWeb.Endpoint,
+      task,
+      task_updated: "tasks"
+    )
+  end
+end
+```
+
+Aqui não dá para usar `trigger` porque o `trigger` só dispara a partir de uma **mutation** do
+schema GraphQL. Como o evento nasce de um **job agendado** (código Elixir comum, fora do ciclo
+de uma mutation), a única forma de notificar os assinantes é **publicar na mão** com
+`Absinthe.Subscription.publish/3`, passando o `Endpoint`, o dado (`task`) e a dupla
+`campo: tópico` (`task_updated: "tasks"`).
+
+</details>
+
+## 📎 Resumo
+
+- Uma **subscription** é o terceiro tipo de operação do GraphQL: o cliente **assina** um
+  evento uma vez e o servidor **empurra** (push) novos dados em tempo real, em vez do
+  request/response de `query`/`mutation`.
+- Por baixo, subscriptions usam o **WebSocket** e o **PubSub** do Phoenix — a mesma base dos
+  **Channels** do módulo anterior, agora com a inteligência do schema GraphQL por cima.
+- A configuração tem **quatro** peças: `{Absinthe.Subscription, Endpoint}` na supervisão,
+  `use Absinthe.Phoenix.Endpoint` e o `socket "/socket", ...` no `endpoint.ex`, e
+  `use Absinthe.Phoenix.Socket, schema: ...` no socket. O `Phoenix.PubSub` precisa estar
+  rodando.
+- No schema, o bloco **`subscription`** declara os campos assináveis; **`config`** define a
+  **chave do tópico** (o grupo de assinantes) e **`trigger`** liga o campo a uma **mutation**
+  que dispara a publicação.
+- Para eventos que **não** vêm de uma mutation (jobs, GenServers, outros serviços), publique
+  manualmente com **`Absinthe.Subscription.publish/3`**.
+- Os erros clássicos são o **socket não configurado** (a subscription conecta e nunca entrega)
+  e o **tópico divergente** entre `config` e `trigger`/`publish` (o evento vai para um grupo
+  vazio).
+
+## ➡️ Próximos passos
+
+Você já tem todas as peças do Absinthe: schema, tipos, argumentos, resolvers, mutations e
+agora subscriptions em tempo real. Está na hora de **juntar tudo** numa API GraphQL completa,
+construindo o backend do TaskFlow do início ao fim.
+
+👉 [Mini-projeto: API GraphQL do TaskFlow](./mini-projeto)

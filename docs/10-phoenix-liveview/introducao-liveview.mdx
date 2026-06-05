@@ -1,0 +1,458 @@
+---
+sidebar_position: 2
+title: "Introdução ao LiveView"
+description: "O modelo do LiveView: render no servidor, conexão WebSocket e atualizações por diff."
+---
+
+# Introdução ao LiveView
+
+Na lição anterior vimos, em alto nível, **o que** o LiveView promete: interatividade em tempo
+real com o estado no servidor. Agora vamos descer um nível e entender **como** isso funciona por
+dentro — o que acontece da primeira requisição até o servidor empurrar uma mudança de tela — e
+escrever o nosso primeiro LiveView de verdade. Quando o modelo "clicar", a maior parte do que
+parece mágica vai virar óbvio.
+
+## 🎯 O que você vai aprender
+
+- O **modelo de execução** do LiveView: o primeiro render via HTTP, a conexão **WebSocket** e as
+  atualizações por **diff**.
+- O que é, na prática, um **módulo LiveView** — um módulo com `use SeuAppWeb, :live_view` que
+  implementa `mount/3` e `render/1`.
+- Como **criar** um LiveView (à mão ou com `mix phx.gen.live`) e **montar a rota** com
+  `live "/caminho", Modulo`.
+- As **vantagens** (sem API duplicada, sem JavaScript a mais, estado num lugar só) e os **limites**
+  (latência e dependência de conexão) do modelo.
+
+## 📖 O modelo em três tempos
+
+A coisa mais importante para entender o LiveView é que **uma mesma tela** passa por três fases.
+Guarde esta sequência; tudo o mais decorre dela.
+
+**1. Primeiro render — HTTP normal.** Quando o usuário acessa a URL, o servidor trata a
+requisição como qualquer página: ele executa o LiveView **uma vez**, gera o **HTML completo** e
+devolve por HTTP. Isso é ótimo por dois motivos: a tela aparece rápido (não há uma tela em branco
+esperando JavaScript baixar) e os buscadores recebem o conteúdo pronto — **bom para SEO**.
+
+**2. A conexão assume — WebSocket.** Junto com aquele HTML vem um pouco de JavaScript que **já vem
+pronto** com o Phoenix. Ele abre uma conexão **WebSocket** persistente de volta ao servidor. A
+partir daí, o LiveView roda **uma segunda vez** — agora "conectado" —, e aquela tela passa a ter
+um **processo** vivo no servidor guardando o seu estado.
+
+**3. Mudou o estado? Vai um diff.** Enquanto a conexão estiver aberta, toda interação (um clique,
+uma tecla, o envio de um formulário) vira um **evento** que viaja pela WebSocket até o processo.
+O servidor atualiza o estado, **re-renderiza** o template e compara com o que estava na tela.
+Em vez de mandar o HTML inteiro de novo, ele manda só o **diff** — exatamente os pedacinhos que
+mudaram. O JavaScript pronto aplica esse diff no DOM.
+
+```text
+Visita inicial          Depois da conexão
+─────────────           ─────────────────
+Browser  ──HTTP──►       Browser  ◄══WebSocket══►  Processo LiveView
+         ◄─HTML──                  evento ──►       (guarda o estado)
+ (HTML completo,                   ◄── diff         re-render + diff
+  bom p/ SEO)                  (só o que mudou)
+```
+
+Por que mandar **diff** em vez do HTML inteiro? Porque é minúsculo. Trocar um contador de `41`
+para `42` viaja como "o pedaço X agora é 42", não como a página toda. É isso que dá a sensação de
+SPA — atualização cirúrgica, sem recarregar — sem você escrever o código que faz a atualização.
+
+:::tip[Vindo de POO]
+Se você usou **React/Angular/Vue** numa SPA, o modelo mental é o oposto em um ponto decisivo:
+**onde o estado e a lógica vivem**. Numa SPA, o estado mora no **navegador** (em hooks, signals,
+stores) e o componente roda no cliente; o servidor é só uma API que devolve JSON. No LiveView,
+o "componente" roda no **servidor**, em Elixir, e o navegador é uma camada fina que apenas aplica
+diffs. Você não escreve `useState`, nem `fetch`, nem reduxes para sincronizar dois lados — há um
+lado só.
+
+O parente mais próximo é o **Blazor Server** (.NET): também mantém o estado da tela no servidor e
+manda diffs por uma conexão persistente. A diferença é o substrato. O Blazor Server usa uma thread
+do servidor por circuito; o LiveView usa um **processo do BEAM** por tela — leve, isolado e
+barato, o mesmo modelo de concorrência que você viu em OTP. Por isso um servidor LiveView segura
+milhares de telas conectadas sem suar.
+:::
+
+## 📖 Anatomia de um LiveView
+
+Um LiveView é, no fundo, **um módulo** que diz "eu sou um live_view" e implementa dois callbacks:
+`mount/3` (prepara o estado inicial) e `render/1` (descreve o HTML a partir desse estado). Veja o
+menor LiveView útil possível — um contador:
+
+```elixir
+defmodule MeuAppWeb.ContadorLive do
+  use MeuAppWeb, :live_view
+
+  # mount/3 roda no início (uma vez no HTTP, outra ao conectar).
+  # Aqui preparamos o estado inicial em `socket`.
+  def mount(_params, _session, socket) do
+    {:ok, assign(socket, contador: 0)}
+  end
+
+  # render/1 recebe os assigns e devolve o HTML (template HEEx).
+  def render(assigns) do
+    ~H"""
+    <div>
+      <h1>Contador: {@contador}</h1>
+      <button phx-click="incrementar">+1</button>
+    </div>
+    """
+  end
+
+  # handle_event/3 trata os eventos que chegam pela WebSocket.
+  def handle_event("incrementar", _params, socket) do
+    {:noreply, update(socket, :contador, &(&1 + 1))}
+  end
+end
+```
+
+Vamos dissecar as peças:
+
+- **`use MeuAppWeb, :live_view`** injeta tudo que faz o módulo ser um LiveView — os comportamentos,
+  os imports dos _core components_, o `~H`, as rotas verificadas (`~p`). É a "porta de entrada" do
+  módulo no mundo Phoenix.
+- **`mount/3`** é onde o estado nasce. O terceiro argumento, `socket`, é a estrutura que carrega o
+  estado da tela; nós o devolvemos com os **assigns** preenchidos (`contador: 0`). Repare no
+  retorno `{:ok, socket}` — o mesmo estilo de tupla com tag que você já conhece.
+- **`render/1`** recebe os `assigns` e devolve um template **HEEx** (o sigil `~H`). Dentro do
+  template, `{@contador}` injeta o valor do assign `:contador`. É só essa expressão que o LiveView
+  precisa recalcular quando o contador muda — daí o diff ser tão pequeno.
+- **`phx-click="incrementar"`** liga o clique do botão a um evento de nome `"incrementar"`, que cai
+  no **`handle_event/3`** correspondente. Lá atualizamos o assign e devolvemos `{:noreply, socket}`;
+  o LiveView re-renderiza e manda o diff sozinho.
+
+:::note
+O detalhe `{@contador}` (chaves) é a sintaxe atual do HEEx no Phoenix 1.7+/1.8 para interpolar uma
+expressão dentro do HTML. Você ainda verá `<%= ... %>` em código mais antigo, mas a forma com chaves
+é a recomendada hoje para valores em atributos e no corpo das tags. Veremos `handle_event/3` em
+detalhe na lição de **Eventos**; aqui ele aparece só para o contador ter graça.
+:::
+
+### O `socket` é o "self" da tela
+
+Se você procura uma analogia de POO: o `socket` é o mais perto que o LiveView tem de um objeto com
+estado. Os **assigns** são os "campos"; `mount/3` é o "construtor"; os `handle_*` são os "métodos"
+que recebem mensagens e mutam o estado. A diferença é que nada aqui é mutação no lugar — cada
+callback **recebe** o socket e **devolve** uma versão nova. Estado imutável, fluindo entre funções:
+exatamente o que você aprendeu no resto do curso, agora desenhando uma tela.
+
+## 📖 Montando a rota
+
+Um LiveView só vira uma página quando você o **liga a uma URL** no `router.ex`. Para isso existe a
+macro `live/2`, usada dentro de um `scope` com `:browser` no pipeline:
+
+```elixir
+# lib/meu_app_web/router.ex
+scope "/", MeuAppWeb do
+  pipe_through :browser
+
+  get "/", PageController, :home
+
+  # Liga a URL "/contador" ao nosso LiveView.
+  live "/contador", ContadorLive
+end
+```
+
+A diferença para uma rota comum: em vez de `get "/contador", ContadorController, :index`, usamos
+`live "/contador", ContadorLive`. A macro `live/2` cuida de servir o primeiro HTML por HTTP **e** de
+estabelecer a conexão WebSocket depois — você não configura nada disso à mão.
+
+Com a rota no lugar, suba o servidor e acesse a página:
+
+```bash
+mix phx.server
+# Visite http://localhost:4000/contador e clique no botão +1.
+```
+
+## 📖 Criando um LiveView: à mão ou com o gerador
+
+### À mão
+
+Para algo pequeno (como o contador), criar o arquivo manualmente é o suficiente: basta um módulo
+com `mount/3` e `render/1`, e a linha `live "/...", Modulo` no router. Coloque o arquivo em
+`lib/meu_app_web/live/contador_live.ex` e pronto.
+
+### Com `mix phx.gen.live`
+
+Para um CRUD de verdade (listar, criar, editar, apagar uma entidade), o Phoenix tem um gerador que
+escreve o LiveView, o contexto, o schema do Ecto, a _migration_ e os templates de uma vez:
+
+```bash
+# Gera o contexto "Catalogo", o schema "Produto" e os LiveViews de CRUD.
+mix phx.gen.live Catalogo Produto produtos nome:string preco:decimal
+
+# O gerador imprime, ao final, as rotas que você deve copiar para o router.
+# Em geral, algo como:
+#
+#   live "/produtos", ProdutoLive.Index, :index
+#   live "/produtos/new", ProdutoLive.Index, :new
+#   live "/produtos/:id/edit", ProdutoLive.Index, :edit
+#   live "/produtos/:id", ProdutoLive.Show, :show
+#   live "/produtos/:id/show/edit", ProdutoLive.Show, :edit
+
+# Crie/atualize as tabelas no banco a partir da migration gerada.
+mix ecto.migrate
+```
+
+O gerador já usa as convenções atuais — `<.form>`, `<.input>`, `to_form/1`, _streams_ para listas —
+e é uma ótima fonte de exemplos de código idiomático. Para um projeto novo do zero, o caminho
+completo é:
+
+```bash
+mix phx.new meu_app          # cria o projeto Phoenix (com Postgres por padrão)
+cd meu_app
+mix ecto.create              # cria o banco
+mix phx.gen.live ...         # gera o CRUD (opcional)
+mix phx.server               # sobe o servidor
+```
+
+:::note
+O `mix phx.gen.live` espera um projeto Phoenix completo (com Ecto e Postgres configurados). Se você
+gerou o projeto com `--no-ecto`, use `mix phx.gen.live` apenas como referência ou crie os LiveViews
+à mão — sem o Ecto, o gerador de schema não faz sentido.
+:::
+
+## 📖 Vantagens e limites — com os olhos abertos
+
+O LiveView é poderoso, mas não é mágica grátis. Vale entender os dois lados antes de sair usando.
+
+**Vantagens:**
+
+- **Sem API nem JavaScript duplicados.** Você não desenha uma API REST/GraphQL só para a tela
+  conversar com o servidor, nem mantém um cliente JS espelhando o estado. Menos código, menos peças
+  para sincronizar.
+- **Uma fonte da verdade.** O estado mora num lugar só — o processo no servidor. Acabou a dúvida de
+  "qual lado está certo" quando cliente e servidor divergem.
+- **Tempo real natural.** Como o servidor já mantém a conexão viva, empurrar atualizações (chegou um
+  pedido, mudou um preço) é o caminho normal, não um recurso bolt-on.
+
+**Limites:**
+
+- **Latência importa.** Cada interação faz uma ida e volta até o servidor. Em rede boa, isso é
+  imperceptível; em conexões ruins ou usuários geograficamente distantes, o clique pode "demorar".
+  Para microinterações puramente visuais (abrir um menu, animar), ainda se usa um pouco de JavaScript
+  no cliente — os _hooks_ — em vez de pagar a viagem.
+- **Depende da conexão.** Se a WebSocket cai, a tela fica temporariamente "morta" até reconectar
+  (o LiveView reconecta sozinho e remonta o estado, mas há um instante de espera). Aplicações que
+  precisam funcionar **offline** não são o caso de uso ideal.
+- **Estado ocupa memória no servidor.** Cada tela conectada é um processo guardando assigns. São
+  processos baratos, mas, com milhões de conexões e estados grandes, isso entra na conta de
+  capacidade. (O LiveView tem ferramentas para enxugar isso, como `temporary_assigns` e _streams_,
+  que veremos adiante.)
+
+A regra prática: para a **enorme** maioria das telas (CRUDs, formulários, painéis, filtros), as
+vantagens dominam. Para casos de altíssima latência ou offline-first, pese os limites.
+
+## 📖 Na prática
+
+Vamos colocar o contador no ar em um projeto Phoenix novo. Siga os passos no terminal.
+
+```bash
+# 1. Crie um projeto Phoenix (precisa do Elixir e do Postgres instalados).
+mix phx.new contador_app
+cd contador_app
+mix ecto.create
+```
+
+```elixir
+# 2. Crie o arquivo lib/contador_app_web/live/contador_live.ex
+defmodule ContadorAppWeb.ContadorLive do
+  use ContadorAppWeb, :live_view
+
+  def mount(_params, _session, socket) do
+    {:ok, assign(socket, contador: 0)}
+  end
+
+  def render(assigns) do
+    ~H"""
+    <div class="mx-auto max-w-sm text-center mt-10">
+      <h1 class="text-2xl font-bold">Contador: {@contador}</h1>
+      <button phx-click="incrementar" class="mt-4 rounded bg-zinc-900 px-4 py-2 text-white">
+        +1
+      </button>
+    </div>
+    """
+  end
+
+  def handle_event("incrementar", _params, socket) do
+    {:noreply, update(socket, :contador, &(&1 + 1))}
+  end
+end
+```
+
+```elixir
+# 3. No lib/contador_app_web/router.ex, dentro do scope "/" com pipe_through :browser:
+live "/contador", ContadorLive
+```
+
+```bash
+# 4. Suba o servidor e abra a página.
+mix phx.server
+# Acesse http://localhost:4000/contador e clique no +1.
+```
+
+Abra o **inspetor de rede** do navegador e clique no botão algumas vezes. Você verá que **não há
+requisições HTTP** a cada clique: tudo trafega pela conexão WebSocket já aberta, e os frames que
+voltam são minúsculos — o diff do contador, não a página. Esse é o modelo inteiro funcionando
+diante de você.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Usar `get` em vez de `live` na rota.** Se você escrever `get "/contador", ContadorLive` o
+Phoenix vai tratar o módulo como um _controller_ comum e nada vai conectar via WebSocket. Para um
+LiveView, a rota **precisa** ser `live "/contador", ContadorLive`, dentro de um `scope` que passe
+pelo `pipe_through :browser`.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `use SeuAppWeb, :live_view`.** Sem essa linha, o módulo não é um LiveView: `~H`,
+  `assign/2` e os _core components_ não existem ali, e você verá erros de função indefinida ou de
+  callback faltando.
+- **Achar que o `mount` roda uma vez só.** Ele roda **duas**: na requisição HTTP inicial e de novo
+  quando a WebSocket conecta. Por isso `mount/3` deve ser barato e idempotente — não dispare efeitos
+  caros sem checar `connected?(socket)` (assunto da próxima lição).
+- **Mexer no estado por fora do socket.** O estado da tela mora **nos assigns do socket**, não em
+  variáveis de módulo nem em `Process` global. Toda mudança passa por `assign/2` ou `update/3` e é
+  devolvida no socket — esquecer de devolver o socket atualizado é não ver a tela mudar.
+- **Tentar usar `Phoenix.View` ou helpers antigos.** No Phoenix 1.7+/1.8 o render é com `~H` e
+  _function components_, e as URLs com o sigil `~p` (rotas verificadas). Tutoriais antigos usam
+  `Phoenix.View`, `render "x.html"` e `Routes.x_path(...)` — não siga esses; estão depreciados.
+
+## ✏️ Exercícios
+
+Para os exercícios você precisa de um projeto Phoenix rodando (`mix phx.new` + `mix phx.server`).
+Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Em uma frase para cada, descreva o que acontece em cada uma das **três fases** de um
+LiveView (primeiro render, conexão, mudança de estado). Diga, em cada fase, **o que** trafega entre
+navegador e servidor.
+
+**2. 🟢** Crie um LiveView `SaudacaoLive` que, no `mount/3`, defina um assign `:nome` com o valor
+`"mundo"` e renderize um `<h1>` dizendo `Olá, mundo!`. Monte-o na rota `/saudacao` e descreva a linha
+que você adicionou ao router.
+
+**3. 🟡** Partindo do `ContadorLive` desta lição, adicione um **segundo** botão `-1` que dispara o
+evento `"decrementar"` e diminui o contador em 1. Mostre o template e o `handle_event/3` novos.
+
+**4. 🟡** Você precisa montar um CRUD de "tarefas" com os campos `titulo` (string) e `concluida`
+(boolean). Escreva o comando `mix phx.gen.live` que gera esse CRUD num contexto chamado `Agenda`,
+com schema `Tarefa` e tabela `tarefas`. Qual comando você roda **depois** dele para criar a tabela
+no banco?
+
+**5. 🔴** Um colega que veio de React diz: "vou guardar o estado do contador no `localStorage` do
+navegador para não perder ao recarregar". Explique, em poucas linhas, **onde** o estado de um
+LiveView realmente vive, **por que** a abordagem do colega mistura dois modelos diferentes, e o que
+acontece com o estado quando a WebSocket cai e reconecta.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+- **Primeiro render (HTTP):** o servidor executa o LiveView uma vez e devolve o **HTML completo**
+  da tela por HTTP. Trafega: uma requisição HTTP e o HTML pronto (bom para SEO).
+- **Conexão (WebSocket):** o JavaScript que veio com a página abre uma **WebSocket** persistente;
+  o LiveView roda de novo, agora conectado, e passa a ser um **processo** com estado. Trafega: o
+  handshake da WebSocket e o estado inicial.
+- **Mudança de estado:** uma interação vira um **evento** que sobe pela WebSocket; o servidor
+  atualiza o estado, re-renderiza e manda de volta apenas o **diff**. Trafega: o evento (subindo) e
+  o diff (descendo).
+
+**2.**
+
+```elixir
+defmodule MeuAppWeb.SaudacaoLive do
+  use MeuAppWeb, :live_view
+
+  def mount(_params, _session, socket) do
+    {:ok, assign(socket, nome: "mundo")}
+  end
+
+  def render(assigns) do
+    ~H"""
+    <h1>Olá, {@nome}!</h1>
+    """
+  end
+end
+```
+
+No `router.ex`, dentro do `scope "/"` com `pipe_through :browser`, adicione:
+
+```elixir
+live "/saudacao", SaudacaoLive
+```
+
+**3.**
+
+```elixir
+def render(assigns) do
+  ~H"""
+  <div>
+    <h1>Contador: {@contador}</h1>
+    <button phx-click="incrementar">+1</button>
+    <button phx-click="decrementar">-1</button>
+  </div>
+  """
+end
+
+def handle_event("decrementar", _params, socket) do
+  {:noreply, update(socket, :contador, &(&1 - 1))}
+end
+```
+
+O `handle_event("incrementar", ...)` continua existindo; apenas adicionamos a cláusula para o novo
+evento. Cada botão dispara um evento de nome diferente, e cada nome cai na sua cláusula.
+
+**4.**
+
+```bash
+# Gera o CRUD de tarefas no contexto Agenda.
+mix phx.gen.live Agenda Tarefa tarefas titulo:string concluida:boolean
+
+# Depois de copiar as rotas impressas para o router, crie a tabela no banco:
+mix ecto.migrate
+```
+
+A ordem é: rodar o gerador, copiar as rotas `live "/tarefas", ...` que ele imprime para o `router.ex`,
+e então `mix ecto.migrate` para aplicar a _migration_ que ele criou.
+
+**5.**
+
+O estado de um LiveView vive **no servidor**, dentro do **processo** daquela tela — nos **assigns
+do socket**. Não vive no navegador. A ideia do colega mistura dois modelos: no React (SPA) o estado
+é do cliente, então faz sentido persistir no `localStorage`; no LiveView o cliente é uma camada fina
+que só aplica diffs, e o `localStorage` ficaria **fora** da fonte da verdade, podendo divergir do
+servidor.
+
+Quando a WebSocket cai, o processo do LiveView termina e o estado em memória é perdido. Ao
+reconectar, o LiveView **remonta** chamando `mount/3` de novo — ou seja, o estado volta ao que o
+`mount` definir (no contador, `0`). Para sobreviver a recargas/reconexões, a fonte da verdade deve
+ser algo durável (o banco, a sessão, parâmetros da URL) que o `mount/3` use para reconstruir o
+estado — não o `localStorage` do navegador.
+
+</details>
+
+## 📎 Resumo
+
+- Um LiveView passa por **três fases**: primeiro render por **HTTP** (HTML completo, bom para SEO),
+  uma conexão **WebSocket** que assume, e depois **eventos** subindo e **diffs** descendo.
+- Mandar **diff** em vez de HTML inteiro é o que dá a sensação de SPA — atualização cirúrgica — sem
+  você escrever o JavaScript que faz a atualização.
+- Um LiveView é **um módulo** com `use SeuAppWeb, :live_view` que implementa `mount/3` (estado
+  inicial) e `render/1` (template **HEEx** com `~H`); o `socket` carrega o estado nos **assigns**.
+- A rota é `live "/caminho", Modulo` dentro do `scope` com `pipe_through :browser`. Crie o LiveView
+  **à mão** (telas simples) ou com **`mix phx.gen.live`** (CRUD completo).
+- **Vantagens:** sem API/JS duplicados, uma fonte da verdade, tempo real natural. **Limites:**
+  latência por ida e volta, dependência da conexão e estado ocupando memória no servidor.
+- Vindo de **SPAs**, a virada de chave é: o estado e a lógica ficam no **servidor**, em **Elixir** —
+  cada tela é um **processo** leve do BEAM, como você viu em OTP.
+
+## ➡️ Próximos passos
+
+Já temos uma tela no ar e sabemos que o estado mora nos **assigns** do socket. A próxima lição abre
+essa caixa: o **ciclo de vida** completo (do `mount` à re-renderização), como `connected?/1`
+distingue o render HTTP da conexão WebSocket, e como exatamente as mudanças nos assigns viram os
+diffs que vimos aqui.
+
+👉 [Ciclo de vida e assigns](./ciclo-de-vida-assigns)

@@ -1,0 +1,602 @@
+---
+sidebar_position: 7
+title: "Mini-projeto: TaskFlow pronto para produção"
+description: "Prepare o TaskFlow para deploy: release, runtime config, Dockerfile e comando de migrations."
+---
+
+# Mini-projeto: TaskFlow pronto para produção
+
+Chegou a hora de juntar tudo o que vimos neste módulo em um único projeto. Vamos pegar o
+**TaskFlow** — a aplicação Phoenix que você vem construindo — e deixá-la **pronta para
+produção**: empacotada num release, configurada por variáveis de ambiente, dentro de uma
+imagem Docker enxuta, com as migrations rodando sozinhas no deploy. Ao final, você terá um
+contêiner que sobe em qualquer servidor com um `docker run`.
+
+Diferente das outras lições, esta é um **passo a passo de mãos na massa**. Cada peça já foi
+explicada em separado nas lições anteriores; aqui o objetivo é **costurar todas elas** na
+ordem em que aparecem na vida real.
+
+## 🎯 O que você vai aprender
+
+- Como **gerar** os arquivos de release do Phoenix com `mix phx.gen.release`.
+- Como escrever um **`config/runtime.exs`** que lê `SECRET_KEY_BASE`, `DATABASE_URL`, `PHX_HOST` e `PORT` do ambiente.
+- Como montar um **`Dockerfile` multi-estágio** que compila o release e gera uma imagem mínima.
+- Como criar o **módulo `Release`** com `migrate/0` para aplicar as migrations no deploy, sem `mix`.
+- Como **buildar a imagem** e **subir o contêiner** passando as variáveis de ambiente certas.
+
+:::note
+Esta lição **requer o projeto**: você roda os comandos dentro do diretório do TaskFlow. Os
+trechos de código estão completos e corretos para Phoenix 1.7+/1.8 e Elixir 1.19 — mas para
+executá-los você precisa de um Postgres acessível e do Docker instalado. Onde a infra for
+necessária, deixamos claro.
+:::
+
+## 📖 O alvo: do `mix phx.server` ao contêiner
+
+Hoje, para rodar o TaskFlow, você faz `mix phx.server` na sua máquina. Isso depende de ter
+Elixir, Erlang, as dependências baixadas e o banco configurado no `dev.exs`. **Nada disso**
+existe num servidor de produção limpo. Nosso plano é eliminar essas dependências, uma a uma:
+
+1. **Release** — empacota o código já compilado **junto com a BEAM**, então o servidor não precisa de Elixir nem Erlang instalados.
+2. **`runtime.exs`** — tira os segredos do código e os lê do **ambiente**, no arranque.
+3. **Dockerfile** — descreve, de forma reproduzível, como construir a imagem que carrega esse release.
+4. **Módulo `Release`** — aplica as migrations chamando o Ecto direto, **sem o `mix`** (que nem está na imagem final).
+
+Vamos seguir essa ordem.
+
+## 📖 Passo 1 — Gerar os arquivos de release
+
+O Phoenix tem um gerador que cria, de uma vez, tudo o que falta para um deploy: o módulo de
+release, um `Dockerfile`, um `.dockerignore` e os scripts de entrada. Rode na raiz do projeto:
+
+```bash
+mix phx.gen.release
+```
+
+A saída lista os arquivos criados, algo como:
+
+```bash
+* creating rel/overlays/bin/server
+* creating rel/overlays/bin/server.bat
+* creating rel/overlays/bin/migrate
+* creating rel/overlays/bin/migrate.bat
+* creating lib/task_flow/release.ex
+```
+
+Se você quiser que ele **já gere o Dockerfile** (vamos revisar o nosso logo abaixo), use a flag:
+
+```bash
+mix phx.gen.release --docker
+```
+
+Isso cria também o `Dockerfile` e o `.dockerignore` na raiz. O gerador escolhe imagens base
+compatíveis com a sua versão de Elixir/Erlang/OTP — guarde isso, vamos voltar a esse ponto.
+
+:::tip[Vindo de POO]
+Se você usava **Maven** ou **Gradle**, o `mix phx.gen.release` é o equivalente a configurar o
+plugin de _packaging_ (o `maven-shade-plugin` ou o `jar` do Gradle) que produz o artefato
+final. A diferença é que aqui o artefato **embute a máquina virtual** (a BEAM): o servidor
+não precisa ter um "Elixir runtime" instalado, do mesmo jeito que um `.jar` com a JVM embutida
+dispensaria a JVM do servidor. Um pacote, zero dependências externas de runtime.
+:::
+
+## 📖 Passo 2 — Configuração em runtime (`config/runtime.exs`)
+
+Este é o coração da preparação para produção. O `config/runtime.exs` roda **toda vez que o
+release arranca**, já no servidor — não no momento da compilação. É exatamente aí que lemos os
+**segredos** e os **endereços** do ambiente, em vez de deixá-los versionados no repositório.
+
+Abra `config/runtime.exs`. O gerador do Phoenix já deixa a maior parte pronta; o trecho que
+importa é o bloco `if config_env() == :prod do`. Garanta que ele esteja assim:
+
+```elixir
+import Config
+
+# Liga o servidor web quando a env PHX_SERVER estiver presente.
+# É isso que o script `bin/server` define ao subir o release.
+if System.get_env("PHX_SERVER") do
+  config :task_flow, TaskFlowWeb.Endpoint, server: true
+end
+
+if config_env() == :prod do
+  database_url =
+    System.get_env("DATABASE_URL") ||
+      raise """
+      A variável de ambiente DATABASE_URL não foi definida.
+      Exemplo: ecto://USER:PASS@HOST/DATABASE
+      """
+
+  maybe_ipv6 = if System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: []
+
+  config :task_flow, TaskFlow.Repo,
+    url: database_url,
+    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
+    socket_options: maybe_ipv6
+
+  secret_key_base =
+    System.get_env("SECRET_KEY_BASE") ||
+      raise """
+      A variável de ambiente SECRET_KEY_BASE não foi definida.
+      Gere uma com: mix phx.gen.secret
+      """
+
+  host = System.get_env("PHX_HOST") || "example.com"
+  port = String.to_integer(System.get_env("PORT") || "4000")
+
+  config :task_flow, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
+
+  config :task_flow, TaskFlowWeb.Endpoint,
+    url: [host: host, port: 443, scheme: "https"],
+    http: [
+      # Escuta em todas as interfaces (IPv4 e IPv6), na porta vinda do ambiente.
+      ip: {0, 0, 0, 0, 0, 0, 0, 0},
+      port: port
+    ],
+    secret_key_base: secret_key_base
+end
+```
+
+Repare em três decisões importantes:
+
+- **`raise` quando a variável falta.** Se `DATABASE_URL` ou `SECRET_KEY_BASE` não estiver
+  definida, o release **se recusa a subir** com uma mensagem clara. É a mesma filosofia do
+  pattern matching: falhar cedo e em alto e bom som, em vez de subir num estado inválido.
+- **`PHX_HOST` e `PORT` vêm do ambiente.** O mesmo artefato roda em _staging_ e produção só
+  mudando essas variáveis — nada de recompilar.
+- **`PHX_SERVER` liga o servidor web.** Num release, o endpoint não inicia o servidor HTTP por
+  padrão; o script `bin/server` define `PHX_SERVER=true` para ligá-lo. É o que permite, por
+  exemplo, rodar `bin/migrate` **sem** subir o servidor web.
+
+:::tip[Vindo de POO]
+Isso é o equivalente direto às **variáveis de ambiente** que você já injetava num
+`application.properties` via `${DATABASE_URL}` no Spring, ou num `.env` lido pelo `process.env`
+no Node. A diferença conceitual é o `config_env()`: em Elixir, há uma separação nítida entre o
+que é resolvido em **tempo de compilação** (`config.exs`, `prod.exs`) e o que é resolvido em
+**tempo de execução** (`runtime.exs`). Segredo de produção **sempre** mora no `runtime.exs`.
+:::
+
+## 📖 Passo 3 — O módulo `Release` com `migrate/0`
+
+Na sua máquina você roda `mix ecto.migrate`. No servidor, **o `mix` nem existe** — a imagem
+final carrega só o release. Por isso precisamos de um módulo que aplique as migrations
+chamando o Ecto diretamente. O gerador já criou `lib/task_flow/release.ex`; ele se parece com
+isto:
+
+```elixir
+defmodule TaskFlow.Release do
+  @moduledoc """
+  Tarefas de release, usadas no deploy sem o Mix instalado.
+  """
+  @app :task_flow
+
+  def migrate do
+    load_app()
+
+    for repo <- repos() do
+      {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :up, all: true))
+    end
+  end
+
+  def rollback(repo, version) do
+    load_app()
+    {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :down, to: version))
+  end
+
+  defp repos do
+    Application.fetch_env!(@app, :ecto_repos)
+  end
+
+  defp load_app do
+    Application.load(@app)
+  end
+end
+```
+
+O que está acontecendo aqui:
+
+- **`load_app/0`** carrega a aplicação (e sua configuração) **sem iniciá-la** — não queremos
+  subir o endpoint web só para migrar.
+- **`Ecto.Migrator.with_repo/2`** inicia o repositório, roda a função e o desliga ao final.
+  Isso garante uma conexão limpa, só para a migration.
+- **`Ecto.Migrator.run(repo, :up, all: true)`** aplica **todas** as migrations pendentes.
+
+O script `rel/overlays/bin/migrate`, também gerado, é só um atalho que chama esse módulo via
+`bin/task_flow eval`:
+
+```bash
+#!/bin/sh
+set -eu
+cd -P -- "$(readlink -f -- "$0")/../.."
+exec ./task_flow eval TaskFlow.Release.migrate
+```
+
+Ou seja: dentro do contêiner, basta rodar `bin/migrate` para aplicar o esquema. Voltaremos a
+ele no passo do deploy.
+
+## 📖 Passo 4 — O `Dockerfile` multi-estágio
+
+Agora empacotamos tudo numa imagem. A ideia do **multi-estágio** é simples e poderosa: usamos
+uma imagem **grande** (com Elixir, compilador, ferramentas) só para **construir** o release; e
+depois copiamos **apenas** o release pronto para uma imagem **pequena** (só com o necessário
+para rodar). O resultado é uma imagem final enxuta, sem compilador nem código-fonte.
+
+O `mix phx.gen.release --docker` já gera este arquivo. Revise-o para ficar parecido com o
+abaixo (ajuste as versões de Elixir/Erlang/Debian conforme as que o gerador escolheu para o
+seu projeto):
+
+```docker
+# === Estágio 1: builder ===
+# Imagem com Elixir + Erlang/OTP + Debian para COMPILAR o release.
+ARG ELIXIR_VERSION=1.19.0
+ARG OTP_VERSION=27.2
+ARG DEBIAN_VERSION=bookworm-20241223-slim
+
+ARG BUILDER_IMAGE="hexpm/elixir:${ELIXIR_VERSION}-erlang-${OTP_VERSION}-debian-${DEBIAN_VERSION}"
+ARG RUNNER_IMAGE="debian:${DEBIAN_VERSION}"
+
+FROM ${BUILDER_IMAGE} AS builder
+
+# Pacotes necessários para compilar dependências nativas.
+RUN apt-get update -y && \
+    apt-get install -y build-essential git && \
+    apt-get clean && rm -f /var/lib/apt/lists/*_*
+
+WORKDIR /app
+
+# Instala as ferramentas do Hex e do Rebar (gerenciadores de pacotes).
+RUN mix local.hex --force && \
+    mix local.rebar --force
+
+# Constrói para o ambiente de produção.
+ENV MIX_ENV="prod"
+
+# Copia e instala as dependências PRIMEIRO, para aproveitar o cache de camadas.
+COPY mix.exs mix.lock ./
+RUN mix deps.get --only $MIX_ENV
+RUN mkdir config
+
+# Copia os arquivos de config que são lidos em tempo de COMPILAÇÃO.
+COPY config/config.exs config/${MIX_ENV}.exs config/
+RUN mix deps.compile
+
+COPY priv priv
+COPY lib lib
+COPY assets assets
+
+# Compila os assets (esbuild + tailwind) e o código da aplicação.
+RUN mix assets.deploy
+RUN mix compile
+
+# O runtime.exs é copiado por último porque é lido no ARRANQUE, não na compilação.
+COPY config/runtime.exs config/
+COPY rel rel
+RUN mix release
+
+# === Estágio 2: runner ===
+# Imagem mínima, só com o necessário para RODAR o release.
+FROM ${RUNNER_IMAGE}
+
+RUN apt-get update -y && \
+    apt-get install -y libstdc++6 openssl libncursesw6 locales ca-certificates && \
+    apt-get clean && rm -f /var/lib/apt/lists/*_*
+
+# Configura o locale para UTF-8 (importante para acentuação correta).
+RUN sed -i '/en_US.UTF-8/s/^# //g' /etc/locale.gen && locale-gen
+ENV LANG=en_US.UTF-8
+ENV LANGUAGE=en_US:en
+ENV LC_ALL=en_US.UTF-8
+
+WORKDIR "/app"
+RUN chown nobody /app
+
+ENV MIX_ENV="prod"
+
+# Copia APENAS o release pronto do estágio builder.
+COPY --from=builder --chown=nobody:root /app/_build/${MIX_ENV}/rel/task_flow ./
+
+USER nobody
+
+# Quando o contêiner sobe, executa o script `server` (que define PHX_SERVER=true).
+CMD ["/app/bin/server"]
+```
+
+Os pontos-chave:
+
+- **Cache de camadas.** Copiamos `mix.exs`/`mix.lock` e instalamos dependências **antes** de
+  copiar o código. Assim, mudar uma linha de código não invalida o cache das dependências — o
+  build fica muito mais rápido no dia a dia.
+- **`runtime.exs` por último.** Ele é lido no arranque, não na compilação; copiá-lo só no fim
+  evita recompilar tudo quando você ajusta uma configuração de runtime.
+- **Imagem final mínima.** O estágio `runner` parte de um Debian "pelado" e recebe **só** o
+  release. Sem Elixir, sem compilador, sem código-fonte — menos superfície de ataque e imagem
+  menor.
+- **`USER nobody`.** O processo roda sem privilégios de root, uma boa prática de segurança.
+
+:::tip[Vindo de POO]
+O multi-estágio é o mesmo padrão de um `Dockerfile` Java com **um estágio Maven que gera o
+`.jar`** e **outro estágio com só a JRE** que recebe o artefato. A motivação é idêntica: não
+levar o compilador nem o código-fonte para produção. A diferença é que, no estágio final do
+Elixir, você nem precisa de uma "runtime" instalada — o release já carrega a BEAM dentro de si.
+:::
+
+## 📖 Na prática — build e subida do contêiner
+
+Com os quatro arquivos no lugar, o ciclo de deploy local fica assim.
+
+**1. Gere um `SECRET_KEY_BASE`** (uma vez; guarde em local seguro):
+
+```bash
+mix phx.gen.secret
+```
+
+Isso imprime uma string longa em base 64 — é ela que vai na variável `SECRET_KEY_BASE`.
+
+**2. Construa a imagem Docker:**
+
+```bash
+docker build -t taskflow:latest .
+```
+
+O primeiro build é demorado (baixa imagens base e compila tudo); os seguintes aproveitam o
+cache. Ao final, você tem a imagem `taskflow:latest`.
+
+**3. Aplique as migrations** (com o banco já acessível). Rodamos `bin/migrate` **dentro** da
+imagem, passando a `DATABASE_URL`:
+
+```bash
+docker run --rm \
+  -e DATABASE_URL="ecto://postgres:postgres@host.docker.internal/task_flow_prod" \
+  -e SECRET_KEY_BASE="cole_aqui_o_segredo_gerado" \
+  taskflow:latest \
+  /app/bin/migrate
+```
+
+Note o `/app/bin/migrate` no fim: em vez de subir o servidor, rodamos só a tarefa de
+migration e o contêiner encerra (`--rm` o remove ao terminar).
+
+**4. Suba o servidor**, agora com todas as variáveis de ambiente:
+
+```bash
+docker run --rm -p 4000:4000 \
+  -e DATABASE_URL="ecto://postgres:postgres@host.docker.internal/task_flow_prod" \
+  -e SECRET_KEY_BASE="cole_aqui_o_segredo_gerado" \
+  -e PHX_HOST="localhost" \
+  -e PORT="4000" \
+  taskflow:latest
+```
+
+Como o `CMD` da imagem é `/app/bin/server`, o contêiner já sobe com `PHX_SERVER=true` e o
+endpoint começa a escutar na porta 4000. Acesse `http://localhost:4000` e o TaskFlow estará no ar.
+
+:::note
+`host.docker.internal` é o apelido que o Docker Desktop dá para a **máquina host**, útil para
+alcançar um Postgres rodando direto no seu computador. Em produção real, `DATABASE_URL`
+apontaria para o banco gerenciado (RDS, Cloud SQL, etc.). No desafio extra abaixo, subimos o
+Postgres num contêiner para não depender de nada instalado localmente.
+
+No **Docker Engine** em Linux (sem Docker Desktop) esse apelido não existe por padrão: acrescente
+`--add-host=host.docker.internal:host-gateway` ao `docker run` para criá-lo.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Segredos de produção vazando no `prod.exs` ou no repositório.** O `prod.exs` é lido em
+**tempo de compilação** e costuma ir para o controle de versão. **Nunca** coloque
+`SECRET_KEY_BASE` ou `DATABASE_URL` ali. O lugar deles é o `runtime.exs`, lendo de
+`System.get_env/1`. Se um segredo aparecer num `git diff`, considere-o comprometido e gere
+outro.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `PHX_SERVER`.** Sem ele (ou sem usar `bin/server`), o release sobe mas o
+  servidor web **não escuta** — o contêiner parece "vivo" e nenhuma requisição é atendida. Use
+  `bin/server` no `CMD`, não `bin/task_flow start`.
+- **Rodar `bin/migrate` com o banco fora do ar.** O `with_repo` tenta conectar; se o Postgres
+  não estiver acessível, você recebe um erro de conexão. Garanta que o banco esteja de pé
+  **antes** da migration (no `docker-compose` abaixo, use `depends_on` com `healthcheck`).
+- **Escutar só em `127.0.0.1` dentro do contêiner.** Isso deixa a app **inacessível de fora**.
+  Escute em todas as interfaces: a tupla de oito zeros no `ip:` do endpoint cobre IPv4 e IPv6,
+  como no `runtime.exs` do passo 2.
+- **Versões de Elixir/OTP do `Dockerfile` diferentes do projeto.** Se as `ARG` de versão não
+  baterem com o que o projeto usa, o build pode falhar ou gerar um release incompatível.
+  Confira com `elixir --version` e ajuste o `Dockerfile`.
+- **Não copiar o `runtime.exs` para a imagem.** Sem ele, o release não encontra a configuração
+  de produção e quebra no arranque. Garanta a linha `COPY config/runtime.exs config/`.
+
+## ✏️ Desafios extras
+
+Estes desafios estendem o mini-projeto. Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Crie um `docker-compose.yml` que suba **dois** serviços: um Postgres e o TaskFlow.
+O TaskFlow deve receber `DATABASE_URL`, `SECRET_KEY_BASE`, `PHX_HOST` e `PORT` por variável de
+ambiente, e só iniciar **depois** que o Postgres estiver saudável.
+
+**2. 🟡** Adicione ao TaskFlow um endpoint de **health check** em `GET /health` que devolva
+`200` com um corpo `"ok"`, **sem** passar por toda a pipeline de browser (sem sessão, sem
+CSRF). Ele será usado pelo orquestrador para saber se a app está viva.
+
+**3. 🟡** Faça o `docker-compose` rodar as **migrations automaticamente** antes de subir o
+servidor, usando um serviço separado que executa `bin/migrate` e encerra.
+
+**4. 🔴** Torne o health check **mais honesto**: em vez de só responder `"ok"`, faça-o
+verificar que o **banco responde** (uma query simples). Se o banco estiver fora, devolva `503`.
+Pense em por que um health check que ignora o banco pode enganar o orquestrador.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Um `docker-compose.yml` com Postgres + TaskFlow, com `healthcheck` no banco e
+`depends_on` com condição:
+
+```yaml
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: task_flow_prod
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "ecto://postgres:postgres@db/task_flow_prod"
+      SECRET_KEY_BASE: "cole_aqui_o_segredo_gerado"
+      PHX_HOST: "localhost"
+      PORT: "4000"
+    ports:
+      - "4000:4000"
+```
+
+Repare que o host do banco agora é `db` — o **nome do serviço** vira o hostname na rede
+interna do Compose. Suba tudo com:
+
+```bash
+docker compose up --build
+```
+
+**2.** Um endpoint de health check fora da pipeline de browser. No `router.ex`, adicione uma
+rota que não passa pela `:browser` (evitando sessão e CSRF):
+
+```elixir
+scope "/", TaskFlowWeb do
+  get "/health", HealthController, :index
+end
+```
+
+E o controller, bem direto:
+
+```elixir
+defmodule TaskFlowWeb.HealthController do
+  use TaskFlowWeb, :controller
+
+  def index(conn, _params) do
+    conn
+    |> put_resp_content_type("text/plain")
+    |> send_resp(200, "ok")
+  end
+end
+```
+
+Como não declaramos `pipe_through :browser`, a requisição não carrega sessão nem exige token
+CSRF — exatamente o que um _probe_ de orquestrador espera: rápido e sem efeitos colaterais.
+
+**3.** Um serviço de migration que roda e encerra, com o `app` esperando por ele:
+
+```yaml
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: task_flow_prod
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  migrate:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "ecto://postgres:postgres@db/task_flow_prod"
+      SECRET_KEY_BASE: "cole_aqui_o_segredo_gerado"
+    command: ["/app/bin/migrate"]
+
+  app:
+    build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: "ecto://postgres:postgres@db/task_flow_prod"
+      SECRET_KEY_BASE: "cole_aqui_o_segredo_gerado"
+      PHX_HOST: "localhost"
+      PORT: "4000"
+    ports:
+      - "4000:4000"
+```
+
+O serviço `migrate` roda `bin/migrate` e termina; o `app` só sobe com
+`condition: service_completed_successfully`, garantindo que o banco já esteja migrado quando o
+servidor começar a atender.
+
+**4.** Um health check que verifica o banco. O controller passa a fazer uma query trivial; se
+ela falhar, devolve `503`:
+
+```elixir
+defmodule TaskFlowWeb.HealthController do
+  use TaskFlowWeb, :controller
+
+  alias TaskFlow.Repo
+
+  def index(conn, _params) do
+    case banco_ok?() do
+      true ->
+        conn
+        |> put_resp_content_type("text/plain")
+        |> send_resp(200, "ok")
+
+      false ->
+        conn
+        |> put_resp_content_type("text/plain")
+        |> send_resp(503, "indisponivel")
+    end
+  end
+
+  defp banco_ok? do
+    case Ecto.Adapters.SQL.query(Repo, "SELECT 1", []) do
+      {:ok, _} -> true
+      _ -> false
+    end
+  end
+end
+```
+
+Um health check que só responde `"ok"` confirma apenas que a **BEAM está viva** e o endpoint
+escuta — mas a app pode estar **inútil** se perdeu a conexão com o banco. O orquestrador, vendo
+`200`, continuaria mandando tráfego para uma instância quebrada. Checar a dependência crítica
+(o banco) torna o sinal **honesto**: se o que importa não funciona, a app se declara
+indisponível e para de receber requisições.
+
+</details>
+
+## 📎 Resumo
+
+- **`mix phx.gen.release`** (com `--docker`) gera o módulo `Release`, os scripts `server`/`migrate`, o `Dockerfile` e o `.dockerignore` de uma vez.
+- O **`config/runtime.exs`** lê `SECRET_KEY_BASE`, `DATABASE_URL`, `PHX_HOST` e `PORT` do ambiente no **arranque** — e dá `raise` quando um segredo falta, falhando cedo.
+- O módulo **`TaskFlow.Release`** aplica migrations com `Ecto.Migrator.with_repo/2`, **sem o `mix`**, porque a imagem final não o tem.
+- O **`Dockerfile` multi-estágio** compila o release num estágio "gordo" e copia só o artefato pronto para uma imagem mínima — sem compilador nem código-fonte, e rodando como `nobody`.
+- O ciclo de deploy é **buildar** a imagem, rodar **`bin/migrate`** com o banco no ar e subir o contêiner com **`bin/server`** e as variáveis de ambiente.
+- Um **health check** honesto verifica a dependência crítica (o banco), não só se a BEAM está viva.
+
+## ➡️ Próximos passos
+
+Parabéns — você concluiu a **Onda 4**, a produção! Você passou pela autenticação, pela
+mensageria, pela observabilidade e, agora, pelo deploy: sabe empacotar uma aplicação Elixir
+num release, movê-la para um contêiner enxuto, configurá-la por variáveis de ambiente e
+aplicar migrations com segurança no servidor. Esse é o conjunto de habilidades que separa um
+projeto "que roda na minha máquina" de um sistema que **vive em produção**.
+
+Falta só a **Onda 5**: o **projeto final TaskFlow** (módulo 17), onde costuramos **tudo** o que
+você aprendeu ao longo do curso — fundamentos, OTP, Ecto, Phoenix, LiveView, autenticação,
+mensageria, observabilidade e deploy — num único aplicativo de ponta a ponta. É a hora de ver
+todas as peças se encaixando num sistema real e completo.
+
+👉 [Projeto final: TaskFlow](/docs/projeto-final)

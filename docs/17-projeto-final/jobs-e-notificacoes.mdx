@@ -1,0 +1,575 @@
+---
+sidebar_position: 10
+title: "Jobs e notificações"
+description: "Trabalho assíncrono com Oban: notificar ao criar tarefas e lembrar de prazos por agendamento."
+---
+
+# Jobs e notificações
+
+Até aqui o TaskFlow faz tudo **dentro** do ciclo da requisição: o usuário cria uma tarefa, e a
+resposta só volta quando o `Repo.insert` termina. Mas e quando criar uma tarefa precisar
+**também** disparar um e-mail, avisar o board e talvez chamar um serviço externo? Você não quer
+prender o usuário esperando por isso. A solução é tirar esse trabalho do caminho crítico e jogá-lo
+para um **job assíncrono**.
+
+Neste capítulo a fatia do TaskFlow é a de **mensageria**: usamos o **Oban** para enfileirar e
+processar jobs em segundo plano. Vamos construir dois workers — um que **notifica** quando uma
+tarefa é criada ou um comentário é adicionado, e outro que **roda todo dia** para lembrar de
+prazos que estão chegando. A teoria de filas, jobs e processamento em background você já viu no
+módulo de [Mensageria](/docs/mensageria); aqui a gente **liga** isso ao domínio que já existe.
+
+## 🎯 O que vamos construir
+
+- Setup do **Oban** no TaskFlow: dependência, migration, supervisão e config das filas `:default`
+  e `:mailers`.
+- O worker `TaskFlow.Workers.NotificationWorker`, disparado quando uma tarefa é criada ou um
+  comentário é adicionado — ele simula um e-mail **e** faz um `broadcast` PubSub para o board.
+- O worker `TaskFlow.Workers.DeadlineReminderWorker`, um **job cron diário** que busca tarefas com
+  `due_date` próxima e notifica os donos.
+- Como **enfileirar** os jobs a partir do contexto `TaskFlow.Projects`, sem acoplar o contexto à
+  camada de e-mail.
+
+## 📖 Por que tirar o trabalho da requisição
+
+Pense no fluxo atual de `create_task/2`: o contexto valida o changeset, insere no banco e devolve
+`{:ok, task}`. Se a gente colar "envie um e-mail" no meio disso, três coisas pioram de uma vez:
+
+- A requisição fica **mais lenta** — o usuário espera o e-mail sair.
+- Se o servidor de e-mail estiver fora do ar, a criação da tarefa **falha junto** — coisas que não
+  têm nada a ver morrem abraçadas.
+- Não há **retry**: deu erro no envio, perdeu a notificação.
+
+Um job assíncrono resolve os três: a criação responde na hora, o envio acontece **depois**, em
+outro processo, e se falhar o Oban **tenta de novo** sozinho. O Oban guarda os jobs numa tabela do
+próprio Postgres (`oban_jobs`), então você ganha persistência e retries sem subir um Redis ou um
+broker à parte.
+
+:::tip[Vindo de POO]
+Se você usou **Sidekiq** (Ruby), **Hangfire**/**Quartz** (.NET) ou **Spring `@Async` + uma fila**,
+o Oban ocupa o mesmo lugar: ele é a camada de _background jobs_. A diferença marcante é onde os
+jobs vivem. Sidekiq precisa de um Redis; o Oban usa o **Postgres que você já tem**. O enfileiramento
+participa da **mesma transação** do `insert`, então "ou a tarefa foi criada e o job foi enfileirado,
+ou nada aconteceu" — sem aquele bug clássico de gravar no banco e perder a mensagem porque o broker
+caiu no meio.
+:::
+
+## 📖 Adicionando o Oban ao projeto
+
+Primeiro, a dependência. Abra o `mix.exs` e adicione o `oban` à lista de deps:
+
+```elixir
+# mix.exs (trecho de deps)
+defp deps do
+  [
+    # ... deps já existentes do TaskFlow
+    {:oban, "~> 2.18"}
+  ]
+end
+```
+
+Baixe e gere a migration que cria as tabelas do Oban:
+
+```bash
+mix deps.get
+mix ecto.gen.migration add_oban_jobs_table
+```
+
+Abra a migration recém-criada em `priv/repo/migrations/` e delegue para o próprio Oban montar as
+tabelas (assim você acompanha as versões do schema dele automaticamente):
+
+```elixir
+# priv/repo/migrations/XXXXXX_add_oban_jobs_table.exs
+defmodule TaskFlow.Repo.Migrations.AddObanJobsTable do
+  use Ecto.Migration
+
+  def up do
+    Oban.Migration.up(version: 12)
+  end
+
+  def down do
+    Oban.Migration.down(version: 1)
+  end
+end
+```
+
+Aplique:
+
+```bash
+mix ecto.migrate
+```
+
+## 📖 Configurando filas e o plugin de cron
+
+Agora configure o Oban no `config/config.exs`. Definimos duas filas — `:default` (notificações
+gerais) e `:mailers` (envio de e-mail) — e ligamos o plugin **Cron**, que vai disparar o lembrete
+de prazo todo dia. O número ao lado de cada fila é a **concorrência**: quantos jobs daquela fila
+rodam em paralelo.
+
+```elixir
+# config/config.exs
+config :task_flow, Oban,
+  repo: TaskFlow.Repo,
+  queues: [default: 10, mailers: 5],
+  plugins: [
+    # Remove jobs concluídos com mais de 7 dias, para a tabela não crescer sem fim.
+    {Oban.Plugins.Pruner, max_age: 60 * 60 * 24 * 7},
+    # Agendador cron: todo dia às 08:00 dispara o lembrete de prazos.
+    {Oban.Plugins.Cron,
+     crontab: [
+       {"0 8 * * *", TaskFlow.Workers.DeadlineReminderWorker}
+     ]}
+  ]
+```
+
+A sintaxe `"0 8 * * *"` é o crontab clássico (minuto, hora, dia, mês, dia-da-semana): minuto `0` da
+hora `8`, todos os dias. Por padrão o cron usa **UTC** — algo a lembrar quando for traduzir para o
+horário do seu usuário.
+
+Em **teste** a gente não quer que jobs rodem de verdade nem que o cron dispare. Coloque o Oban em
+modo manual no `config/test.exs`:
+
+```elixir
+# config/test.exs
+config :task_flow, Oban, testing: :manual
+```
+
+Por fim, plugue o Oban na **árvore de supervisão** da aplicação. Abra `lib/task_flow/application.ex`
+e adicione `{Oban, ...}` aos `children`, lendo a config que acabamos de escrever:
+
+```elixir
+# lib/task_flow/application.ex
+defmodule TaskFlow.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      TaskFlowWeb.Telemetry,
+      TaskFlow.Repo,
+      {DNSCluster, query: Application.get_env(:task_flow, :dns_cluster_query) || :ignore},
+      {Phoenix.PubSub, name: TaskFlow.PubSub},
+      # Oban precisa subir DEPOIS do Repo (ele depende do banco).
+      {Oban, Application.fetch_env!(:task_flow, Oban)},
+      TaskFlowWeb.Endpoint
+    ]
+
+    opts = [strategy: :one_for_one, name: TaskFlow.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+
+  # ... config_change/3 gerado pelo Phoenix
+end
+```
+
+:::tip[Vindo de POO]
+Repare que o Oban entra como mais um **filho do supervisor**, ao lado do `Repo`, do `PubSub` e do
+`Endpoint`. Não há um "ObanServer" rodando à parte que você inicia com um script — ele é apenas mais
+uma peça da árvore de processos da sua aplicação, supervisionada como tudo o mais. Se ele cair, o
+supervisor o levanta de novo. Aquela ideia de _supervision tree_ do módulo de OTP é exatamente o que
+sustenta seus background jobs aqui.
+:::
+
+## 📖 O NotificationWorker: avisar quando algo acontece
+
+Um worker do Oban é um módulo que faz `use Oban.Worker` e implementa `perform/1`. Ele recebe um
+`%Oban.Job{}` cujo campo `args` é o mapa que você enfileirou — **só com chaves JSON-serializáveis**
+(o Oban guarda os args como JSON no Postgres, então passe ids e strings, nunca structs).
+
+Crie `lib/task_flow/workers/notification_worker.ex`:
+
+```elixir
+# lib/task_flow/workers/notification_worker.ex
+defmodule TaskFlow.Workers.NotificationWorker do
+  @moduledoc """
+  Notifica interessados quando algo relevante acontece num projeto:
+  uma tarefa foi criada ou um comentário foi adicionado.
+
+  Os args chegam como mapa JSON (chaves string), por isso fazemos o
+  pattern matching com chaves string ("event", "task_id", ...).
+  """
+  use Oban.Worker, queue: :mailers, max_attempts: 5
+
+  alias TaskFlow.{Projects, Mailer, Notifications}
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{args: %{"event" => "task_created", "task_id" => task_id}}) do
+    task = Projects.get_task_with_project!(task_id)
+
+    # 1) E-mail (simulado) para o dono do projeto.
+    task.project.user
+    |> Notifications.task_created_email(task)
+    |> Mailer.deliver()
+
+    # 2) Avisa o board em tempo real, no mesmo tópico que o LiveView assina.
+    broadcast_to_board(task.project_id, {:task_created, task})
+
+    :ok
+  end
+
+  def perform(%Oban.Job{args: %{"event" => "comment_added", "comment_id" => comment_id}}) do
+    comment = Projects.get_comment!(comment_id)
+
+    comment.task.project.user
+    |> Notifications.comment_added_email(comment)
+    |> Mailer.deliver()
+
+    broadcast_to_board(comment.task.project_id, {:comment_added, comment})
+
+    :ok
+  end
+
+  # Reaproveita o mesmo tópico "project:ID" do Channel/LiveView do board.
+  defp broadcast_to_board(project_id, message) do
+    Phoenix.PubSub.broadcast(TaskFlow.PubSub, "project:#{project_id}", message)
+  end
+end
+```
+
+Três decisões valem destaque:
+
+- **Pattern matching nas `args`.** Cada cláusula de `perform/1` casa um `"event"` diferente —
+  exatamente o estilo `case`/cabeça-de-função que você viu lá em
+  [Pattern Matching](/docs/fundamentos-elixir). Um único worker trata vários eventos, um por
+  cláusula, e a forma do dado decide qual roda.
+- **`queue: :mailers` e `max_attempts: 5`.** Mandamos esse worker para a fila de e-mail e pedimos
+  até 5 tentativas. Se o `Mailer.deliver` falhar (servidor de e-mail fora), o Oban **reescala** o
+  job com _backoff_ exponencial — você não perde a notificação.
+- **`broadcast` no mesmo tópico do board.** O LiveView do quadro assina `"project:ID"` (veja os
+  capítulos de [interface LiveView](./interface-liveview) e
+  [tempo real](./tempo-real-comentarios)). Ao publicar `{:task_created, task}` aqui, a mensagem
+  chega a todos que estiverem no board, mesmo que a tarefa tenha sido criada pela API ou pelo
+  GraphQL. Para a tarefa nova aparecer sozinha na tela, o board precisa do `handle_info`
+  correspondente — que **já construímos** no capítulo de interface, inserindo no topo da coluna do
+  status:
+
+  ```elixir
+  # lib/task_flow_web/live/board_live.ex (cláusula já existente)
+  def handle_info({:task_created, task}, socket) do
+    {:noreply, stream_insert(socket, stream_name(task.status), task, at: 0)}
+  end
+  ```
+
+  Como esse `handle_info` está no lugar, o broadcast deste worker fecha o ciclo: a tarefa criada
+  via REST ou GraphQL aparece no board de quem estiver olhando, sem reload.
+
+Repare que o worker chama `get_task_with_project!/1`, **não** o `get_task!/2` do
+[capítulo de domínio](./dominio-e-contextos). A diferença é o **escopo**: `get_task!(user, id)` é
+escopada por usuário (recebe o `%User{}` logado e filtra por `project.user_id`), e os controllers,
+o LiveView e o GraphQL usam essa versão. Mas um worker do Oban roda **fora** de qualquer requisição:
+ele não tem um `current_user` — só recebe um `task_id` cru. Por isso adicionamos ao contexto uma
+função auxiliar **sem escopo**, dedicada aos workers, que pré-carrega `project.user` (de quem
+notificar) sem precisar de um usuário:
+
+```elixir
+# lib/task_flow/projects.ex (funções auxiliares para os workers, sem escopo de usuário)
+@doc "Busca uma tarefa pelo id pré-carregando o projeto e o dono. Uso interno (workers)."
+def get_task_with_project!(id) do
+  Task
+  |> Repo.get!(id)
+  |> Repo.preload(project: :user)
+end
+
+@doc "Busca um comentário pelo id pré-carregando autor, tarefa e projeto. Uso interno (workers)."
+def get_comment!(id) do
+  Comment
+  |> Repo.get!(id)
+  |> Repo.preload([:user, task: :project])
+end
+```
+
+:::tip[Por que duas funções de leitura de tarefa?]
+`get_task!(user, id)` protege o acesso na fronteira web — um usuário nunca lê a tarefa de outro.
+Já `get_task_with_project!/1` é **interna**: ela existe porque o worker já recebeu o `task_id` de
+um evento que o próprio domínio gerou (a tarefa **foi** criada por alguém autorizado), então não há
+um usuário para escopar — o objetivo aqui é só carregar o dono para **notificá-lo**. Manter as duas
+separadas deixa claro qual caminho é protegido (o da web) e qual é confiança interna (o do job).
+:::
+
+E o módulo de notificações, que monta o e-mail (aqui só simulado com `Swoosh`, igual ao que vem no
+projeto gerado):
+
+```elixir
+# lib/task_flow/notifications.ex
+defmodule TaskFlow.Notifications do
+  @moduledoc "Monta os e-mails de notificação do TaskFlow."
+  import Swoosh.Email
+
+  alias TaskFlow.Accounts.User
+  alias TaskFlow.Projects.{Task, Comment}
+
+  def task_created_email(%User{} = user, %Task{} = task) do
+    new()
+    |> to(user.email)
+    |> from({"TaskFlow", "no-reply@taskflow.dev"})
+    |> subject("Nova tarefa: #{task.title}")
+    |> text_body("A tarefa \"#{task.title}\" foi criada no seu projeto.")
+  end
+
+  def comment_added_email(%User{} = user, %Comment{} = comment) do
+    new()
+    |> to(user.email)
+    |> from({"TaskFlow", "no-reply@taskflow.dev"})
+    |> subject("Novo comentário")
+    |> text_body("Um novo comentário foi adicionado: #{comment.body}")
+  end
+end
+```
+
+Em desenvolvimento, o `Mailer` do TaskFlow usa o adaptador `Swoosh.Adapters.Local` — o "e-mail
+simulado" cai numa caixa de entrada acessível em `http://localhost:4000/dev/mailbox`, sem enviar
+nada de verdade.
+
+## 📖 Enfileirando a partir do contexto Projects
+
+Quem **dispara** o job é o contexto, no momento em que o evento de domínio acontece. Mas atenção:
+o contexto não deve chamar o `Mailer` direto — ele só **enfileira** o job e segue a vida. O envio
+fica por conta do worker.
+
+Cada worker tem uma função `new/1` (vinda do `use Oban.Worker`) que cria um `Oban.Job` a partir dos
+args; `Oban.insert/1` o grava na fila. Atualize `create_task/2` e `add_comment/3`:
+
+```elixir
+# lib/task_flow/projects.ex (trechos)
+alias TaskFlow.Workers.NotificationWorker
+
+def create_task(%Project{} = project, attrs) do
+  result =
+    %Task{}
+    |> Task.changeset(attrs)
+    |> Ecto.Changeset.put_assoc(:project, project)
+    |> Repo.insert()
+
+  with {:ok, task} <- result do
+    %{event: "task_created", task_id: task.id}
+    |> NotificationWorker.new()
+    |> Oban.insert()
+
+    {:ok, task}
+  end
+end
+
+def add_comment(%Task{} = task, %User{} = user, attrs) do
+  result =
+    %Comment{}
+    |> Comment.changeset(attrs)
+    |> Ecto.Changeset.put_assoc(:task, task)
+    |> Ecto.Changeset.put_assoc(:user, user)
+    |> Repo.insert()
+
+  with {:ok, comment} <- result do
+    %{event: "comment_added", comment_id: comment.id}
+    |> NotificationWorker.new()
+    |> Oban.insert()
+
+    {:ok, comment}
+  end
+end
+```
+
+O `with` aqui só enfileira o job **se** o insert deu certo: na falha, o `{:error, changeset}` passa
+direto, sem job nenhum. Os args são um mapa simples (`%{event: ..., task_id: ...}`) porque, lembre,
+eles viram JSON — passamos o `id`, não a struct.
+
+:::tip[Vindo de POO]
+Em um app Rails/Spring você provavelmente chamaria `NotificationMailer.deliver_later(...)` ou
+`@Async void notify(...)` direto no service. A ideia é a mesma; a diferença está na **fronteira**.
+O contexto não sabe nem se importa **como** a notificação será enviada — ele só registra "isto
+aconteceu" na fila. Quem sabe enviar é o worker. Se amanhã você trocar e-mail por push, mexe no
+worker e o contexto nem fica sabendo.
+:::
+
+### Enfileirar dentro da transação (opcional, mais robusto)
+
+Se você quer a **garantia transacional** que mencionamos lá no começo — ou a tarefa e o job
+existem juntos, ou nenhum dos dois —, use `Oban.insert/2` dentro de um `Ecto.Multi`. Assim o job só
+é gravado se o `insert` da tarefa também for confirmado (commit), tudo na mesma transação:
+
+```elixir
+# lib/task_flow/projects.ex (versão transacional de create_task/2)
+def create_task(%Project{} = project, attrs) do
+  changeset =
+    %Task{}
+    |> Task.changeset(attrs)
+    |> Ecto.Changeset.put_assoc(:project, project)
+
+  Ecto.Multi.new()
+  |> Ecto.Multi.insert(:task, changeset)
+  |> Oban.insert(:notify, fn %{task: task} ->
+    NotificationWorker.new(%{event: "task_created", task_id: task.id})
+  end)
+  |> Repo.transaction()
+  |> case do
+    {:ok, %{task: task}} -> {:ok, task}
+    {:error, :task, changeset, _} -> {:error, changeset}
+  end
+end
+```
+
+## 📖 O DeadlineReminderWorker: lembrar de prazos
+
+Esse worker não responde a um evento — ele **roda sozinho** todo dia (lembra do crontab que
+configuramos?). A missão: achar tarefas que ainda não foram concluídas e cujo `due_date` cai **hoje
+ou amanhã**, e enfileirar uma notificação para cada uma.
+
+Crie `lib/task_flow/workers/deadline_reminder_worker.ex`:
+
+```elixir
+# lib/task_flow/workers/deadline_reminder_worker.ex
+defmodule TaskFlow.Workers.DeadlineReminderWorker do
+  @moduledoc """
+  Job cron diário: avisa sobre tarefas cujo prazo está próximo
+  (vencendo hoje ou amanhã) e que ainda não foram concluídas.
+  """
+  use Oban.Worker, queue: :default, max_attempts: 3
+
+  alias TaskFlow.Projects
+
+  @impl Oban.Worker
+  def perform(%Oban.Job{}) do
+    today = Date.utc_today()
+    deadline = Date.add(today, 1)
+
+    tasks = Projects.list_tasks_due_between(today, deadline)
+
+    # Para cada tarefa próxima do prazo, enfileira UMA notificação dedicada.
+    Enum.each(tasks, fn task ->
+      %{event: "deadline_soon", task_id: task.id}
+      |> TaskFlow.Workers.NotificationWorker.new()
+      |> Oban.insert()
+    end)
+
+    {:ok, length(tasks)}
+  end
+end
+```
+
+Note o padrão: o cron worker faz uma coisa só — **encontrar** as tarefas — e **delega** o envio
+enfileirando um `NotificationWorker` por tarefa. Assim, se o e-mail de uma tarefa falhar, só aquele
+job individual reenvia; os outros não são afetados. É o velho "um job por unidade de trabalho".
+
+A query de domínio fica no contexto, onde queries devem morar (veja
+[Ecto e banco de dados](/docs/ecto-banco-de-dados)):
+
+```elixir
+# lib/task_flow/projects.ex
+def list_tasks_due_between(%Date{} = from, %Date{} = to) do
+  from(t in Task,
+    where: t.status != :done and not is_nil(t.due_date),
+    where: t.due_date >= ^from and t.due_date <= ^to,
+    preload: [project: :user]
+  )
+  |> Repo.all()
+end
+```
+
+Falta o `NotificationWorker` saber tratar o evento `"deadline_soon"`. Adicione mais uma cláusula de
+`perform/1` a ele:
+
+```elixir
+# lib/task_flow/workers/notification_worker.ex (nova cláusula)
+def perform(%Oban.Job{args: %{"event" => "deadline_soon", "task_id" => task_id}}) do
+  task = Projects.get_task_with_project!(task_id)
+
+  task.project.user
+  |> Notifications.deadline_reminder_email(task)
+  |> Mailer.deliver()
+
+  :ok
+end
+```
+
+E o e-mail correspondente em `TaskFlow.Notifications`:
+
+```elixir
+# lib/task_flow/notifications.ex (nova função)
+def deadline_reminder_email(%User{} = user, %Task{} = task) do
+  new()
+  |> to(user.email)
+  |> from({"TaskFlow", "no-reply@taskflow.dev"})
+  |> subject("Prazo chegando: #{task.title}")
+  |> text_body("A tarefa \"#{task.title}\" vence em #{task.due_date}.")
+end
+```
+
+## 📖 Testando os jobs na mão
+
+Com `testing: :manual` em teste, os jobs não rodam sozinhos — você os inspeciona e os executa
+quando quiser. O Oban traz helpers para isso. Suba o IEx (`iex -S mix`) e enfileire um job à mão:
+
+```elixir
+# no IEx
+iex> {:ok, job} = TaskFlow.Workers.DeadlineReminderWorker.new(%{}) |> Oban.insert()
+iex> Oban.drain_queue(queue: :default)
+%{success: 1, failure: 0, ...}
+```
+
+`Oban.drain_queue/1` processa **na hora** todos os jobs pendentes de uma fila — ótimo para
+desenvolvimento e testes. Em um teste de verdade, você usaria `assert_enqueued/1` (de
+`Oban.Testing`) para verificar que `create_task/2` realmente **enfileirou** o job certo, sem precisar
+executá-lo. Esse caminho a gente detalha no próximo capítulo, [Testes](./testes).
+
+## ⚠️ Armadilhas
+
+:::warning
+**Passar structs nos `args`.** Os args de um job viram **JSON** no Postgres. Se você fizer
+`NotificationWorker.new(%{task: task})` com a struct inteira, ou quebra na serialização, ou guarda
+um retrato **velho** da tarefa que estará desatualizado quando o worker rodar. Passe sempre **ids**
+(`%{task_id: task.id}`) e recarregue do banco dentro do `perform/1`.
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `Oban` na árvore de supervisão.** Sem `{Oban, ...}` nos `children` do
+  `application.ex`, os jobs são gravados na tabela mas **ninguém os processa** — eles ficam parados
+  para sempre. Se "o job nunca roda", confira a supervisão primeiro.
+- **Casar `args` com chave atom.** Dentro do `perform/1`, os args chegam com chaves **string**
+  (`%{"event" => ...}`), nunca atoms — porque vieram de JSON. Casar `%{event: ...}` (atom) nunca dá
+  match e o job falha em loop.
+- **Pré-carregar associação faltando.** Se o worker acessa `task.project.user` mas o
+  `get_task_with_project!/1` não fez o `preload`, você toma um `Ecto.Association.NotLoaded`. O
+  `perform/1` roda num processo novo, fora da requisição — nada está pré-carregado a não ser o que
+  você carregar lá.
+- **Esperar que o cron use seu fuso.** O `Oban.Plugins.Cron` opera em **UTC** por padrão. Um
+  `"0 8 * * *"` dispara às 8h **UTC**, não às 8h de Brasília. Ajuste o horário ou configure o
+  `timezone` do plugin.
+
+## 🧩 Desafios
+
+Ideias para estender a fatia de jobs do TaskFlow — escolha uma e mãos à obra:
+
+- **Digest semanal.** Crie um `WeeklyDigestWorker` agendado para segunda às 9h (`"0 9 * * 1"`) que,
+  para cada usuário, monte **um** e-mail resumindo as tarefas concluídas e as pendentes da semana.
+  Pense em como agrupar por usuário sem disparar N e-mails para a mesma pessoa.
+- **Jobs idempotentes.** E se o mesmo evento for enfileirado duas vezes (ex.: um retry parcial)? Use
+  `unique: [period: 60, fields: [:args]]` na config do `NotificationWorker` para que o Oban
+  **descarte** duplicatas dentro de uma janela de tempo — assim a mesma notificação não sai duas
+  vezes.
+- **Preferência de notificação.** Adicione um campo `notifications_enabled` ao `User` e faça o
+  worker **pular** o e-mail (mas talvez ainda fazer o broadcast) quando o dono desativou as
+  notificações. Onde checar isso: no worker ou na hora de enfileirar? Discuta o trade-off.
+- **Backoff customizado.** Implemente `backoff/1` no `NotificationWorker` para espaçar as tentativas
+  de forma mais agressiva quando o erro for de e-mail, e observe o efeito na tabela `oban_jobs`.
+
+## 🎬 Resumo
+
+- O **Oban** dá ao TaskFlow **jobs assíncronos** persistidos no próprio Postgres, com **retries** e
+  **agendamento** — sem broker externo. Ele entra como um filho do supervisor, ao lado do `Repo`.
+- Configuramos as filas `:default` e `:mailers` e o plugin **Cron** para o lembrete diário; em teste,
+  `testing: :manual` impede execução automática.
+- Um **worker** faz `use Oban.Worker` e implementa `perform/1`, casando as `args` (chaves **string**,
+  vindas de JSON) — um `NotificationWorker` trata vários eventos, uma cláusula cada.
+- O **contexto `Projects`** só **enfileira** os jobs (`Worker.new/1 |> Oban.insert/1`); o envio fica
+  no worker. Passamos **ids** nos args e recarregamos do banco no `perform/1`.
+- O `NotificationWorker` simula e-mail **e** faz `broadcast` no tópico `"project:ID"`, integrando os
+  jobs ao tempo real do board.
+- O `DeadlineReminderWorker` roda por **cron**, busca tarefas com prazo próximo via query do contexto
+  e delega cada notificação a um job individual.
+
+## ➡️ Próximos passos
+
+Agora o TaskFlow notifica de forma assíncrona e lembra de prazos sozinho — mas como **garantir** que
+ele continua fazendo isso quando o código mudar? No próximo capítulo a gente fecha o ciclo de
+qualidade: testar o contexto, os jobs (com `assert_enqueued`), o LiveView e a API, para que cada
+fatia que construímos fique protegida por uma rede de testes.
+
+👉 [Testes](./testes)

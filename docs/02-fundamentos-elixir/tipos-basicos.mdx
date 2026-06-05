@@ -1,0 +1,507 @@
+---
+sidebar_position: 2
+title: "Tipos básicos"
+description: "Inteiros, floats, atoms, booleanos, strings e binaries: os blocos fundamentais de dados em Elixir."
+---
+
+# Tipos básicos
+
+Antes de transformar dados, precisamos conhecer os **dados**. Nesta lição vamos passear
+pelos tipos primitivos do Elixir — os tijolos com que tudo é construído. A maioria vai
+parecer familiar, mas um deles (o _atom_) provavelmente não existe na linguagem de onde
+você veio. Vamos com calma.
+
+## 🎯 O que você vai aprender
+
+- Os tipos básicos: **inteiros**, **floats**, **atoms**, **booleanos**, **strings** e uma
+  nota sobre **charlists**.
+- Por que inteiros em Elixir têm **precisão arbitrária** (não estouram).
+- Que `:ok`, `true`, `false` e `nil` são, no fundo, **atoms**.
+- Como **interpolar** e **concatenar** strings, e usar operadores aritméticos e de comparação.
+- Como **checar** tipos (`is_integer/1`, `is_atom/1`, `is_binary/1`) e **converter** entre eles.
+
+## 📖 Inteiros: sem limite de tamanho
+
+Inteiros são números sem parte decimal. Você pode escrevê-los em decimal, e ainda em outras
+bases, além de usar `_` para separar grupos e facilitar a leitura:
+
+```elixir
+42          # decimal
+1_000_000   # o `_` é só visual: vale 1000000
+0b1010      # binário  => 10
+0o17        # octal    => 15
+0xFF        # hexadecimal => 255
+```
+
+O detalhe que costuma surpreender quem vem de Java ou C: inteiros em Elixir têm **precisão
+arbitrária**. Não existe `int` de 32 ou 64 bits que "estoura" — o número cresce até onde a
+memória aguentar.
+
+```elixir
+100 ** 30
+# => 1000000000000000000000000000000000000000000000000000000000000
+# (sem overflow, sem virar negativo, sem perder dígitos)
+```
+
+Para aritmética, os operadores são os de sempre (`+`, `-`, `*`), com uma pegadinha na
+divisão:
+
+```elixir
+10 / 3       # => 3.3333333333333335  (o `/` SEMPRE devolve float)
+div(10, 3)   # => 3   (divisão inteira)
+rem(10, 3)   # => 1   (resto da divisão)
+```
+
+:::note
+Guarde isto: `/` sempre resulta em **float**, mesmo quando a divisão é exata (`4 / 2` dá
+`2.0`, não `2`). Quando você quer o quociente inteiro, use `div/2`, e `rem/2` para o resto.
+:::
+
+## 📖 Floats: números com casas decimais
+
+Floats representam números com ponto flutuante (padrão IEEE 754 de 64 bits). Eles **sempre**
+têm um ponto e ao menos um dígito de cada lado, e aceitam notação científica:
+
+```elixir
+3.14
+1.0e10   # => 10000000000.0  (notação científica: 1.0 × 10¹⁰)
+```
+
+Diferente dos inteiros, floats **não** têm precisão arbitrária — eles têm a imprecisão
+clássica do ponto flutuante (por isso `10 / 3` termina naquele `...335`). Para voltar ao
+mundo dos inteiros, há funções úteis:
+
+```elixir
+round(3.7)   # => 4   (arredonda para o inteiro mais próximo)
+trunc(3.7)   # => 3   (descarta a parte decimal)
+```
+
+Se você quer **arredondar para um número de casas decimais** (sem voltar a inteiro), use
+`Float.round/2`:
+
+```elixir
+Float.round(3.14159, 2)   # => 3.14   (duas casas)
+Float.round(10 / 3, 3)    # => 3.333  (três casas)
+```
+
+:::warning[Cuidado ao comparar floats com `==`]
+Por causa da imprecisão do ponto flutuante, comparar dois floats **calculados** com `==`
+pode surpreender:
+
+```elixir
+0.1 + 0.2 == 0.3   # => false  (!)
+0.1 + 0.2          # => 0.30000000000000004
+```
+
+Quando precisar comparar resultados de contas com decimais, **não** confie no `==` direto.
+Compare se a **diferença** é pequena o bastante (ex.: `abs(a - b) < 0.0001`) ou arredonde
+ambos com `Float.round/2` antes de comparar. Para dinheiro e cálculos exatos, o ideal é usar
+a biblioteca `Decimal` (veremos em módulos mais à frente).
+:::
+
+## 📖 Atoms: constantes que valem por si mesmas
+
+Um **atom** é uma constante cujo **valor é o próprio nome**. Você escreve com dois-pontos
+na frente:
+
+```elixir
+:ok
+:error
+:azul
+:"um atom com espaços"   # entre aspas quando tem caracteres especiais
+```
+
+Não há nada "dentro" de um atom — `:ok` simplesmente **é** `:ok`. Dois atoms iguais são o
+mesmo valor em qualquer lugar do sistema, o que os torna baratíssimos para comparar. Por
+isso são usados o tempo todo como **etiquetas**: status (`:ok`, `:error`), nomes de chave
+em mapas, estados de uma máquina (`:pendente`, `:pago`), e assim por diante.
+
+E aqui vai a revelação que arruma a cabeça: vários "valores especiais" da linguagem são, na
+verdade, atoms disfarçados.
+
+```elixir
+true   # é o atom :true
+false  # é o atom :false
+nil    # é o atom :nil
+
+is_atom(:ok)    # => true
+is_atom(true)   # => true
+is_atom(nil)    # => true
+```
+
+Ou seja: `true`, `false` e `nil` são apenas atoms aos quais a linguagem dá um tratamento
+sintático especial (você pode escrever `true` em vez de `:true`).
+
+:::tip[Vindo de POO]
+Atoms não têm um equivalente direto na maioria das linguagens OO. O mais perto é pensar
+neles como **constantes nomeadas** ou **símbolos**: em Java você criaria um `enum Status { OK, ERROR }`
+ou usaria constantes `String STATUS_OK = "ok"`. O atom `:ok` faz esse papel, mas **sem
+declarar nada antes** — ele já existe pelo simples fato de você escrevê-lo, e a comparação
+é instantânea. Pense em atom como "um símbolo que vale exatamente ele mesmo".
+:::
+
+## 📖 Booleanos: só dois atoms especiais
+
+Como vimos, `true` e `false` são atoms. Eles têm os operadores lógicos que você espera:
+
+```elixir
+true and false   # => false
+true or false    # => true
+not true         # => false
+```
+
+Os operadores `and`, `or` e `not` exigem um **booleano de verdade** do lado esquerdo. Já os
+operadores `&&`, `||` e `!` são mais flexíveis: trabalham com a noção de "verdadeiro ou
+falso" (_truthy_/_falsy_), onde **apenas** `false` e `nil` contam como falso, e **todo o
+resto** conta como verdadeiro:
+
+```elixir
+nil || "padrão"   # => "padrão"   (nil é falsy, então devolve o segundo)
+"oi" && 42        # => 42          ("oi" é truthy, então devolve o segundo)
+```
+
+Esse `||` é um truque idiomático muito comum para fornecer um **valor padrão** quando algo
+vem `nil`.
+
+## 📖 Strings: binaries de texto UTF-8
+
+Strings em Elixir são escritas com **aspas duplas** e codificadas em **UTF-8**. Por baixo,
+uma string é um _binary_ (uma sequência de bytes), por isso a função que checa "isto é uma
+string?" se chama `is_binary/1`:
+
+```elixir
+"Olá, mundo!"
+is_binary("texto")   # => true
+```
+
+### Interpolação: injetando valores numa string
+
+Para inserir o valor de uma expressão dentro de uma string, use `#{...}`:
+
+```elixir
+nome = "Ana"
+"Oi, #{nome}!"   # => "Oi, Ana!"
+
+idade = 30
+"#{nome} tem #{idade} anos"   # => "Ana tem 30 anos"
+```
+
+Repare que a interpolação **converte automaticamente** o número `30` em texto para você.
+
+### Concatenação: juntando strings com `<>`
+
+Para "colar" duas strings, use o operador `<>`:
+
+```elixir
+"Olá" <> ", " <> "mundo!"   # => "Olá, mundo!"
+```
+
+Atenção: `<>` só junta **strings com strings**. Para combinar texto com números, prefira a
+interpolação (veja em "Erros comuns" o que acontece se você misturar).
+
+### Bytes vs caracteres
+
+Como UTF-8 usa mais de um byte para letras acentuadas, "tamanho em bytes" e "número de
+caracteres" podem diferir:
+
+```elixir
+byte_size("café")      # => 5  (o "é" ocupa 2 bytes)
+String.length("café")  # => 4  (são 4 caracteres)
+```
+
+O módulo `String` traz dezenas de funções para manipular texto respeitando o Unicode:
+
+```elixir
+String.upcase("elixir")   # => "ELIXIR"
+String.reverse("abc")     # => "cba"
+```
+
+## 📖 Uma nota sobre charlists
+
+Você pode, de vez em quando, esbarrar em algo escrito com **aspas simples** (ou com o sigil
+`~c`). Isso **não** é uma string — é uma **charlist**: uma lista dos _códigos_ de cada
+caractere.
+
+```elixir
+~c"abc"   # => ~c"abc"  (na verdade é a lista [97, 98, 99])
+?A        # => 65       (o `?` devolve o código de um caractere)
+```
+
+Charlists vêm do Erlang e aparecem ao conversar com bibliotecas antigas. Para o seu
+código do dia a dia, **use sempre strings com aspas duplas** — a charlist é só um conhecido
+distante que é bom reconhecer quando aparecer.
+
+## 📖 Uma apresentação rápida: tuplas, listas e maps
+
+A partir das próximas lições você vai começar a ver, com frequência, três estruturas que
+**agrupam** vários valores. Aqui vai só uma apresentação mínima — o suficiente para você
+reconhecê-las quando aparecerem; o estudo completo está no
+[Módulo 04](/docs/estruturas-abstracoes).
+
+```elixir
+# Tupla: agrupa um número FIXO de valores, entre chaves. Ótima como "etiqueta".
+{:ok, 42}                # uma tupla de dois elementos: o átomo :ok e o número 42
+
+# Lista: uma SEQUÊNCIA de valores, entre colchetes. Pode crescer e encolher.
+[1, 2, 3]                # uma lista de três números
+
+# Map: pares CHAVE => VALOR, entre %{ }. Como um "dicionário".
+%{nome: "Ana", idade: 30}  # um map com as chaves :nome e :idade
+```
+
+Em uma frase cada: **tupla** `{a, b}` junta um número fixo de valores (muito usada como
+`{:ok, valor}` / `{:error, motivo}`); **lista** `[1, 2, 3]` é uma sequência; **map**
+`%{chave: valor}` associa chaves a valores.
+
+:::note[Só uma prévia]
+Estamos só **apresentando** essas estruturas agora, porque elas aparecem nas lições de
+imutabilidade, pattern matching e no mini-projeto deste módulo. Não precisa decorar nada: o
+aprofundamento (como criar, ler, atualizar e percorrer cada uma) vem no
+[Módulo 04 — Estruturas e abstrações](/docs/estruturas-abstracoes).
+:::
+
+## 📖 Checando e convertendo tipos
+
+Para perguntar "que tipo é isto?", existem as funções `is_*`:
+
+```elixir
+is_integer(10)     # => true
+is_float(3.14)     # => true
+is_atom(:ok)       # => true
+is_binary("oi")    # => true
+is_boolean(true)   # => true
+```
+
+E para **converter** de um tipo a outro (lembrando: nada é modificado, sempre nasce um valor
+novo):
+
+```elixir
+Integer.to_string(42)    # => "42"   (número -> string)
+String.to_integer("42")  # => 42     (string -> número)
+Float.to_string(3.14)    # => "3.14"
+```
+
+## 📖 Comparações
+
+Os operadores de comparação funcionam entre números e devolvem um booleano. Uma sutileza
+importante: `==` compara por **valor** (ignorando se é inteiro ou float), enquanto `===` é
+**estrito** (o tipo também precisa bater):
+
+```elixir
+1 == 1.0    # => true   (mesmo valor)
+1 === 1.0   # => false  (um é integer, o outro float)
+1 != 2      # => true
+2 > 1       # => true
+```
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite, linha por linha, observando cada resultado:
+
+```elixir
+# 1. Inteiros não estouram
+iex> 2 ** 100
+1267650600228229401496703205376
+
+# 2. Divisão sempre vira float
+iex> 8 / 2
+4.0
+iex> div(8, 2)
+4
+
+# 2b. Arredondar para N casas e o perigo do == com floats
+iex> Float.round(10 / 3, 2)
+3.33
+iex> 0.1 + 0.2 == 0.3
+false
+
+# 3. true, false e nil são atoms
+iex> is_atom(true)
+true
+iex> is_atom(nil)
+true
+
+# 4. Interpolação e concatenação
+iex> nome = "Bia"
+"Bia"
+iex> "Olá, #{nome}!"
+"Olá, Bia!"
+iex> "abc" <> "def"
+"abcdef"
+
+# 5. Bytes vs caracteres
+iex> byte_size("ção")
+5
+iex> String.length("ção")
+3
+
+# 6. Convertendo de ida e volta
+iex> Integer.to_string(255)
+"255"
+iex> String.to_integer("255")
+255
+
+# 7. Comparação fraca vs estrita
+iex> 1 == 1.0
+true
+iex> 1 === 1.0
+false
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Somar string com número.** O `+` é só para números. `"1" + 1` não "concatena nem
+converte" — ele explode:
+
+```elixir
+iex> "1" + 1
+** (ArithmeticError) bad argument in arithmetic expression: "1" + 1
+```
+
+Se a intenção era juntar texto, use **interpolação** (`"#{1}1"`) ou converta antes com
+`String.to_integer("1") + 1`.
+:::
+
+:::warning
+**Concatenar string com número usando `<>`.** O operador `<>` exige strings dos dois lados:
+
+```elixir
+iex> idade = 30
+iex> "Idade: " <> idade
+** (ArgumentError) construction of binary failed: ... expected a binary but got: 30
+```
+
+Solução: use interpolação — `"Idade: #{idade}"` — ou converta o número com
+`Integer.to_string(idade)`.
+:::
+
+:::warning
+**Converter uma string que não é número.** `String.to_integer/1` espera um texto que
+represente um inteiro inteiro:
+
+```elixir
+iex> String.to_integer("12a")
+** (ArgumentError) errors were found at the given arguments:
+  * 1st argument: not a textual representation of an integer
+```
+:::
+
+- **Confundir `/` com divisão inteira.** Lembre que `/` sempre devolve float; para o
+  quociente inteiro use `div/2`.
+- **Confundir `==` com `===`.** `1 == 1.0` é `true`, mas `1 === 1.0` é `false`. Use o
+  estrito quando o tipo importar.
+- **Achar que aspas simples fazem string.** Aspas simples criam uma **charlist**, não uma
+  string. No dia a dia, use sempre aspas duplas.
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Crie uma variável `linguagem = "Elixir"` e use **interpolação** para montar a
+string `"Estou aprendendo Elixir"`.
+
+**2. 🟢** Sem rodar, **preveja** o resultado de cada expressão e depois confira no IEx:
+
+```elixir
+10 / 2
+div(10, 2)
+rem(10, 3)
+```
+
+**3. 🟡** Dado `texto = "100"`, converta-o para inteiro, **some 50** ao resultado e
+converta de volta para string. O resultado final deve ser a string `"150"`.
+
+**4. 🟡** Explique, em uma frase, por que `is_atom(false)` devolve `true`. Depois confirme
+no IEx.
+
+**5. 🔴** Sem rodar, **preveja** o resultado de cada linha e justifique:
+
+```elixir
+1 == 1.0
+1 === 1.0
+nil || "fallback"
+false || 0
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+linguagem = "Elixir"
+"Estou aprendendo #{linguagem}"   # => "Estou aprendendo Elixir"
+```
+
+**2.**
+
+```elixir
+10 / 2      # => 5.0   (o `/` sempre devolve float)
+div(10, 2)  # => 5     (divisão inteira)
+rem(10, 3)  # => 1     (resto de 10 ÷ 3)
+```
+
+**3.**
+
+```elixir
+texto = "100"
+numero = String.to_integer(texto)   # => 100
+soma = numero + 50                  # => 150
+Integer.to_string(soma)             # => "150"
+```
+
+Em uma linha só, usando interpolação para a conversão final:
+
+```elixir
+"#{String.to_integer("100") + 50}"  # => "150"
+```
+
+**4.**
+
+`is_atom(false)` devolve `true` porque `false` **é** um atom — mais precisamente, é o atom
+`:false`, ao qual a linguagem dá uma sintaxe especial.
+
+```elixir
+is_atom(false)   # => true
+```
+
+**5.**
+
+```elixir
+1 == 1.0          # => true   (mesmo valor; `==` ignora o tipo)
+1 === 1.0         # => false  (`===` é estrito: integer ≠ float)
+nil || "fallback" # => "fallback"  (nil é falsy, então devolve o 2º operando)
+false || 0        # => 0      (false é falsy; o 2º operando, 0, é truthy e é devolvido)
+```
+
+Repare na última: em Elixir, **`0` é truthy** (apenas `false` e `nil` são falsy). Quem vem
+de outras linguagens costuma se enganar achando que zero seria "falso".
+
+</details>
+
+## 📌 Resumo
+
+- **Inteiros** têm **precisão arbitrária** — não estouram. `/` sempre dá float; use `div/2`
+  e `rem/2` para divisão e resto inteiros.
+- **Floats** seguem o ponto flutuante de 64 bits (com a imprecisão habitual). `round/1` e
+  `trunc/1` levam de volta a inteiro; `Float.round/2` arredonda para N casas. **Cuidado** ao
+  comparar floats calculados com `==` (`0.1 + 0.2 == 0.3` é `false`).
+- **Tuplas** `{a, b}`, **listas** `[1, 2, 3]` e **maps** `%{chave: valor}` agrupam vários
+  valores — apresentadas aqui só de prévia, aprofundadas no
+  [Módulo 04](/docs/estruturas-abstracoes).
+- **Atoms** (`:ok`, `:error`) são constantes que valem o próprio nome — e `true`, `false` e
+  `nil` são, no fundo, atoms.
+- **Strings** são _binaries_ UTF-8 (`is_binary/1`). Junte com `<>` e injete valores com
+  `#{...}`. **Charlists** (aspas simples) são outra coisa — evite-as no dia a dia.
+- Cheque tipos com `is_integer/1`, `is_atom/1`, `is_binary/1` e converta com
+  `Integer.to_string/1`, `String.to_integer/1` etc.
+- `==` compara por valor; `===` é estrito quanto ao tipo.
+
+## ➡️ Próximos passos
+
+Agora que você conhece os tipos de dados, a próxima pergunta é: o que acontece quando você
+"muda" um deles? A resposta vai contra tudo que a POO ensinou — em Elixir, **nada se
+modifica**. Vamos entender a **imutabilidade** e como as variáveis realmente funcionam.
+
+👉 [Imutabilidade e variáveis](./imutabilidade-variaveis)

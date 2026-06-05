@@ -1,0 +1,389 @@
+---
+sidebar_position: 6
+title: "Mini-projeto: Olá, mundo funcional"
+description: "Junte tudo do módulo: crie um projeto com Mix, escreva um módulo e rode no IEx e via script."
+---
+
+# Mini-projeto: Olá, mundo funcional
+
+Chegou a hora de juntar tudo o que vimos neste módulo em um projeto de verdade. Nada de
+teoria nova aqui: vamos **usar as mãos**. Ao final, você terá criado um projeto com o Mix,
+escrito o seu primeiro módulo e rodado o código de **duas** formas diferentes — pelo IEx e
+por um script. É o seu "Olá, mundo", mas do jeito funcional.
+
+## 🎯 O que você vai aprender
+
+- Como criar um projeto do zero com `mix new`.
+- Como escrever um **módulo** com uma **função** que recebe um argumento e devolve uma string.
+- Como carregar o projeto no IEx com `iex -S mix` e chamar a sua função.
+- Como escrever um **script** `.exs` e executá-lo com `mix run`.
+- A diferença prática entre o **REPL interativo** e um **script** que roda e termina.
+
+## 📖 Passo 1: criar o projeto com `mix new`
+
+Abra o terminal, vá para a pasta onde você guarda seus projetos e rode:
+
+```bash
+mix new saudacao
+```
+
+O Mix cria a estrutura básica de um projeto Elixir:
+
+```bash
+* creating README.md
+* creating .formatter.exs
+* creating .gitignore
+* creating mix.exs
+* creating lib
+* creating lib/saudacao.ex
+* creating test
+* creating test/test_helper.exs
+* creating test/saudacao_test.exs
+
+Your Mix project was created successfully.
+```
+
+Entre na pasta criada:
+
+```bash
+cd saudacao
+```
+
+Os dois arquivos que mais nos interessam agora:
+
+- `mix.exs` — a "ficha técnica" do projeto (nome, versão, dependências). Por enquanto, não
+  vamos tocar nele.
+- `lib/saudacao.ex` — onde mora o **código** do projeto. É aqui que vamos trabalhar.
+
+:::note
+O Mix já gerou um módulo `Saudacao` de exemplo dentro de `lib/saudacao.ex`. Vamos
+**substituir** o conteúdo dele pelo nosso. Repare no padrão: o arquivo `saudacao.ex` (em
+minúsculas) contém o módulo `Saudacao` (em `PascalCase`). Essa correspondência entre nome de
+arquivo e nome de módulo é uma convenção forte em Elixir — siga-a sempre.
+:::
+
+## 📖 Passo 2: escrever o módulo `Saudacao`
+
+Abra `lib/saudacao.ex` no seu editor e deixe o conteúdo **exatamente** assim:
+
+```elixir
+defmodule Saudacao do
+  @moduledoc """
+  Funções para gerar mensagens de saudação.
+  """
+
+  @doc """
+  Recebe um `nome` e devolve uma string de saudação.
+
+  ## Exemplos
+
+      iex> Saudacao.ola("Carlos")
+      "Olá, Carlos! Bem-vindo ao mundo funcional. 🎉"
+
+  """
+  def ola(nome) do
+    "Olá, #{nome}! Bem-vindo ao mundo funcional. 🎉"
+  end
+end
+```
+
+Vamos ler esse código com calma, peça por peça:
+
+- `defmodule Saudacao do ... end` define um **módulo**. Pense no módulo como uma "caixa" que
+  agrupa funções relacionadas. Aqui ele guarda tudo que tem a ver com saudações.
+- `@moduledoc` e `@doc` são **documentação** — texto que descreve o módulo e a função. Não é
+  comentário comum: o Elixir guarda esse texto e você consegue lê-lo de dentro do IEx (vamos
+  ver como).
+- `def ola(nome) do ... end` define a **função** `ola`, que recebe **um** argumento (`nome`).
+- A última expressão do corpo é o que a função **devolve** — não existe `return` em Elixir.
+  Aqui, devolvemos uma string.
+- `"Olá, #{nome}!"` usa **interpolação de string**: o `#{nome}` é substituído pelo valor da
+  variável `nome` dentro da string.
+
+:::note
+Quando falamos da função, escrevemos `ola/1`. Esse `/1` é a **aridade**: o número de
+argumentos que a função recebe. Em Elixir, `ola/1` e um eventual `ola/2` seriam funções
+**diferentes**, mesmo compartilhando o nome `ola`. Você verá essa notação o curso inteiro.
+:::
+
+## 📖 Passo 3: rodar no IEx com `iex -S mix`
+
+Em vez de abrir o IEx "pelado", abra-o **com o seu projeto carregado**. Dentro da pasta
+`saudacao`, rode:
+
+```bash
+iex -S mix
+```
+
+O `-S mix` diz ao IEx: "antes de começar, compile e carregue este projeto Mix". Agora todos
+os módulos do projeto estão disponíveis. Chame a sua função:
+
+```elixir
+iex> Saudacao.ola("Carlos")
+# => "Olá, Carlos! Bem-vindo ao mundo funcional. 🎉"
+```
+
+Funcionou! Experimente com outros nomes — cada chamada devolve uma **nova** string, sem
+alterar nada:
+
+```elixir
+iex> Saudacao.ola("Ana")
+# => "Olá, Ana! Bem-vindo ao mundo funcional. 🎉"
+iex> Saudacao.ola("Mundo")
+# => "Olá, Mundo! Bem-vindo ao mundo funcional. 🎉"
+```
+
+Lembra do `@doc` que escrevemos? Você pode lê-lo direto no IEx com o helper `h`:
+
+```elixir
+iex> h Saudacao.ola
+```
+
+E, se você editar o arquivo `lib/saudacao.ex` enquanto o IEx está aberto, não precisa
+fechar e reabrir — basta recompilar:
+
+```elixir
+iex> recompile()
+```
+
+## 📖 Passo 4: rodar como script com `mix run`
+
+O IEx é ótimo para experimentar, mas às vezes você quer um programa que **roda do início ao
+fim e termina** — um script. Crie, na raiz do projeto, um arquivo chamado `run.exs` com este
+conteúdo:
+
+```elixir
+nome = "Carlos"
+
+Saudacao.ola(nome)
+|> IO.puts()
+```
+
+Duas coisas novas aqui:
+
+- A extensão `.exs` (com `s` de _script_) sinaliza um arquivo feito para ser **executado
+  direto**, sem virar um `.beam` compilado em disco — diferente do `.ex` do módulo.
+- `IO.puts/1` **imprime** a string na tela. Repare na diferença: no IEx, o valor de retorno
+  já aparecia sozinho; em um script, nada é mostrado a menos que você **mande** imprimir.
+
+Usamos o operador **pipe** `|>` para passar o resultado de `Saudacao.ola(nome)` como
+primeiro argumento de `IO.puts`. Lê-se de cima para baixo: "calcule a saudação, **então**
+imprima". Agora rode o script:
+
+```bash
+mix run run.exs
+```
+
+Saída:
+
+```bash
+Olá, Carlos! Bem-vindo ao mundo funcional. 🎉
+```
+
+:::note
+Por que `mix run run.exs` e não só `elixir run.exs`? Porque `mix run` **carrega o seu
+projeto** antes de executar o script — por isso o script enxerga o módulo `Saudacao`. Um
+`elixir run.exs` puro não saberia onde encontrar `Saudacao`.
+:::
+
+## 🧪 Experimente no IEx
+
+Com o IEx aberto (`iex -S mix`) na pasta do projeto, digite linha por linha e observe cada
+resultado:
+
+```elixir
+# 1. Chamando a função
+iex> Saudacao.ola("Bia")
+"Olá, Bia! Bem-vindo ao mundo funcional. 🎉"
+
+# 2. O retorno é só um valor — você pode guardá-lo numa variável
+iex> mensagem = Saudacao.ola("Léo")
+"Olá, Léo! Bem-vindo ao mundo funcional. 🎉"
+
+# 3. ...e usá-lo depois
+iex> String.upcase(mensagem)
+"OLÁ, LÉO! BEM-VINDO AO MUNDO FUNCIONAL. 🎉"
+
+# 4. Lendo a documentação que você mesmo escreveu
+iex> h Saudacao.ola
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **`** (CompileError) ... module Saudacao is not loaded`** ao rodar o script direto com
+  `elixir run.exs`. Use `mix run run.exs`: é o `mix run` que carrega o seu projeto antes de
+  executar o script.
+- **Rodar `mix new saudacao` ou `iex -S mix` na pasta errada.** O `iex -S mix` precisa ser
+  executado **dentro** da pasta do projeto (onde está o `mix.exs`). Se vir um erro dizendo
+  que não encontrou um projeto Mix, confira em qual pasta você está.
+- **Confundir `.ex` e `.exs`.** Use `.ex` para módulos do projeto (em `lib/`) e `.exs` para
+  scripts e testes. O script não precisa estar dentro de `lib/`.
+- **Esquecer o `IO.puts` no script.** No IEx o valor aparece sozinho; em um script, se você
+  não **mandar** imprimir, nada aparece na tela — mesmo que a função tenha rodado.
+- **Editar o módulo e não ver a mudança no IEx.** O IEx não recarrega sozinho. Rode
+  `recompile()` (ou feche com `Ctrl+C` duas vezes e reabra).
+:::
+
+## ✏️ Desafios extras
+
+O projeto inteiro já foi o seu exercício principal. Para fixar de verdade, encare estes
+desafios — tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Crie uma função `ola/2` no mesmo módulo `Saudacao` que receba o `nome` **e** uma
+`saudacao` (por exemplo, `"E aí"`), **nessa ordem**, e devolva algo como `"E aí, Carlos!"`.
+Lembre-se: `ola/1` e `ola/2` convivem no mesmo módulo. Mantenha a `ola/1` (e seu `@moduledoc`
+/ `@doc`) que você já escreveu — apenas **acrescente** a nova cláusula.
+
+**2. 🟡** Crie um módulo `SaudacaoHorario` com uma função `ola(nome, hora)` que varia
+conforme a `hora` (um número de 0 a 23): `"Bom dia"` das 5 às 11, `"Boa tarde"` das 12 às 17
+e `"Boa noite"` no resto. Use **guards** (`when`) para isso.
+
+**3. 🟡** Escreva um script `lista.exs` que saúde uma **lista** de nomes de uma vez. Dado
+`["Ana", "Bruno", "Carla"]`, ele deve imprimir uma linha de saudação para cada nome. Use
+`Enum.map/2` para transformar a lista e `Enum.each/2` (ou `IO.puts`) para imprimir.
+
+**4. 🔴** Sem rodar, **preveja** o que cada bloco imprime e depois confira:
+
+```elixir
+nome = "Ana"
+Saudacao.ola(nome)        # bloco A: dentro do IEx
+```
+
+```elixir
+nome = "Ana"
+Saudacao.ola(nome)        # bloco B: dentro de um script .exs, sem IO.puts
+```
+
+Explique, em uma frase, por que o bloco A "mostra" a saudação e o bloco B não imprime nada.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Adicione a nova cláusula ao módulo, **sem remover** a `ola/1` nem os docs que você já
+escreveu (as duas funções convivem porque têm **aridades** diferentes). Repare que o
+enunciado pede o `nome` **primeiro** e a `saudacao` depois — defina os parâmetros nessa mesma
+ordem e ajuste a interpolação de acordo:
+
+```elixir
+defmodule Saudacao do
+  @moduledoc """
+  Funções para gerar mensagens de saudação.
+  """
+
+  @doc """
+  Recebe um `nome` e devolve uma string de saudação.
+
+  ## Exemplos
+
+      iex> Saudacao.ola("Carlos")
+      "Olá, Carlos! Bem-vindo ao mundo funcional. 🎉"
+
+  """
+  def ola(nome) do
+    "Olá, #{nome}! Bem-vindo ao mundo funcional. 🎉"
+  end
+
+  @doc """
+  Recebe um `nome` e uma `saudacao` (nessa ordem) e devolve a saudação personalizada.
+
+  ## Exemplos
+
+      iex> Saudacao.ola("Carlos", "E aí")
+      "E aí, Carlos!"
+
+  """
+  def ola(nome, saudacao) do
+    "#{saudacao}, #{nome}!"
+  end
+end
+```
+
+```elixir
+iex> Saudacao.ola("Carlos", "E aí")
+"E aí, Carlos!"
+```
+
+:::tip[Ordem dos argumentos importa]
+Como o enunciado define o `nome` como **primeiro** parâmetro, a chamada fica
+`Saudacao.ola("Carlos", "E aí")` — o nome vem antes da saudação. Se você invertesse a ordem
+na definição (`def ola(saudacao, nome)`), teria que chamar `Saudacao.ola("E aí", "Carlos")`
+para obter o mesmo resultado. Em Elixir os argumentos são **posicionais**: quem chama precisa
+respeitar a ordem que a função declarou.
+:::
+
+**2.** Um módulo novo, usando guards para escolher o período:
+
+```elixir
+defmodule SaudacaoHorario do
+  def periodo(hora) when hora >= 5 and hora < 12, do: "Bom dia"
+  def periodo(hora) when hora >= 12 and hora < 18, do: "Boa tarde"
+  def periodo(_hora), do: "Boa noite"
+
+  def ola(nome, hora) do
+    "#{periodo(hora)}, #{nome}!"
+  end
+end
+```
+
+```elixir
+iex> SaudacaoHorario.ola("Carlos", 9)
+"Bom dia, Carlos!"
+iex> SaudacaoHorario.ola("Carlos", 15)
+"Boa tarde, Carlos!"
+iex> SaudacaoHorario.ola("Carlos", 22)
+"Boa noite, Carlos!"
+```
+
+A última cláusula (`periodo(_hora)`) funciona como "caso padrão": ela casa com qualquer hora
+que não tenha caído nos guards anteriores.
+
+**3.** Crie `lista.exs` na raiz do projeto:
+
+```elixir
+nomes = ["Ana", "Bruno", "Carla"]
+
+nomes
+|> Enum.map(fn nome -> Saudacao.ola(nome) end)
+|> Enum.each(&IO.puts/1)
+```
+
+Rode com `mix run lista.exs`. Saída:
+
+```bash
+Olá, Ana! Bem-vindo ao mundo funcional. 🎉
+Olá, Bruno! Bem-vindo ao mundo funcional. 🎉
+Olá, Carla! Bem-vindo ao mundo funcional. 🎉
+```
+
+Aqui `Enum.map/2` **transforma** a lista de nomes numa lista de saudações, e `Enum.each/2`
+percorre essa nova lista imprimindo cada uma. O `&IO.puts/1` é uma forma curta de escrever
+`fn linha -> IO.puts(linha) end`.
+
+**4.** No bloco A (IEx), o REPL **avalia cada expressão e exibe o valor de retorno**
+automaticamente — por isso a saudação aparece. No bloco B (script), a string é calculada mas
+**ninguém manda imprimir**: sem `IO.puts`, o valor é descartado silenciosamente e nada surge
+na tela.
+
+</details>
+
+## 📌 Resumo
+
+- `mix new nome` cria a estrutura de um projeto: o código vai em `lib/`, e o `mix.exs` é a
+  ficha técnica.
+- Um arquivo `.ex` em `lib/` define um **módulo** com **funções**; o nome do arquivo segue o
+  nome do módulo.
+- Funções **devolvem** a última expressão avaliada (sem `return`), e strings usam
+  **interpolação** com `#{...}`.
+- `iex -S mix` abre o IEx **com o projeto carregado** — ótimo para experimentar de forma
+  interativa; use `recompile()` após editar o código.
+- Um script `.exs` rodado com `mix run arquivo.exs` executa do início ao fim e termina;
+  nele, você precisa de `IO.puts` para **mostrar** algo na tela.
+
+## ➡️ Próximos passos
+
+Você já tem o ambiente montado, sabe criar projetos e rodar código de duas formas. Agora vem
+a parte mais divertida: mergulhar na linguagem em si — tipos de dados, funções, pattern
+matching e tudo que torna o Elixir tão prazeroso de escrever.
+
+👉 [Fundamentos da linguagem](/docs/fundamentos-elixir)

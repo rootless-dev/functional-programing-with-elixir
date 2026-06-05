@@ -1,0 +1,84 @@
+---
+sidebar_position: 1
+title: "Ambiente de desenvolvimento"
+description: "Visao geral do modulo: instalar Elixir, conhecer o IEx, criar projetos com Mix e usar as ferramentas."
+---
+
+# Ambiente de desenvolvimento
+
+Antes de escrever qualquer linha de código de verdade, precisamos deixar a sua máquina
+pronta para programar em Elixir. Boa notícia: o ferramental do Elixir é enxuto, oficial e
+muito bem integrado — em poucos minutos você terá tudo funcionando. Este módulo é o seu
+ponto de partida.
+
+## 🎯 O que você vai aprender
+
+- Como **instalar** o Erlang e o Elixir na sua máquina, sem dor de cabeça.
+- Como usar o **IEx**, o console interativo onde você vai experimentar tudo o que aprender.
+- Como criar e organizar projetos com o **Mix**, a ferramenta oficial de build do Elixir.
+- Quais **ferramentas** acompanham o ecossistema (formatador, compilador, gerenciador de
+  pacotes) e para que servem.
+- Como juntar tudo em um **mini-projeto** de aquecimento.
+
+## 📖 Por que começar pelo ambiente
+
+É tentador pular direto para a sintaxe, mas ter o ambiente certo desde o início muda a sua
+experiência de aprendizado. Com o Elixir instalado e o IEx aberto ao lado destas lições,
+você consegue **testar cada exemplo na hora** — e é testando, errando e corrigindo que a
+linguagem realmente entra na cabeça.
+
+O ecossistema gira em torno de duas ferramentas que você vai usar o curso inteiro:
+
+- **IEx** (_Interactive Elixir_) — um REPL, ou seja, um console que lê o que você digita,
+  avalia e mostra o resultado. É o seu laboratório para brincar com pattern matching, listas,
+  funções e tudo mais.
+- **Mix** — a ferramenta que cria projetos, compila o código, roda os testes, gerencia
+  dependências e automatiza tarefas. Todo projeto Elixir "de verdade" nasce de um `mix new`.
+
+:::tip[Vindo de POO]
+Se você vem do mundo Java ou C#, pense no **Mix** como um `Maven`/`Gradle` ou o `dotnet CLI`,
+só que muito mais simples e já incluído na linguagem — não há nada para configurar à parte.
+E o **IEx** é como aquele console interativo que algumas linguagens têm, mas turbinado: você
+pode carregar seu projeto inteiro dentro dele e chamar suas funções na mão enquanto desenvolve.
+:::
+
+## 📖 Roteiro do módulo
+
+Faça as lições na ordem abaixo. Cada uma assume que você concluiu a anterior, e juntas elas
+levam você de "máquina vazia" até "primeiro projeto rodando".
+
+- **[Instalação](./instalacao)** — instalar o Erlang e o Elixir e confirmar que está tudo no
+  lugar.
+- **[O REPL IEx](./iex-repl)** — dominar o console interativo, seu companheiro de todos os dias.
+- **[Mix — primeiro projeto](./mix-primeiro-projeto)** — criar, compilar e entender a estrutura
+  de um projeto.
+- **[Ferramentas](./ferramentas)** — conhecer o formatador, o compilador e o gerenciador de
+  dependências que vêm junto.
+- **[Mini-projeto](./mini-projeto)** — colocar a mão na massa e amarrar tudo o que viu no módulo.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Pular a instalação do Erlang.** O Elixir roda sobre a máquina virtual do Erlang (a BEAM).
+  Sem o Erlang instalado, o Elixir não funciona — por isso a lição de instalação cuida dos dois.
+- **Esquecer de confirmar a instalação.** Depois de instalar, sempre rode `elixir --version`
+  para ter certeza de que o sistema encontra o executável. Pular esse passo é a causa número um
+  de frustração logo no começo.
+- **Querer um editor ou IDE complicado agora.** Você não precisa de nada além de um editor de
+  texto e do terminal para este módulo. Ferramentas avançadas podem esperar.
+:::
+
+## 📌 Resumo
+
+- O ambiente Elixir é **oficial, enxuto e integrado**: instalou, está pronto para usar.
+- Você vai conviver com duas ferramentas centrais: o **IEx** (console interativo) e o **Mix**
+  (build e gerenciamento de projetos).
+- Siga o roteiro do módulo na ordem — da **instalação** ao **mini-projeto** — testando cada
+  exemplo no IEx para fixar o aprendizado.
+
+## ➡️ Próximos passos
+
+Vamos começar pelo começo: deixar o Erlang e o Elixir instalados e funcionando na sua máquina.
+É rápido e, ao final, você já poderá abrir o IEx pela primeira vez.
+
+👉 [Instalando Erlang e Elixir](./instalacao)

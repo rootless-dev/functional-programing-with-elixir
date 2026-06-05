@@ -1,0 +1,912 @@
+---
+sidebar_position: 4
+title: "Queries e resolvers"
+description: "Expor dados com queries e resolver cada campo conectando ao seu contexto Elixir."
+---
+
+# Queries e resolvers
+
+Na lição anterior descrevemos o **mundo** da nossa API: os tipos, os campos, o contrato. Mas
+um schema cheio de tipos ainda não devolve dado nenhum — é uma planta sem a casa construída.
+Agora chega a parte que dá vida a tudo: as **queries** (as portas de leitura) e os
+**resolvers** (as funções que efetivamente vão buscar os dados). É aqui que o Absinthe se
+conecta ao Elixir que você já sabe escrever.
+
+## 🎯 O que você vai aprender
+
+- O que é o bloco **`query`** do schema e como declarar campos de leitura nele.
+- O que é um **resolver** e por que ele é só uma **função comum** que devolve `{:ok, dado}`
+  ou `{:error, motivo}`.
+- Como receber **argumentos** (`arg :id, non_null(:id)`) e usá-los no resolver.
+- Como **paginar** uma lista: de `limit`/`offset` ao padrão de **cursor** (Relay connections).
+- Como resolver **associações** (campos que dependem do "pai") com **resolvers de campo**.
+- Recursos da **linguagem de query do cliente**: variáveis, fragments, aliases, introspeção e
+  diretivas (`@include`/`@skip`).
+- Como **organizar** os resolvers em módulos, em vez de espalhar funções anônimas pelo schema.
+- Como **testar** a camada GraphQL com `Absinthe.run/2` e via `conn` no **ExUnit**.
+
+:::note
+Os exemplos abaixo são **ilustrativos**: eles mostram a forma e a API correta do Absinthe,
+mas pressupõem um projeto Phoenix com Ecto rodando (como combinamos na introdução do módulo).
+Pense neles como o "esqueleto" que você preencheria com o seu próprio contexto.
+:::
+
+## 📖 O bloco `query`: as portas de leitura
+
+Toda consulta de **leitura** que a sua API oferece é declarada dentro de um bloco `query` no
+schema. Cada `field` ali dentro é uma **entrada** que o cliente pode pedir pelo nome.
+
+Vamos partir do schema que já vínhamos montando, com os tipos `:post` e `:user`:
+
+```elixir
+defmodule BlogWeb.Schema do
+  use Absinthe.Schema
+
+  # Os tipos (:post, :user, ...) que definimos na lição anterior.
+  import_types BlogWeb.Schema.ContentTypes
+
+  query do
+    @desc "Lista todos os posts publicados"
+    field :posts, list_of(:post) do
+      resolve fn _parent, _args, _resolution ->
+        {:ok, Blog.Content.list_posts()}
+      end
+    end
+  end
+end
+```
+
+Leia o `field` com calma:
+
+- `:posts` é o **nome** do campo — é assim que o cliente vai chamá-lo na consulta.
+- `list_of(:post)` é o **tipo de retorno**: uma lista de `:post`.
+- O `resolve` recebe uma **função** que diz **como** obter esse dado.
+
+Do lado do cliente, a consulta correspondente é:
+
+```graphql
+query {
+  posts {
+    id
+    title
+  }
+}
+```
+
+E o Absinthe responde com **exatamente** esses campos:
+
+```json
+{
+  "data": {
+    "posts": [
+      { "id": "1", "title": "Por que Elixir" },
+      { "id": "2", "title": "Pattern matching na prática" }
+    ]
+  }
+}
+```
+
+O ponto central: o **schema** diz **o que** existe (`:posts` é uma lista de `:post`); o
+**resolver** diz **como** obter (`Blog.Content.list_posts()`). Essa separação é o coração de
+todo o capítulo.
+
+## 📖 Anatomia de um resolver
+
+Um resolver é simplesmente uma **função de três argumentos** que devolve `{:ok, dados}` ou
+`{:error, motivo}`. Nada de mágico — é o mesmo par de retorno idiomático que você usa o curso
+inteiro. Os três argumentos são sempre os mesmos:
+
+```elixir
+resolve fn parent, args, resolution ->
+  # parent     -> o valor do campo "pai" (nil no nível raiz da query)
+  # args       -> um map com os argumentos que o cliente passou
+  # resolution -> metadados da resolução (inclui o context, autenticação etc.)
+  {:ok, dados}
+end
+```
+
+- **`parent`** (também chamado de _root_ ou _source_) é o dado do nível acima. No topo da
+  query ele é `nil`; mas quando o resolver é de um campo **dentro** de um tipo, `parent` é a
+  struct daquele tipo. Já já vamos usar isso para associações.
+- **`args`** é um **map** com os argumentos da consulta. Se o cliente chamou `post(id: 1)`,
+  então `args` será `%{id: 1}`. Repare como desestruturar esse map é puro pattern matching.
+- **`resolution`** carrega o **context** da requisição (onde mora o usuário autenticado, tema
+  da lição de _Context e autenticação_) e outros metadados. No começo você quase não mexe nele.
+
+O retorno é a parte mais importante e a que mais gera confusão para quem vem de POO:
+
+- `{:ok, valor}` — deu certo, aqui está o dado.
+- `{:error, motivo}` — deu errado; o `motivo` vira um erro na resposta GraphQL.
+
+:::tip[Vindo de POO]
+Se você pensar num resolver como o **corpo de um método de controller** (um _action_ no
+Spring ou no Rails), acerta a intuição: ele recebe parâmetros e devolve dados. Mas há duas
+diferenças que mudam tudo.
+
+Primeira: no REST, **um** controller monta **toda** a resposta de um endpoint. No GraphQL,
+cada **campo** tem o seu próprio resolver — a resposta é montada por **vários** resolvers
+pequenos que o Absinthe orquestra e encaixa. Em vez de um método gordo que devolve um DTO
+pronto, você escreve muitas funçõezinhas focadas.
+
+Segunda: você **não** faz `return response`, **não** seta status HTTP, **não** serializa JSON
+na mão. O resolver só devolve `{:ok, dado}` (geralmente uma struct do Ecto) e o Absinthe cuida
+de pegar daquela struct **apenas** os campos que o cliente pediu. Você devolve dado bruto; o
+schema faz a forma.
+:::
+
+## 📖 Recebendo argumentos com `arg`
+
+Listar tudo é útil, mas o cliente quase sempre quer **um** item específico, ou filtrar. Para
+isso o campo declara **argumentos** com `arg`, e o resolver os recebe no map `args`.
+
+```elixir
+query do
+  @desc "Lista todos os posts"
+  field :posts, list_of(:post) do
+    resolve fn _parent, _args, _resolution ->
+      {:ok, Blog.Content.list_posts()}
+    end
+  end
+
+  @desc "Busca um post pelo id"
+  field :post, :post do
+    arg :id, non_null(:id)
+
+    resolve fn _parent, %{id: id}, _resolution ->
+      case Blog.Content.get_post(id) do
+        nil -> {:error, "post #{id} não encontrado"}
+        post -> {:ok, post}
+      end
+    end
+  end
+end
+```
+
+Três detalhes valem ouro aqui:
+
+- `arg :id, non_null(:id)` declara um argumento **obrigatório**: o `non_null` faz o Absinthe
+  **rejeitar** a consulta antes mesmo de chamar o resolver se o `id` não vier. Validação de
+  forma de graça — bem no espírito do pattern matching que você já conhece.
+- No `resolve`, repare em `%{id: id}` no lugar do segundo argumento: estamos **desestruturando**
+  o map de argumentos direto na cabeça da função. Se o `id` veio, ele já cai na variável `id`.
+- Quando o post não existe, devolvemos `{:error, "..."}` em vez de deixar estourar. O Absinthe
+  transforma isso num erro estruturado na resposta — o cliente recebe uma mensagem clara.
+
+Do lado do cliente, a consulta passa o argumento entre parênteses:
+
+```graphql
+query {
+  post(id: 1) {
+    title
+    body
+  }
+}
+```
+
+:::note
+Você pode dar um **valor padrão** a um argumento com `default_value:`. Por exemplo, para
+paginação: `arg :limit, :integer, default_value: 20`. Se o cliente não passar `limit`, o
+resolver recebe `20` no map de `args`.
+:::
+
+## 📖 Paginação: do `limit`/`offset` ao cursor
+
+Devolver uma lista **inteira** funciona com poucos registros, mas não escala: ninguém quer
+trazer dez mil posts numa requisição. Por isso toda API de leitura séria **pagina**. Há duas
+famílias de abordagem, e vale conhecer as duas.
+
+### Paginação por `limit`/`offset`
+
+A mais simples é a que você já conhece de SQL: o cliente diz **quantos** itens quer (`limit`) e
+**a partir de qual posição** (`offset`). No schema, são só dois argumentos:
+
+```elixir
+query do
+  @desc "Lista posts paginados por offset"
+  field :posts, list_of(:post) do
+    arg :limit, :integer, default_value: 20
+    arg :offset, :integer, default_value: 0
+
+    resolve fn _parent, %{limit: limit, offset: offset}, _resolution ->
+      {:ok, Blog.Content.list_posts(limit: limit, offset: offset)}
+    end
+  end
+end
+```
+
+É direto e familiar. O problema aparece em listas que **mudam** enquanto o usuário navega: se
+alguém insere um post enquanto você avança do `offset: 20` para o `offset: 40`, um item pode
+**repetir** ou **sumir** entre páginas. Para muitos casos isso é tolerável; para feeds e listas
+muito dinâmicas, não.
+
+### Paginação por cursor (o padrão Relay/Connections)
+
+A alternativa robusta é a **paginação por cursor**, popularizada pela especificação **Relay**
+(o cliente GraphQL do Facebook) e hoje um padrão de mercado. Em vez de "pule N e pegue M", o
+cliente diz "pegue os **primeiros** M itens **depois deste cursor**". O **cursor** é uma
+etiqueta opaca que aponta para uma posição estável na lista (geralmente derivada de um `id` ou
+timestamp), então inserções e remoções não bagunçam a navegação.
+
+O formato Relay tem um vocabulário próprio. Em vez de devolver a lista crua, você devolve uma
+**connection** com esta forma:
+
+- **`edges`** — a lista de "arestas"; cada **edge** embrulha um item.
+- **`node`** — o item de verdade dentro de cada edge (o seu `:post`).
+- **`cursor`** — a etiqueta opaca daquele edge, usada para pedir "o que vem depois".
+- **`pageInfo`** — metadados da página: `hasNextPage`, `hasPreviousPage`, `endCursor`...
+
+Conceitualmente, os tipos ficam assim no schema (forma simplificada, sem resolvers):
+
+```elixir
+object :post_connection do
+  field :edges, list_of(:post_edge)
+  field :page_info, non_null(:page_info)
+end
+
+object :post_edge do
+  field :node, non_null(:post)
+  field :cursor, non_null(:string)
+end
+
+object :page_info do
+  field :has_next_page, non_null(:boolean)
+  field :has_previous_page, non_null(:boolean)
+  field :end_cursor, :string
+  field :start_cursor, :string
+end
+
+query do
+  field :posts, :post_connection do
+    arg :first, :integer
+    arg :after, :string
+    # resolver devolveria %{edges: [...], page_info: %{...}}
+  end
+end
+```
+
+E a consulta do cliente reflete essa estrutura, pedindo o `node` dentro de cada `edge` e o
+`pageInfo` para saber se há mais páginas:
+
+```graphql
+query {
+  posts(first: 20, after: "Y3Vyc29yOjQy") {
+    edges {
+      cursor
+      node {
+        id
+        title
+      }
+    }
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+  }
+}
+```
+
+Para avançar, o cliente pega o `endCursor` da resposta e o passa como `after` na próxima
+consulta. Como o cursor aponta para um item **específico** (e não para uma posição numérica),
+a navegação fica estável mesmo com a lista mudando embaixo.
+
+:::tip[Vindo de POO]
+Se você paginou com `Pageable` no Spring Data (`page`/`size`) ou com Kaminari/`will_paginate`
+no Rails, reconhece o `limit`/`offset` na hora. A paginação por **cursor** é a mesma ideia de
+"keyset pagination" (paginação por chave) que bancos recomendam para tabelas grandes — só que o
+GraphQL padronizou o **formato da resposta** (edges/node/pageInfo) via Relay, em vez de cada
+API inventar o seu. Existe a lib `absinthe_relay` que gera esses tipos de connection para você;
+aqui mostramos a **forma** para você entender o padrão antes de adotar a ferramenta.
+:::
+
+## 📖 Resolvers de campo: resolvendo associações
+
+Até aqui resolvemos campos no **topo** da query. Mas e os campos **dentro** de um tipo? Pense
+no campo `:author` de um `:post`, ou em `:comments`. Esses campos também têm resolvers — e é
+aqui que o argumento **`parent`** entra em cena.
+
+Quando o cliente pede `post { author { name } }`, o Absinthe:
+
+1. Resolve `post` e obtém a struct `%Post{}`.
+2. Para o campo `author`, chama o resolver **passando aquele `%Post{}` como `parent`**.
+
+Então o resolver do `author` recebe o post "pai" e usa o `author_id` dele para buscar o autor:
+
+```elixir
+object :post do
+  field :id, non_null(:id)
+  field :title, :string
+  field :body, :string
+
+  @desc "O autor do post"
+  field :author, :user do
+    resolve fn post, _args, _resolution ->
+      # `post` é o %Post{} que veio do campo de cima (o parent).
+      {:ok, Blog.Accounts.get_user(post.author_id)}
+    end
+  end
+end
+```
+
+Há um atalho muito comum para o caso simples em que o campo só precisa **ler um valor do
+parent** (sem ir ao banco): nem precisa de resolver explícito — basta uma função que extrai o
+campo, ou deixar o Absinthe ler o valor pela convenção de nomes. Mas o padrão acima (buscar
+uma associação no banco) é o que você mais vai ver.
+
+Com isso, o cliente pode **atravessar o grafo** numa única consulta:
+
+```graphql
+query {
+  post(id: 1) {
+    title
+    author {
+      name
+      email
+    }
+  }
+}
+```
+
+Cada nível dessa árvore é resolvido por um resolver diferente, e o `parent` é o fio que liga
+um nível ao próximo. **Esse** é o "grafo" do GraphQL na prática.
+
+:::warning
+Resolver associação assim, **um item por vez**, funciona — mas se você listar muitos posts e
+pedir o `author` de cada um, vai disparar **uma consulta ao banco por post**. É o famoso
+problema **N+1**, e tem uma lição inteira dedicada a resolvê-lo de forma elegante com o
+**Dataloader**. Por ora, saiba que ele existe; vamos atacá-lo no momento certo.
+:::
+
+## 📖 A linguagem de query do lado do cliente
+
+Até aqui escrevemos consultas com valores **embutidos** no texto da query — `post(id: 1)`. Isso
+é ótimo para aprender, mas clientes de verdade (Apollo, Relay, urql) raramente fazem assim. A
+linguagem GraphQL tem alguns recursos do **lado do cliente** que valem conhecer, porque você
+vai esbarrar neles no GraphiQL e na documentação. Eles não mudam nada no seu schema Elixir — são
+puramente da consulta.
+
+### Variáveis: parametrizando a query
+
+Em vez de costurar o `id` no meio do texto da consulta, o cliente declara **variáveis** no
+cabeçalho da operação (com `$nome: Tipo`) e as usa no corpo. Os valores chegam **à parte**, num
+JSON de `variables`:
+
+```graphql
+query GetProject($id: ID!) {
+  project(id: $id) {
+    id
+    title
+    description
+  }
+}
+```
+
+E o JSON de variáveis que acompanha a consulta:
+
+```json
+{
+  "id": "42"
+}
+```
+
+Repare em três coisas. Primeiro, a operação ganhou um **nome** (`GetProject`) — útil para
+logs e ferramentas. Segundo, `$id: ID!` declara a variável e seu tipo (o `!` é o `non_null`
+do lado do cliente). Terceiro, `project(id: $id)` usa a variável onde antes havia um literal.
+
+Por que clientes reais preferem variáveis a valores embutidos (_inline_)? Alguns motivos:
+
+- **Segurança e clareza.** O texto da query vira um **template fixo**; só os dados variam.
+  Isso evita "montar string" concatenando valores — a mesma boa prática que você já conhece de
+  _query parameters_ em SQL, que afasta injeção e erros de _escaping_.
+- **Cache e reaproveitamento.** Como o texto não muda, o cliente (e o servidor) pode
+  **reutilizar** a query compilada e cacheá-la por nome, trocando só as `variables`.
+- **Tipos verificados.** O Absinthe valida cada variável contra o tipo declarado (`ID!`,
+  `String`, um `input_object`...) antes de executar, recusando valores malformados na borda.
+
+No `iex`, você passa as variáveis pelo terceiro argumento de `Absinthe.run/3`, na opção
+`variables` (com chaves **string**):
+
+```elixir
+iex> Absinthe.run(
+...>   "query GetProject($id: ID!) { project(id: $id) { id title } }",
+...>   BlogWeb.Schema,
+...>   variables: %{"id" => "42"}
+...> )
+{:ok, %{data: %{"project" => %{"id" => "42", "title" => "Absinthe"}}}}
+```
+
+### Fragments e aliases
+
+Quando vários pontos da consulta pedem **o mesmo conjunto de campos**, um **fragment** evita
+repetição: você nomeia o conjunto uma vez e o "espalha" com `...nome`. E quando você quer o
+**mesmo campo duas vezes** com argumentos diferentes, um **alias** (`apelido: campo`) renomeia
+cada resultado para que não colidam:
+
+```graphql
+query {
+  recente: project(id: "1") {
+    ...projectFields
+  }
+  antigo: project(id: "2") {
+    ...projectFields
+  }
+}
+
+fragment projectFields on Project {
+  id
+  title
+  description
+}
+```
+
+O `fragment projectFields on Project` declara o pedaço reutilizável (sobre o tipo `Project`);
+os aliases `recente:` e `antigo:` fazem os dois `project` aparecerem como chaves distintas na
+resposta JSON, em vez de uma sobrescrever a outra.
+
+### Introspection: o schema se descreve
+
+GraphQL tem uma característica que o REST não tem de fábrica: o schema é **introspectável**. O
+cliente pode **perguntar ao próprio servidor** quais tipos e campos existem, usando campos
+especiais que começam com `__`. A introspeção mais simples pergunta o nome do tipo raiz de
+query:
+
+```graphql
+{
+  __schema {
+    queryType {
+      name
+    }
+  }
+}
+```
+
+Para inspecionar um tipo específico e seus campos, use `__type`:
+
+```graphql
+{
+  __type(name: "Project") {
+    name
+    fields {
+      name
+    }
+  }
+}
+```
+
+É **exatamente** esse mecanismo que o **GraphiQL** usa para montar a aba de documentação e o
+autocompletar: ao abrir, ele dispara uma grande query de introspeção, lê o schema inteiro e
+constrói a interface a partir dela. A "documentação" do GraphiQL não é um arquivo separado —
+é o seu próprio schema se descrevendo em tempo de execução.
+
+### Diretivas: `@include` e `@skip`
+
+Às vezes o cliente quer pedir um campo **só sob certa condição** — por exemplo, trazer o corpo
+do post apenas numa tela de detalhe. Em vez de manter duas queries quase iguais, ele usa as
+**diretivas** `@include(if: ...)` e `@skip(if: ...)`, controladas por uma variável booleana:
+
+```graphql
+query GetPost($id: ID!, $comDetalhes: Boolean!) {
+  post(id: $id) {
+    id
+    title
+    body @include(if: $comDetalhes)
+    author @skip(if: $comDetalhes) {
+      name
+    }
+  }
+}
+```
+
+`@include(if: $comDetalhes)` mantém o campo `body` **apenas** quando a variável é `true`;
+`@skip(if: $comDetalhes)` faz o oposto, **removendo** `author` quando ela é `true`. As duas são
+**embutidas** no GraphQL (o Absinthe já as entende, sem nada no seu schema) e deixam o cliente
+moldar a forma da resposta dinamicamente, com uma só query.
+
+:::note
+Há também a diretiva `@deprecated`, mas ela é do **lado do schema** (serve para marcar campos
+em desuso, não para filtrar a query). Vamos vê-la quando falarmos de **evolução de schema**, na
+lição de tipos.
+:::
+
+## 📖 Organizando resolvers em módulos
+
+Escrever `resolve fn ... end` direto no schema é ótimo para aprender, mas vira bagunça num
+projeto real: o schema fica longo e a lógica de busca se mistura com a descrição dos tipos. A
+prática recomendada é **mover os resolvers para módulos próprios** e referenciá-los pelo nome.
+
+Crie um módulo de resolvers — uma função pública por campo, com a mesma assinatura de três
+argumentos:
+
+```elixir
+defmodule BlogWeb.Resolvers.Content do
+  alias Blog.Content
+
+  def list_posts(_parent, _args, _resolution) do
+    {:ok, Content.list_posts()}
+  end
+
+  def get_post(_parent, %{id: id}, _resolution) do
+    case Content.get_post(id) do
+      nil -> {:error, "post #{id} não encontrado"}
+      post -> {:ok, post}
+    end
+  end
+end
+```
+
+Agora o schema fica enxuto: em vez da função anônima, passamos a referência `&Módulo.função/3`
+para o `resolve`:
+
+```elixir
+defmodule BlogWeb.Schema do
+  use Absinthe.Schema
+
+  import_types BlogWeb.Schema.ContentTypes
+
+  alias BlogWeb.Resolvers
+
+  query do
+    @desc "Lista todos os posts"
+    field :posts, list_of(:post) do
+      resolve &Resolvers.Content.list_posts/3
+    end
+
+    @desc "Busca um post pelo id"
+    field :post, :post do
+      arg :id, non_null(:id)
+      resolve &Resolvers.Content.get_post/3
+    end
+  end
+end
+```
+
+`&Resolvers.Content.list_posts/3` é só a **captura** de uma função de aridade 3 (sintaxe de
+captura que você já viu no módulo de funções). O schema volta a ser o que deve ser — uma
+**descrição** — e a lógica de busca mora onde se testa com facilidade: num módulo Elixir
+comum, que você pode chamar direto no `iex` ou cobrir com `ExUnit`.
+
+:::tip[Vindo de POO]
+Essa separação espelha o velho conselho de "controllers magros, lógica nos services". Aqui o
+**schema** é o roteamento declarativo, e os **módulos de resolvers** fazem o papel dos
+_controllers_ — finos, delegando para o **contexto** (a sua camada de domínio, o
+`Blog.Content`). O contexto é o que de fato conhece o banco; o resolver é só a ponte entre o
+GraphQL e ele.
+:::
+
+## 📖 Na prática: do schema à primeira consulta
+
+Com o projeto Phoenix + Ecto já criado e o Absinthe instalado (fizemos isso na introdução do
+módulo), o ciclo para adicionar uma query é sempre o mesmo. Supondo que o **contexto** já
+exista (gerado lá no módulo de Phoenix com algo como o comando abaixo):
+
+```bash
+# Gera o contexto Content com a entidade Post (se ainda não existir)
+mix phx.gen.context Content Post posts title:string body:text author_id:references:users
+
+mix ecto.migrate
+```
+
+O passo a passo para expor uma leitura nova:
+
+1. **Garanta o tipo** no seu módulo de tipos (`object :post do ... end`).
+2. **Crie a função** de resolver no módulo de resolvers, com assinatura `(_parent, args, _res)`.
+3. **Declare o `field`** no bloco `query` apontando para essa função com `resolve &.../3`.
+4. **Teste** abrindo o GraphiQL (a interface interativa) ou pelo `iex`.
+
+Para testar rápido **sem** cliente nenhum, você pode rodar a consulta direto pelo Absinthe no
+`iex`:
+
+```elixir
+# inicie o projeto com a aplicação carregada
+# iex -S mix
+
+iex> Absinthe.run("{ posts { id title } }", BlogWeb.Schema)
+{:ok, %{data: %{"posts" => [%{"id" => "1", "title" => "Por que Elixir"}]}}}
+```
+
+`Absinthe.run/2` recebe a **string** da consulta e o **módulo do schema**, e devolve o mesmo
+`{:ok, %{data: ...}}` que o cliente HTTP receberia. É a forma mais rápida de verificar se um
+resolver está ligado corretamente.
+
+## 📖 Testando a camada GraphQL
+
+Esse mesmo `Absinthe.run/2` que usamos no `iex` é a chave para **testar** a API com `ExUnit`. A
+graça é que um resolver é só uma função e o schema é só um módulo — então dá para exercitar a
+consulta **sem subir o servidor HTTP**, batendo direto no schema e fazendo `assert` sobre o map
+de resultado.
+
+### Testando direto pelo schema com `Absinthe.run/2`
+
+O teste mais enxuto roda a query como string e verifica o `%{data: ...}` devolvido:
+
+```elixir
+defmodule BlogWeb.SchemaTest do
+  use BlogWeb.ConnCase, async: true
+
+  @query """
+  query {
+    posts {
+      id
+      title
+    }
+  }
+  """
+
+  test "a query posts devolve os posts existentes" do
+    # (supondo um fixture/seed que cria um post "Por que Elixir")
+    assert {:ok, %{data: data}} = Absinthe.run(@query, BlogWeb.Schema)
+
+    assert %{"posts" => [%{"id" => _, "title" => "Por que Elixir"}]} = data
+  end
+end
+```
+
+Repare em dois detalhes que vêm do que já vimos: as chaves do `data` são **strings**
+(`"posts"`, `"title"`), porque é assim que o JSON da resposta chega; e o pattern matching no
+`assert` faz todo o trabalho de verificação. Para passar **variáveis**, use `Absinthe.run/3`
+com a opção `variables` (chaves string), exatamente como no `iex`:
+
+```elixir
+test "a query project busca pelo id via variável" do
+  query = "query GetProject($id: ID!) { project(id: $id) { title } }"
+
+  assert {:ok, %{data: data}} =
+           Absinthe.run(query, BlogWeb.Schema, variables: %{"id" => "1"})
+
+  assert %{"project" => %{"title" => _}} = data
+end
+```
+
+### Testando o caminho de erro
+
+Como o Absinthe transforma `{:error, motivo}` num array `errors` na resposta, dá para afirmar
+sobre ele também — útil para garantir que um `id` inexistente devolve o erro certo:
+
+```elixir
+test "buscar post inexistente devolve erro" do
+  query = ~s|query { post(id: "999") { title } }|
+
+  assert {:ok, %{errors: [%{message: mensagem}]}} =
+           Absinthe.run(query, BlogWeb.Schema)
+
+  assert mensagem =~ "não encontrado"
+end
+```
+
+### Testando via `conn` (o endpoint HTTP)
+
+Quando você quer cobrir **a pilha inteira** — o plug, o roteamento, a serialização JSON — o
+teste vai pela `conn`, fazendo um `POST` no endpoint GraphQL e lendo a resposta com
+`json_response/2`. É o mesmo estilo de teste de controller que você já conhece do Phoenix:
+
+```elixir
+defmodule BlogWeb.GraphqlControllerTest do
+  use BlogWeb.ConnCase, async: true
+
+  test "POST /api retorna os posts", %{conn: conn} do
+    query = "query { posts { id title } }"
+
+    conn = post(conn, "/api", %{query: query})
+
+    assert %{"data" => %{"posts" => posts}} = json_response(conn, 200)
+    assert is_list(posts)
+  end
+end
+```
+
+A escolha entre os dois estilos é uma **troca**: o teste com `Absinthe.run/2` é mais rápido e
+focado na lógica do schema/resolvers; o teste via `conn` é mais lento, mas valida que a
+**integração HTTP** (plug, rota, JSON) está de pé. Numa suíte saudável, a maioria dos testes
+roda no schema, e uns poucos testes via `conn` cobrem a ponta a ponta.
+
+## ⚠️ Erros comuns
+
+:::warning
+**O resolver não devolveu `{:ok, _}` nem `{:error, _}`.** Este é o tropeço número um. Se você
+escreve um resolver que devolve a struct **direto** (sem o `{:ok, ...}`), o Absinthe não
+entende e estoura:
+
+```elixir
+# ERRADO: devolve a struct crua
+resolve fn _parent, _args, _resolution ->
+  Blog.Content.list_posts()
+end
+# ** (RuntimeError) ... did not return ... {:ok, value} | {:error, ...}
+
+# CERTO: embrulhe em {:ok, _}
+resolve fn _parent, _args, _resolution ->
+  {:ok, Blog.Content.list_posts()}
+end
+```
+
+Sempre que um campo "não traz dado" sem erro aparente, desconfie disto primeiro.
+:::
+
+Outros tropeços frequentes:
+
+- **Confundir `parent` com `args`.** O **primeiro** argumento é o dado do nível de cima
+  (`nil` no topo); o **segundo** é o map de argumentos do cliente. Trocar os dois é fácil — e
+  silencioso, porque ambos podem casar com `%{}`. Nomeie-os com clareza.
+- **Esquecer o `non_null` num argumento obrigatório.** Sem `non_null(:id)`, o cliente pode
+  chamar `post` sem `id`, e o seu pattern `%{id: id}` no resolver vai **falhar** com `Function
+  ClauseError`. Declare a obrigatoriedade no schema e deixe o Absinthe validar.
+- **Resolver associação item a item e cair no N+1.** Funciona em demos, mas mata o desempenho
+  numa lista grande. É um gancho para o **Dataloader** — não otimize agora, mas saiba que está
+  ali.
+- **Misturar lógica de domínio no schema.** Se um resolver anônimo no schema começou a ter
+  `case`, consultas e regras, é hora de movê-lo para um módulo de resolvers e, mais fundo,
+  para o **contexto**.
+
+## ✏️ Exercícios
+
+Tente cada um **antes** de abrir a solução. Use `Absinthe.run/2` no `iex` para verificar.
+
+**1. 🟢** No bloco `query`, declare um campo `:users` que devolve `list_of(:user)` e cujo
+resolver chama `Blog.Accounts.list_users()`. Escreva o resolver como **função anônima**,
+lembrando do par `{:ok, _}`.
+
+**2. 🟢** Adicione um campo `:user` que recebe um argumento **obrigatório** `id` (do tipo
+`:id`) e devolve **um** `:user`. No resolver, desestruture o `id` direto na cabeça da função.
+
+**3. 🟡** Reescreva os dois campos acima movendo os resolvers para um módulo
+`BlogWeb.Resolvers.Accounts`, com funções de aridade 3, e referencie-as no schema com a
+sintaxe de captura `&.../3`.
+
+**4. 🟡** No `object :user`, adicione um campo `:posts` (uma `list_of(:post)`) que, dado um
+usuário como `parent`, busque os posts dele com `Blog.Content.list_posts_by_author(user.id)`.
+Identifique, numa frase, por que isso pode gerar um problema N+1.
+
+**5. 🔴** No campo `:post` (busca por id), faça o resolver devolver uma tupla de erro
+(`{:error, "post não encontrado"}`) quando o id não existir, e uma tupla de sucesso
+(`{:ok, post}`) quando existir — usando `case` sobre o retorno de `Blog.Content.get_post(id)`.
+Mostre qual seria a consulta GraphQL para buscar o post de `id` 99 (que não existe) e descreva,
+em uma frase, o que o cliente recebe.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+query do
+  @desc "Lista todos os usuários"
+  field :users, list_of(:user) do
+    resolve fn _parent, _args, _resolution ->
+      {:ok, Blog.Accounts.list_users()}
+    end
+  end
+end
+```
+
+**2.**
+
+```elixir
+@desc "Busca um usuário pelo id"
+field :user, :user do
+  arg :id, non_null(:id)
+
+  resolve fn _parent, %{id: id}, _resolution ->
+    {:ok, Blog.Accounts.get_user(id)}
+  end
+end
+```
+
+O `non_null(:id)` garante que a consulta sem `id` é rejeitada antes de chegar ao resolver, e o
+`%{id: id}` extrai o argumento por pattern matching.
+
+**3.**
+
+Módulo de resolvers:
+
+```elixir
+defmodule BlogWeb.Resolvers.Accounts do
+  alias Blog.Accounts
+
+  def list_users(_parent, _args, _resolution) do
+    {:ok, Accounts.list_users()}
+  end
+
+  def get_user(_parent, %{id: id}, _resolution) do
+    {:ok, Accounts.get_user(id)}
+  end
+end
+```
+
+Schema enxuto:
+
+```elixir
+alias BlogWeb.Resolvers
+
+query do
+  field :users, list_of(:user) do
+    resolve &Resolvers.Accounts.list_users/3
+  end
+
+  field :user, :user do
+    arg :id, non_null(:id)
+    resolve &Resolvers.Accounts.get_user/3
+  end
+end
+```
+
+**4.**
+
+```elixir
+object :user do
+  field :id, non_null(:id)
+  field :name, :string
+  field :email, :string
+
+  @desc "Posts escritos por este usuário"
+  field :posts, list_of(:post) do
+    resolve fn user, _args, _resolution ->
+      {:ok, Blog.Content.list_posts_by_author(user.id)}
+    end
+  end
+end
+```
+
+Isso pode gerar N+1 porque, ao listar **vários** usuários e pedir os `posts` de cada um, o
+resolver é chamado **uma vez por usuário**, disparando **uma consulta ao banco por usuário** em
+vez de uma única consulta para todos.
+
+**5.**
+
+```elixir
+@desc "Busca um post pelo id"
+field :post, :post do
+  arg :id, non_null(:id)
+
+  resolve fn _parent, %{id: id}, _resolution ->
+    case Blog.Content.get_post(id) do
+      nil -> {:error, "post não encontrado"}
+      post -> {:ok, post}
+    end
+  end
+end
+```
+
+A consulta para o id inexistente:
+
+```graphql
+query {
+  post(id: 99) {
+    title
+  }
+}
+```
+
+O cliente recebe uma resposta com `data.post` em `null` e uma entrada no array `errors`
+contendo a mensagem `"post não encontrado"` — o Absinthe transforma o `{:error, motivo}` num
+erro estruturado da resposta GraphQL.
+
+</details>
+
+## 📎 Resumo
+
+- O bloco **`query`** declara os campos de **leitura** da API; cada `field` tem um **tipo de
+  retorno** e um **`resolve`**.
+- Um **resolver** é uma função de três argumentos — `parent`, `args`, `resolution` — que
+  devolve `{:ok, dado}` ou `{:error, motivo}`. O schema diz **o que**; o resolver diz **como**.
+- **Argumentos** são declarados com `arg :id, non_null(:id)`; o resolver os recebe no map
+  `args` e os extrai por **pattern matching** (`%{id: id}`).
+- **Pagine** listas grandes: `limit`/`offset` é simples; o padrão de **cursor** (Relay
+  connections, com `edges`/`node`/`cursor`/`pageInfo`) é estável mesmo com a lista mudando.
+- **Resolvers de campo** usam o **`parent`** para resolver associações (o `author` de um
+  `post`, por exemplo), permitindo atravessar o grafo numa única consulta.
+- Do **lado do cliente**, a linguagem oferece **variáveis** (`$id: ID!` + JSON de `variables`),
+  **fragments** e **aliases**, **introspeção** (`__schema`/`__type`, que alimenta o GraphiQL) e
+  **diretivas** (`@include`/`@skip`).
+- Em projetos reais, **organize os resolvers em módulos** e referencie-os com a captura
+  `&Módulo.função/3` — schema fino, lógica no **contexto**.
+- **Teste** a API com `Absinthe.run/2` (rápido, batendo no schema) e, para a integração HTTP,
+  via `conn` + `json_response/2` no **ExUnit** — fazendo `assert` sobre o map de resultado.
+- O erro mais comum é o resolver **não** devolver `{:ok, _}`/`{:error, _}`; e resolver
+  associações item a item leva ao **N+1**, que o **Dataloader** resolve.
+
+## ➡️ Próximos passos
+
+Já sabemos **ler** dados pelo grafo. O outro lado da moeda é **alterá-los** — criar, atualizar
+e remover, com validação e tratamento de erros. É exatamente isso que as **mutations** fazem, e
+elas reaproveitam tudo o que você aprendeu de resolvers aqui.
+
+👉 [Mutations](./mutations)

@@ -1,0 +1,108 @@
+---
+sidebar_position: 1
+title: "Pensar funcional"
+description: "Visão geral: pureza, recursão, funções de ordem superior, Enum, Stream, pipe, comprehensions e composição."
+---
+
+# Pensar funcional
+
+Até aqui você aprendeu a **sintaxe** do Elixir. Neste módulo damos o passo que realmente
+muda tudo: deixar de **pensar em loops e estado** e começar a **pensar em transformações de
+dados**. Esta página é o mapa do módulo — leitura curta, sem exercícios.
+
+## 🎯 O que você vai aprender
+
+- Por que, no funcional, você descreve **transformações** em vez de manipular variáveis passo a passo.
+- Como os temas deste módulo se encaixam: pureza, recursão, funções de ordem superior, `Enum`, `Stream`, pipe, comprehensions e composição.
+- Qual a **ordem recomendada** para estudar as lições e como elas se conectam.
+
+## 📖 De "como mexer" para "o que transformar"
+
+Quem vem de POO costuma resolver problemas em três passos: criar uma variável de estado,
+percorrer os dados com um laço e **modificar** essa variável a cada volta. O foco é o
+**como**: como avançar o índice, como acumular, como mutar.
+
+```javascript
+// JavaScript — pensamento imperativo
+let total = 0;
+for (let i = 0; i < precos.length; i++) {
+  if (precos[i] > 50) {
+    total += precos[i] * 0.9;
+  }
+}
+```
+
+No funcional, você muda a pergunta. Em vez de "como eu mexo nessa variável até chegar no
+resultado?", você pergunta "**qual sequência de transformações** leva dos dados de entrada
+até a saída que eu quero?". Cada etapa recebe uma coleção e devolve uma **nova** coleção —
+sem índices, sem mutação, sem acumulador escondido.
+
+```elixir
+# Elixir — pensamento funcional: uma transformação de dados
+total =
+  precos
+  |> Enum.filter(fn preco -> preco > 50 end)  # mantém os acima de 50
+  |> Enum.map(fn preco -> preco * 0.9 end)    # aplica 10% de desconto
+  |> Enum.sum()                               # soma o que sobrou
+```
+
+O código vira uma **receita** lida de cima para baixo: "pegue os preços, **então** filtre,
+**então** aplique desconto, **então** some". É essa virada de chave — de **estado** para
+**fluxo de dados** — que este módulo inteiro vai treinar.
+
+:::tip[Vindo de POO]
+Aquele laço `for` com `total +=` é o instinto que precisamos desaprender. Ele mistura três
+coisas — percorrer, decidir e acumular — num bloco mutável. No funcional, cada uma dessas
+responsabilidades vira uma função separada e nomeada (`filter`, `map`, `sum`), encaixada
+numa linha de montagem. Menos lugares para um bug se esconder.
+:::
+
+## 📖 As peças que vamos montar
+
+Cada lição deste módulo é uma peça do mesmo quebra-cabeça. Veja como elas se relacionam:
+
+- **Funções puras** são o alicerce: sem efeitos colaterais, sempre o mesmo resultado para a mesma entrada. É o que torna todo o resto previsível.
+- **Recursão** (e sua versão otimizada, a **recursão de cauda**) é como repetimos trabalho sem laços nem mutação — o substituto funcional do `for`.
+- **Funções de ordem superior** permitem passar funções como argumento, o que dá origem a `Enum.map`, `Enum.filter` e companhia.
+- **`Enum`** e **`Stream`** são as bibliotecas de transformação de coleções: `Enum` processa tudo de imediato; `Stream` processa sob demanda (preguiçoso), ideal para dados grandes ou infinitos.
+- **Pipe** (`|>`) é a cola que encadeia transformações de forma legível.
+- **Comprehensions** (`for`) oferecem uma sintaxe declarativa para gerar e filtrar coleções.
+- **Composição** junta funções pequenas em funções maiores — o equivalente funcional de montar peças de Lego.
+
+No fim, um **mini-projeto** amarra tudo: você vai usar pipe, `Enum`, funções puras e
+composição juntos para resolver um problema real.
+
+## 📖 Roteiro do módulo
+
+Estude nesta ordem — cada lição se apoia na anterior:
+
+1. [Funções puras](./funcoes-puras) — o alicerce: previsibilidade e ausência de efeitos colaterais.
+2. [Recursão](./recursao) — repetir trabalho sem laços, separando cabeça e cauda de listas.
+3. [Recursão de cauda](./recursao-de-cauda) — a forma otimizada que não estoura a pilha.
+4. [Funções de ordem superior](./higher-order) — funções que recebem e devolvem funções.
+5. [Enum](./enum) — transformar coleções de imediato com `map`, `filter`, `reduce` e amigos.
+6. [Stream](./stream) — as mesmas transformações, mas **preguiçosas** e sob demanda.
+7. [Pipe](./pipe) — encadear transformações de forma legível com `|>`.
+8. [Comprehensions](./comprehensions) — gerar e filtrar coleções de forma declarativa com `for`.
+9. [Composição](./composicao) — combinar funções pequenas em funções maiores.
+10. [Mini-projeto](./mini-projeto) — juntar tudo num exercício prático de ponta a ponta.
+
+:::note
+Não se preocupe em dominar cada conceito de primeira. Eles se reforçam: ao chegar no `Enum`,
+a recursão vai fazer mais sentido; ao compor funções, o pipe vai parecer natural. Volte a
+esta página sempre que quiser se reorientar no módulo.
+:::
+
+## 📌 Resumo
+
+- O salto central deste módulo é trocar **"como mexer em variáveis"** por **"o que transformar nos dados"**.
+- Loops com estado mutável dão lugar a **recursão** e a **funções de coleção** (`Enum`, `Stream`).
+- **Pureza**, **funções de ordem superior**, **pipe** e **composição** são as ferramentas que tornam essas transformações legíveis e seguras.
+- O módulo segue uma ordem proposital, da base (funções puras) até a prática (mini-projeto).
+
+## ➡️ Próximos passos
+
+Vamos começar pelo alicerce de todo o estilo funcional: funções que não guardam segredos
+nem causam surpresas.
+
+👉 [Funções puras](./funcoes-puras)

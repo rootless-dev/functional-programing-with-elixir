@@ -1,0 +1,590 @@
+---
+sidebar_position: 6
+title: "Tarefas Mix e escript"
+description: "Criar suas próprias tarefas Mix e empacotar uma aplicação de linha de comando com escript."
+---
+
+# Tarefas Mix e escript
+
+Até agora você usou tarefas do Mix prontas: `mix new`, `mix deps.get`, `mix test`,
+`mix compile`. Mas o `mix` não é uma caixa fechada — ele é **extensível**. Nesta lição você
+vai aprender a fazer duas coisas muito úteis no dia a dia: **escrever a sua própria tarefa
+Mix** (algo que você roda com `mix minha.tarefa`) e **empacotar um programa de linha de
+comando** num executável único com **escript**.
+
+São dois jeitos diferentes de "rodar código pela linha de comando". Vamos ver quando usar
+cada um.
+
+## 🎯 O que você vai aprender
+
+- O que é uma **`Mix.Task`** e como criar a sua própria em `lib/mix/tasks/`.
+- Como o `mix` **descobre** uma tarefa a partir do **nome do módulo**.
+- Como documentar a tarefa com `@shortdoc` e `@moduledoc` para o `mix help`.
+- O que é um **escript** e como gerar um **executável único** com `mix escript.build`.
+- Como ler argumentos da linha de comando em `main/1` com o `OptionParser`.
+- A diferença entre uma **tarefa Mix** (roda dentro do projeto) e um **escript** (roda em
+  qualquer lugar).
+
+## 📖 Parte 1: criando uma tarefa Mix
+
+Uma tarefa Mix é só um **módulo** que segue duas convenções:
+
+1. O nome do módulo começa com `Mix.Tasks.` — o que vem depois vira o nome do comando.
+   `Mix.Tasks.Hello.Greeting` vira o comando `mix hello.greeting`.
+2. O módulo usa `use Mix.Task` e implementa a função `run/1`, que recebe a **lista de
+   argumentos** passada na linha de comando.
+
+Por convenção, o arquivo fica em `lib/mix/tasks/`. Vamos partir de um projeto novo:
+
+```bash
+mix new saudacoes --module Saudacoes
+cd saudacoes
+mkdir -p lib/mix/tasks
+```
+
+Agora crie o arquivo `lib/mix/tasks/hello.greeting.ex`:
+
+```elixir
+defmodule Mix.Tasks.Hello.Greeting do
+  use Mix.Task
+
+  @shortdoc "Imprime uma saudação no terminal"
+
+  @moduledoc """
+  Imprime uma saudação.
+
+      $ mix hello.greeting
+      $ mix hello.greeting Ana
+  """
+
+  @impl Mix.Task
+  def run(args) do
+    case args do
+      [] -> Mix.shell().info("Olá, mundo!")
+      [nome | _] -> Mix.shell().info("Olá, #{nome}!")
+    end
+  end
+end
+```
+
+Algumas coisas importantes nesse código:
+
+- **`use Mix.Task`** marca o módulo como uma tarefa e injeta o que o Mix precisa.
+- **`run/1`** é o ponto de entrada. O argumento `args` é sempre uma **lista de strings** —
+  cada palavra que você digitou após o nome do comando vira um elemento.
+- **`Mix.shell().info/1`** é a forma idiomática de imprimir numa tarefa Mix. Ela respeita o
+  ambiente (por exemplo, fica em silêncio em modo `--quiet`). Você poderia usar `IO.puts/1`,
+  mas dentro de uma tarefa prefira `Mix.shell()`.
+- **`@impl Mix.Task`** sinaliza que `run/1` cumpre o contrato (_behaviour_) de `Mix.Task` —
+  bom para clareza e para o compilador avisar se você errar a assinatura.
+
+Rode a tarefa:
+
+```bash
+$ mix hello.greeting
+Compiling 2 files (.ex)
+Generated saudacoes app
+Olá, mundo!
+
+$ mix hello.greeting Ana
+Olá, Ana!
+```
+
+Repare: na primeira vez o Mix **compilou** o projeto antes de rodar — uma tarefa Mix sempre
+garante que o código do projeto esteja compilado e carregado. É por isso que dentro da tarefa
+você pode chamar qualquer módulo do seu app à vontade.
+
+### `@shortdoc` e `@moduledoc`: aparecendo no `mix help`
+
+O `@shortdoc` é a descrição de uma linha que aparece na **listagem** de tarefas. O
+`@moduledoc` é a ajuda **completa**. Veja:
+
+```bash
+$ mix help hello.greeting
+
+                               mix hello.greeting
+
+Imprime uma saudação.
+
+    $ mix hello.greeting
+    $ mix hello.greeting Ana
+
+Location: _build/dev/lib/saudacoes/ebin
+```
+
+E na listagem geral, o `@shortdoc` aparece ao lado do comando:
+
+```bash
+$ mix help | grep hello
+mix hello.greeting    # Imprime uma saudação no terminal
+```
+
+:::note
+Uma tarefa **sem `@shortdoc` não aparece** em `mix help`. Isso é proposital: tarefas
+"internas", que só servem de apoio para outras, ficam escondidas da listagem. Se você quer
+que a sua tarefa seja descoberta, dê a ela um `@shortdoc`.
+:::
+
+:::tip[Vindo de POO]
+Se você vem do mundo Java/Maven ou .NET/MSBuild, uma `Mix.Task` é o equivalente a escrever um
+**plugin/goal de build customizado** ou um **target de MSBuild** — só que muito mais simples.
+Em vez de XML e ciclos de vida complicados, é um módulo comum com uma função `run/1`. E, como
+no Maven, suas tarefas aparecem junto das embutidas (`mix help` é o "catálogo de goals") e
+participam do mesmo fluxo de compilação do projeto.
+:::
+
+### Tarefas podem chamar outras tarefas
+
+Dentro do `run/1` você pode disparar outras tarefas com `Mix.Task.run/2`:
+
+```elixir
+def run(args) do
+  Mix.Task.run("compile")        # garante que tudo está compilado
+  Mix.Task.run("app.start")      # inicia a aplicação (e suas dependências)
+  # ... agora o seu código pode usar o app rodando, banco, etc.
+end
+```
+
+Um detalhe que pega muita gente: por padrão, o Mix executa **cada tarefa só uma vez** por
+sessão. Se você chamar `Mix.Task.run("hello.greeting", ["Carlos"])` duas vezes seguidas, a
+segunda chamada é **ignorada** (imprime só uma vez). Isso evita recompilações e efeitos
+colaterais repetidos. Para forçar uma nova execução, use `Mix.Task.rerun/2`.
+
+## 📖 Parte 2: empacotando uma CLI com escript
+
+Uma tarefa Mix é ótima **dentro** do projeto. Mas e quando você quer entregar um **programa
+de linha de comando** que outra pessoa rode na máquina dela, sem clonar o seu repositório nem
+ter o Mix instalado? É aí que entra o **escript**.
+
+Um **escript** é um **arquivo executável único** que empacota o seu código compilado (e o das
+dependências) num só artefato. Quem tiver a máquina virtual do Erlang instalada consegue rodá-lo
+direto, como qualquer programa de terminal. É a forma clássica de distribuir uma **CLI** em
+Elixir.
+
+### Passo 1: configurar o `mix.exs`
+
+Adicione a chave `escript:` na função `project/0`, apontando para o módulo que terá a função
+`main/1`:
+
+```elixir
+defmodule Saudacoes.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :saudacoes,
+      escript: [main_module: Saudacoes.CLI],
+      version: "0.1.0",
+      elixir: "~> 1.19",
+      start_permanent: Mix.env() == :prod,
+      deps: deps()
+    ]
+  end
+
+  # ... resto do arquivo
+end
+```
+
+O `main_module:` diz **qual módulo** o escript vai chamar quando for executado. Por padrão, o
+executável gerado terá o nome do app (`saudacoes`); você pode mudar isso com a opção `name:`,
+por exemplo `escript: [main_module: Saudacoes.CLI, name: "saudar"]`.
+
+### Passo 2: implementar `main/1`
+
+O `main_module` precisa ter uma função `main/1` que recebe a lista de argumentos da linha de
+comando — exatamente como o `run/1` da tarefa Mix. Crie `lib/saudacoes/cli.ex`:
+
+```elixir
+defmodule Saudacoes.CLI do
+  def main(args) do
+    {opts, nomes, _invalidos} =
+      OptionParser.parse(args,
+        switches: [maiusculas: :boolean],
+        aliases: [m: :maiusculas]
+      )
+
+    nome =
+      case nomes do
+        [] -> "mundo"
+        lista -> Enum.join(lista, " ")
+      end
+
+    saudacao = "Olá, #{nome}!"
+
+    saudacao =
+      if opts[:maiusculas] do
+        String.upcase(saudacao)
+      else
+        saudacao
+      end
+
+    IO.puts(saudacao)
+  end
+end
+```
+
+O `OptionParser.parse/2` é o ajudante padrão para tratar argumentos de CLI. Ele separa o
+`args` em três partes:
+
+- **`opts`** — uma _keyword list_ com as **flags** reconhecidas (aqui, `--maiusculas` vira
+  `[maiusculas: true]`; o `aliases` permite o atalho `-m`).
+- **`nomes`** — os argumentos **posicionais** que sobraram (as palavras que não são flags).
+- **`_invalidos`** — flags que ele não reconheceu (ignoramos aqui).
+
+Dentro de um escript usamos `IO.puts/1` (e não `Mix.shell()`): o escript roda **fora** do
+contexto do Mix, então `Mix.shell()` nem estaria disponível.
+
+### Passo 3: gerar e rodar o executável
+
+```bash
+$ mix escript.build
+Compiling 1 file (.ex)
+Generated escript saudacoes with MIX_ENV=dev
+```
+
+Isso cria um arquivo `saudacoes` na raiz do projeto. Rode-o como qualquer programa:
+
+```bash
+$ ./saudacoes
+Olá, mundo!
+
+$ ./saudacoes Ana
+Olá, Ana!
+
+$ ./saudacoes --maiusculas Ana Silva
+OLA, ANA SILVA!
+
+$ ./saudacoes -m Bia
+OLA, BIA!
+```
+
+Esse arquivo é **autocontido**: você pode copiá-lo para outra máquina que tenha o Erlang/OTP
+instalado e ele roda — sem precisar do código-fonte, do Mix ou de `mix deps.get`. As
+dependências do projeto já foram empacotadas dentro dele.
+
+:::note
+**O escript embute só o que é necessário em _runtime_.** "As dependências" aqui significam as
+de **execução** — as que o seu código realmente usa quando roda. Dependências marcadas com
+`only: :dev` (como o ExDoc) ou `runtime: false` (como o ExDoc e o Dialyxir) **ficam de fora**
+do binário, e é exatamente para isso que essas flags servem: ferramentas de desenvolvimento
+não têm por que inchar o executável que você entrega. O próprio Erlang/OTP também não é
+embutido — por isso a máquina de destino ainda precisa dele instalado.
+:::
+
+:::tip[Vindo de POO]
+O escript é o equivalente em Elixir de gerar um **JAR executável** (`java -jar app.jar`) com
+Maven Shade/Assembly, ou um _fat JAR_. Você junta o seu código e as bibliotecas num único
+artefato e entrega "uma coisa só". A diferença prática: o escript não embute a máquina virtual
+— quem roda precisa ter o Erlang/OTP instalado, assim como um JAR precisa de uma JVM. O papel
+do `main_module`/`main/1` é idêntico ao do `public static void main(String[] args)`: é o ponto
+de entrada que recebe os argumentos da linha de comando.
+:::
+
+### Quando usar cada um?
+
+- **Tarefa Mix** (`mix minha.tarefa`): automação **do projeto** — rodar migrations, popular o
+  banco, gerar relatórios, scripts de manutenção. Quem usa precisa ter o repositório e o Mix.
+- **escript** (`./meu_programa`): uma **ferramenta de linha de comando** que você quer
+  **distribuir** para outras pessoas como um executável independente.
+
+### E quando o escript não basta? `mix release`
+
+O escript é ótimo para uma **CLI leve**, mas tem dois limites importantes:
+
+1. Ele **exige Erlang/OTP instalado** na máquina de destino (o escript embute só o seu
+   _bytecode_, não a máquina virtual).
+2. Ele não foi pensado para **rodar como serviço** — um servidor web que sobe, fica de pé,
+   reinicia sozinho e é observado em produção.
+
+Para isso existe o **`mix release`**: ele gera um **pacote de produção autocontido** que pode
+**embutir a própria ERTS** (_Erlang Runtime System_, a máquina virtual). Ou seja, você copia o
+release para um servidor que **nem tem Erlang instalado** e ele roda mesmo assim, como um
+serviço de verdade (com comandos para iniciar, parar, abrir um IEx remoto no sistema vivo, etc.).
+
+A regra prática para guardar agora:
+
+- **escript** = CLI leve para distribuir; **precisa de Erlang** no destino.
+- **`mix release`** = pacote de produção; **pode embutir a ERTS** e roda como serviço.
+
+:::note
+**Produção web (Phoenix) usa `mix release`, não escript.** Quando você for colocar uma
+aplicação Phoenix no ar (no [Módulo 16](/docs/deploy-producao)), o caminho é gerar um release
+com `mix release` e rodá-lo no servidor — normalmente dentro de um contêiner. O escript fica
+reservado para ferramentas de linha de comando. Não se preocupe em decorar o `mix release`
+agora; só guarde que ele é o **caminho real de produção**, e que o escript não é.
+:::
+
+## 🧪 Experimente no IEx
+
+Boa parte deste tema é de **terminal**, não de IEx — mas o `OptionParser`, que é o coração da
+CLI, você pode (e deve) explorar no IEx para entender como ele separa flags de argumentos:
+
+```elixir
+iex> OptionParser.parse(["Ana", "Silva"], switches: [maiusculas: :boolean])
+{[], ["Ana", "Silva"], []}
+
+iex> OptionParser.parse(["--maiusculas", "Ana"], switches: [maiusculas: :boolean])
+{[maiusculas: true], ["Ana"], []}
+
+# Com um atalho (alias) -m para --maiusculas
+iex> OptionParser.parse(["-m", "Bia"], switches: [maiusculas: :boolean], aliases: [m: :maiusculas])
+{[maiusculas: true], ["Bia"], []}
+
+# No modo estrito (strict:), uma flag não declarada vai para a terceira lista (a de "inválidos")
+iex> OptionParser.parse(["--ruidosa", "Ana"], strict: [maiusculas: :boolean])
+{[], ["Ana"], [{"--ruidosa", nil}]}
+
+# parse!/2 é a versão estrita: levanta erro se houver flag desconhecida
+iex> OptionParser.parse!(["--ruidosa"], strict: [maiusculas: :boolean])
+** (OptionParser.ParseError) 1 error found!
+--ruidosa : Unknown option
+```
+
+Veja como, no terminal, os argumentos chegam ao seu `main/1` exatamente nesse formato de
+lista de strings — `["--maiusculas", "Ana"]` — e o `OptionParser` faz a tradução para algo
+estruturado.
+
+## ⚠️ Erros comuns
+
+:::warning
+**O nome do módulo não bate com o comando.** O Mix monta o nome da tarefa a partir do nome do
+módulo: `Mix.Tasks.Hello.Greeting` vira `mix hello.greeting` (cada ponto vira um ponto, em
+minúsculas). Se você nomear o módulo de outro jeito — ou esquecer o prefixo `Mix.Tasks.` — o
+`mix` simplesmente **não encontra** a tarefa:
+
+```bash
+$ mix hello.greeting
+** (Mix) The task "hello.greeting" could not be found
+```
+
+Confira o nome do módulo e lembre que o arquivo deve estar onde o Mix compila o projeto
+(por convenção, `lib/mix/tasks/`).
+:::
+
+Outros tropeços frequentes:
+
+- **Esquecer o `@shortdoc` e estranhar que a tarefa não aparece no `mix help`.** Sem
+  `@shortdoc`, a tarefa funciona, mas fica **oculta** da listagem. Adicione um para que ela
+  seja descoberta.
+- **Tratar `args` como string única.** O `run/1` (e o `main/1`) recebem uma **lista** de
+  strings, não uma string só. `mix hello.greeting Ana Bia` chega como `["Ana", "Bia"]`.
+- **Rodar `mix escript.build` sem `main_module`.** Sem a chave `escript: [main_module: ...]`
+  no `mix.exs`, o build falha com algo como `Could not generate escript, module ... could
+  not be loaded`. O módulo precisa **existir** e ter `main/1`.
+- **Achar que o escript embute o Erlang.** Ele **não** embute. Quem for rodar o executável
+  precisa ter Erlang/OTP instalado. Para uma entrega que carregue tudo junto, o caminho é
+  outro (releases com `mix release`), assunto de uma fase mais adiante.
+- **Usar `Mix.shell()` dentro do escript.** Fora do Mix isso não existe. No escript, use
+  `IO.puts/1` e `IO.write/1` para imprimir.
+
+## ✏️ Exercícios
+
+Faça cada um em um projeto Mix de verdade (você pode reaproveitar o `saudacoes` da lição) e
+rode os comandos no terminal **antes** de abrir a solução.
+
+**1. 🟢** Crie uma tarefa Mix `Mix.Tasks.Agora` (comando `mix agora`) que imprime a data e
+hora atuais. Dica: `DateTime.utc_now/0` devolve um `DateTime`, e `Mix.shell().info/1` aceita
+uma string. Dê a ela um `@shortdoc` e confirme que ela aparece em `mix help`.
+
+**2. 🟢** Escreva uma tarefa `Mix.Tasks.Soma` que receba dois números pela linha de comando
+(`mix soma 3 5`) e imprima a soma. Lembre que os argumentos chegam como **strings** — você
+precisa convertê-las com `String.to_integer/1`.
+
+**3. 🟡** Transforme uma CLI: crie um módulo `Calc.CLI` com `main/1`, configure
+`escript: [main_module: Calc.CLI]` no `mix.exs` e gere o executável com `mix escript.build`.
+O programa deve aceitar `./calc 4 7` e imprimir `11`. (Faça um projeto novo com
+`mix new calc`.)
+
+**4. 🟡** Adicione à CLI do exercício 3 uma flag `--operacao` (com atalho `-o`) que aceite os
+valores `soma` ou `mult`, usando `OptionParser`. Assim, `./calc -o mult 4 7` imprime `28` e,
+sem a flag, o padrão é somar.
+
+**5. 🔴** Volte à tarefa Mix `mix soma`. Em vez de receber os números soltos, faça-a aceitar
+uma flag `--lista` com números separados por vírgula — por exemplo
+`mix soma --lista 1,2,3,4` deve imprimir `10`. Use `OptionParser` para ler a flag e
+`String.split/2` + `Enum.map/2` + `Enum.sum/1` para calcular.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+Arquivo `lib/mix/tasks/agora.ex`:
+
+```elixir
+defmodule Mix.Tasks.Agora do
+  use Mix.Task
+
+  @shortdoc "Imprime a data e hora atuais (UTC)"
+
+  @impl Mix.Task
+  def run(_args) do
+    agora = DateTime.utc_now()
+    Mix.shell().info("Agora (UTC): #{agora}")
+  end
+end
+```
+
+```bash
+$ mix agora
+Agora (UTC): 2026-06-04 13:05:42.123456Z
+
+$ mix help | grep agora
+mix agora    # Imprime a data e hora atuais (UTC)
+```
+
+**2.**
+
+Arquivo `lib/mix/tasks/soma.ex`:
+
+```elixir
+defmodule Mix.Tasks.Soma do
+  use Mix.Task
+
+  @shortdoc "Soma dois números passados como argumentos"
+
+  @impl Mix.Task
+  def run([a, b]) do
+    soma = String.to_integer(a) + String.to_integer(b)
+    Mix.shell().info("Resultado: #{soma}")
+  end
+
+  def run(_) do
+    Mix.shell().error("Uso: mix soma NUMERO NUMERO")
+  end
+end
+```
+
+```bash
+$ mix soma 3 5
+Resultado: 8
+```
+
+Repare que usamos **pattern matching na cabeça da função**: a primeira `run([a, b])` só casa
+quando vêm exatamente dois argumentos; qualquer outra coisa cai na segunda cláusula, que
+mostra como usar.
+
+**3.**
+
+`mix new calc` e, em `mix.exs`, dentro de `project/0`:
+
+```elixir
+escript: [main_module: Calc.CLI],
+```
+
+Arquivo `lib/calc/cli.ex`:
+
+```elixir
+defmodule Calc.CLI do
+  def main([a, b]) do
+    resultado = String.to_integer(a) + String.to_integer(b)
+    IO.puts(resultado)
+  end
+
+  def main(_) do
+    IO.puts("Uso: ./calc NUMERO NUMERO")
+  end
+end
+```
+
+```bash
+$ mix escript.build
+Generated escript calc with MIX_ENV=dev
+
+$ ./calc 4 7
+11
+```
+
+**4.**
+
+```elixir
+defmodule Calc.CLI do
+  def main(args) do
+    {opts, numeros, _} =
+      OptionParser.parse(args,
+        switches: [operacao: :string],
+        aliases: [o: :operacao]
+      )
+
+    [a, b] = Enum.map(numeros, &String.to_integer/1)
+
+    resultado =
+      case opts[:operacao] do
+        "mult" -> a * b
+        _ -> a + b
+      end
+
+    IO.puts(resultado)
+  end
+end
+```
+
+```bash
+$ mix escript.build
+Generated escript calc with MIX_ENV=dev
+
+$ ./calc 4 7
+11
+
+$ ./calc -o mult 4 7
+28
+
+$ ./calc --operacao mult 5 6
+30
+```
+
+**5.**
+
+```elixir
+defmodule Mix.Tasks.Soma do
+  use Mix.Task
+
+  @shortdoc "Soma uma lista de números separados por vírgula"
+
+  @impl Mix.Task
+  def run(args) do
+    {opts, _, _} = OptionParser.parse(args, switches: [lista: :string])
+
+    total =
+      opts[:lista]
+      |> String.split(",")
+      |> Enum.map(&String.to_integer/1)
+      |> Enum.sum()
+
+    Mix.shell().info("Soma: #{total}")
+  end
+end
+```
+
+```bash
+$ mix soma --lista 1,2,3,4
+Soma: 10
+```
+
+O `--lista` chega como a **string** `"1,2,3,4"`; o pipeline a quebra na vírgula, converte cada
+pedaço em inteiro e soma tudo.
+
+</details>
+
+## 📎 Resumo
+
+- Uma **`Mix.Task`** é um módulo `Mix.Tasks.Nome` com `use Mix.Task` e `run/1`; o nome do
+  módulo define o comando (`mix nome`). Por convenção fica em `lib/mix/tasks/`.
+- `run/1` recebe os argumentos como **lista de strings**; imprima com `Mix.shell().info/1`.
+- **`@shortdoc`** faz a tarefa aparecer no `mix help`; **`@moduledoc`** vira a ajuda completa.
+  Sem `@shortdoc`, a tarefa fica **oculta**.
+- Um **escript** empacota o projeto num **executável único**. Configure
+  `escript: [main_module: SeuModulo]` no `mix.exs`, implemente `main/1` e gere com
+  `mix escript.build`.
+- Use **`OptionParser.parse/2`** para separar **flags** (`opts`) dos **argumentos
+  posicionais** (`nomes`) da linha de comando.
+- **Tarefa Mix** automatiza o **projeto**; **escript** entrega uma **CLI** distribuível. O
+  escript precisa de Erlang/OTP instalado na máquina que o roda.
+
+## ➡️ Próximos passos
+
+Antes de juntar tudo no mini-projeto, falta uma ferramenta essencial do dia a dia: **medir
+desempenho de verdade**, em vez de adivinhar onde está o gargalo. Na próxima lição você vai
+cronometrar funções e usar o **Benchee** para comparar implementações com números confiáveis.
+
+👉 [Medindo desempenho](./benchmark)

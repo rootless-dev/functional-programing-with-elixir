@@ -1,0 +1,437 @@
+---
+sidebar_position: 6
+title: "Módulos"
+description: "Organizando funcoes com defmodule, atributos, documentacao e alias/import/require/use."
+---
+
+# Módulos
+
+Até aqui escrevemos funções soltas no IEx. Em projetos de verdade, suas funções moram
+dentro de **módulos**. O módulo é a unidade de organização do Elixir — é onde você agrupa
+funções relacionadas, dá a elas um nome e decide o que é público e o que é detalhe interno.
+
+## 🎯 O que você vai aprender
+
+- Como agrupar funções com `defmodule`.
+- A diferença entre funções públicas (`def`) e privadas (`defp`).
+- O que são **atributos de módulo** (`@`), incluindo `@moduledoc` e `@doc`.
+- Por que **nomes de módulos são, no fundo, atoms**.
+- Como `alias`, `import`, `require` e `use` mudam o que você enxerga dentro de um módulo.
+
+## 📖 `defmodule`: agrupando funções
+
+Um módulo é uma "caixa" com um nome que junta funções que conversam entre si. Você o define
+com `defmodule` e termina com `end`:
+
+```elixir
+defmodule Calculadora do
+  def soma(a, b), do: a + b
+  def subtrai(a, b), do: a - b
+end
+
+Calculadora.soma(2, 3)     # => 5
+Calculadora.subtrai(10, 4) # => 6
+```
+
+Para chamar uma função de fora do módulo, você usa `NomeDoModulo.funcao(...)`. O nome do
+módulo é sempre escrito em `CamelCase` (começando com letra maiúscula); funções e variáveis,
+em `snake_case`.
+
+Nomes de módulos podem ter "pontos" para formar uma hierarquia de namespaces. Isso é só
+convenção de nomeação — `Minha.Util.Texto` não está "dentro" de `Minha`; é apenas um nome
+mais longo que organiza o código por assunto:
+
+```elixir
+defmodule Minha.Util.Texto do
+  def maiusculo(texto), do: String.upcase(texto)
+end
+
+Minha.Util.Texto.maiusculo("ola") # => "OLA"
+```
+
+## 📖 `def` vs `defp`: público e privado
+
+Nem toda função precisa ser visível de fora. Use `def` para o que faz parte da **interface**
+do módulo (o que outros vão chamar) e `defp` (de _private_) para as funções **auxiliares**
+que só interessam ali dentro:
+
+```elixir
+defmodule Conta do
+  # Pública: faz parte da interface do módulo.
+  def pode_sacar?(saldo, valor) do
+    validar(saldo - valor)
+  end
+
+  # Privada: só serve de apoio aqui dentro.
+  defp validar(saldo_final) when saldo_final >= 0, do: :ok
+  defp validar(_), do: :erro
+end
+
+Conta.pode_sacar?(100, 30)  # => :ok
+Conta.pode_sacar?(100, 150) # => :erro
+```
+
+Tentar chamar uma função privada de fora gera um erro:
+
+```elixir
+Conta.validar(50)
+# ** (UndefinedFunctionError) function Conta.validar/1 is undefined or private
+```
+
+Marcar uma função como `defp` é o seu jeito de dizer "isto é detalhe de implementação, pode
+mudar a qualquer momento". Quem usa seu módulo só depende das funções `def`.
+
+:::tip[Vindo de POO]
+Um **módulo não é uma classe**. Ele não tem **estado** nem **instâncias** — você nunca faz
+`new Calculadora()`. Não existe `this`/`self` guardando campos. O módulo é apenas um
+**namespace de funções**: um nome que agrupa comportamento. Os dados ficam **fora** dele, em
+maps, structs, listas e tuplas, e entram como argumentos. O `def`/`defp` é o equivalente
+mais próximo de métodos `public`/`private`, mas sem nada de mutável por baixo.
+:::
+
+## 📖 Atributos de módulo com `@`
+
+Atributos de módulo, escritos com `@`, servem para anotar informações ligadas ao módulo. O
+uso mais comum é definir **constantes** que você não quer repetir:
+
+```elixir
+defmodule Circulo do
+  @pi 3.14159
+
+  def area(raio), do: @pi * raio * raio
+  def circunferencia(raio), do: 2 * @pi * raio
+end
+
+Circulo.area(2) # => 12.56636
+```
+
+O valor de `@pi` é lido **em tempo de compilação** e "colado" onde aparece. Não é uma
+variável que muda em tempo de execução — pense nele como uma constante do módulo.
+
+### Documentação: `@moduledoc` e `@doc`
+
+Dois atributos são especiais porque alimentam a documentação oficial: `@moduledoc` descreve
+o **módulo inteiro**, e `@doc` descreve a **função logo abaixo**:
+
+```elixir
+defmodule Temperatura do
+  @moduledoc "Conversões entre escalas de temperatura."
+
+  @doc "Converte uma temperatura em Celsius para Fahrenheit."
+  def c_para_f(celsius), do: celsius * 9 / 5 + 32
+
+  @doc "Converte uma temperatura em Fahrenheit para Celsius."
+  def f_para_c(fahrenheit), do: (fahrenheit - 32) * 5 / 9
+end
+
+Temperatura.c_para_f(100) # => 212.0
+Temperatura.f_para_c(32)  # => 0.0
+```
+
+Essa documentação não é "comentário decorativo": o IEx a lê com o `h`, e a ferramenta
+`ExDoc` gera um site de documentação a partir dela. Documentar é parte da cultura de Elixir.
+
+## 📖 Nomes de módulos são atoms
+
+Aqui vai um detalhe que explica muita coisa: `Calculadora`, `String`, `Enum`... todos esses
+nomes de módulo são, por baixo dos panos, **atoms**. Quando você escreve `String`, o Elixir
+expande para o atom `:"Elixir.String"`:
+
+```elixir
+is_atom(String)             # => true
+String == :"Elixir.String"  # => true
+```
+
+Por isso um módulo é "só um nome": chamar `String.upcase("oi")` é, no fundo, mandar uma
+mensagem para o atom que identifica aquele módulo. Você raramente vai escrever
+`:"Elixir.String"` na mão — o ponto é entender que módulo, em Elixir, é um **valor** como
+qualquer outro, e não uma construção mágica.
+
+## 📖 `alias`, `import`, `require` e `use`
+
+Quando um módulo usa outros módulos, quatro diretivas mudam o que fica visível dentro dele.
+Vale conhecer as quatro e, principalmente, **quando** cada uma é a escolha certa.
+
+### `alias`: encurtar nomes
+
+`alias` cria um apelido curto para um nome longo. Nada de novo é "trazido para dentro" — só
+fica mais fácil de escrever:
+
+```elixir
+defmodule Relatorio do
+  alias Minha.Util.Texto
+
+  # Agora dá para escrever `Texto` em vez de `Minha.Util.Texto`.
+  def titulo(s), do: Texto.maiusculo(s)
+end
+```
+
+Se o último segmento conflitar com outro nome, você escolhe o apelido com `as:`:
+
+```elixir
+alias Minha.Util.Texto, as: Fmt
+# Agora o módulo é chamado de `Fmt` aqui dentro.
+```
+
+### `import`: trazer funções
+
+`import` traz as funções de outro módulo para o escopo atual, para você chamá-las **sem o
+prefixo**. Use `only:` para importar só o que precisa (mais explícito e seguro):
+
+```elixir
+defmodule Grito do
+  import String, only: [upcase: 1]
+
+  # `upcase/1` agora pode ser chamada diretamente, sem `String.`
+  def alto(s), do: upcase(s)
+end
+
+Grito.alto("oi") # => "OI"
+```
+
+A notação `upcase: 1` significa "a função `upcase` que recebe **1** argumento" — isso é a
+_aridade_ da função, que veremos com mais detalhe na lição de funções. Importar tudo de um
+módulo grande pode poluir o escopo e gerar conflitos, então prefira sempre o `only:`.
+
+### `require`: para usar macros
+
+`require` garante que um módulo esteja **compilado e disponível** antes de você usar as
+**macros** dele. Funções normais não precisam de `require`; macros sim, porque elas são
+expandidas em tempo de compilação. Um exemplo são as macros de `Integer`:
+
+```elixir
+defmodule Numeros do
+  require Integer
+
+  # `Integer.is_odd/1` é uma macro: por isso o `require`.
+  def impar?(n), do: Integer.is_odd(n)
+end
+
+Numeros.impar?(3) # => true
+Numeros.impar?(4) # => false
+```
+
+Por ora, a regra prática é: **se a documentação disser que algo é uma _macro_, você
+provavelmente precisa de `require` antes de usá-la**. Macros serão um tema próprio mais à
+frente.
+
+### `use`: injetar código
+
+`use` é a mais poderosa (e a mais "mágica") das quatro. Ela chama uma macro especial chamada
+`__using__/1` do módulo indicado, que pode **injetar código** dentro do seu módulo —
+funções, atributos, outras diretivas. Em poucas palavras: `use Algo` deixa `Algo`
+"escrever código por você":
+
+```elixir
+defmodule Saudacao do
+  # Esta macro define o que será injetado em quem usar `use Saudacao`.
+  defmacro __using__(_opts) do
+    quote do
+      def ola(nome), do: "Olá, " <> nome <> "!"
+    end
+  end
+end
+
+defmodule MeuApp do
+  use Saudacao
+  # A função `ola/1` foi injetada aqui dentro pelo `use`.
+end
+
+MeuApp.ola("Ana") # => "Olá, Ana!"
+```
+
+Você vai ver `use` o tempo todo em bibliotecas — `use GenServer`, `use ExUnit.Case`,
+`use Ecto.Schema`. Cada uma injeta a "fundação" de comportamento que o módulo precisa. Por
+enquanto, basta saber **ler** um `use` e entender que ele traz código pronto para dentro do
+seu módulo.
+
+:::note
+Resumindo a escolha: `alias` para **encurtar nome**, `import` para **chamar função sem
+prefixo**, `require` para **usar macro**, `use` para **injetar código**. Na prática, `alias`
+é de longe o mais usado no dia a dia.
+:::
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e acompanhe linha por linha. Para definir um módulo direto no IEx, basta
+colar o `defmodule` inteiro:
+
+```elixir
+# 1. Definindo um módulo no IEx
+iex> defmodule Mat do
+...>   @doc "Eleva um número ao quadrado."
+...>   def quadrado(n), do: n * n
+...>   defp dobro(n), do: n * 2
+...>   def quadruplo(n), do: dobro(dobro(n))
+...> end
+{:module, Mat, <<...>>, {:quadruplo, 1}}
+
+# 2. Chamando a função pública
+iex> Mat.quadrado(5)
+25
+
+iex> Mat.quadruplo(3)
+12
+
+# 3. A função privada NÃO é visível de fora
+iex> Mat.dobro(10)
+** (UndefinedFunctionError) function Mat.dobro/1 is undefined or private
+
+# 4. Lendo a documentação com `h`
+iex> h Mat.quadrado
+# (mostra "Eleva um número ao quadrado.")
+
+# 5. Nome de módulo é um atom
+iex> is_atom(Mat)
+true
+iex> Atom.to_string(Mat)
+"Elixir.Mat"
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer o `end`.** Todo `defmodule ... do` precisa de um `end` correspondente. O
+  compilador costuma reclamar de "missing terminator: end" — confira a indentação.
+- **Chamar `defp` de fora.** `Modulo.funcao_privada(...)` gera
+  `** (UndefinedFunctionError) ... is undefined or private`. Se precisa chamá-la de fora,
+  ela deveria ser `def`.
+- **Tratar `@atributo` como variável mutável.** Atributos de módulo são resolvidos em
+  **compilação**. Não dá para "atualizá-los" em tempo de execução como se fossem campos de
+  um objeto.
+- **Usar uma macro sem `require`.** Se você ver um erro dizendo que algo "is undefined" ou
+  reclamando que precisa de `require`, verifique se aquilo é uma **macro** e adicione o
+  `require Modulo`.
+- **Abusar do `import`.** Importar um módulo inteiro sem `only:` esconde de onde vêm as
+  funções e pode gerar conflitos. Prefira `alias` ou `import ..., only: [...]`.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um **antes** de abrir a solução. Você pode colar os módulos direto no IEx.
+
+**1. 🟢** Crie um módulo `Saudacoes` com uma função pública `bom_dia/1` que receba um nome e
+devolva a string `"Bom dia, NOME!"` (com o nome no lugar de `NOME`). Adicione um `@doc` à
+função.
+
+**2. 🟢** Crie um módulo `Geometria` com um atributo `@pi 3.14159` e duas funções públicas:
+`area_circulo/1` e `circunferencia/1`, ambas recebendo o raio. Adicione um `@moduledoc`
+descrevendo o módulo.
+
+**3. 🟡** Crie um módulo `Texto` com uma função pública `iniciais/1` que receba um nome
+completo (ex.: `"ana paula souza"`) e devolva as iniciais em maiúsculas (ex.: `"APS"`).
+Use uma função **privada** `primeira_letra/1` como auxiliar. _(Dica: `String.split/1`,
+`String.first/1` e `String.upcase/1` ajudam; junte a lista com `Enum.map_join/2`.)_
+
+**4. 🟡** Reescreva o módulo `Texto` do exercício 3 usando `alias` para `String` com o
+apelido `Str`, e chame `Str.upcase/1` e `Str.first/1`.
+
+**5. 🔴** Sem rodar, **explique** o que cada uma destas linhas faz dentro de um módulo e por
+que você a usaria: `alias Loja.Catalogo.Produto`, `import Enum, only: [map: 2]`,
+`require Integer`, `use GenServer`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Saudacoes do
+  @doc "Devolve uma saudação de bom dia para o nome dado."
+  def bom_dia(nome), do: "Bom dia, " <> nome <> "!"
+end
+
+Saudacoes.bom_dia("Ana") # => "Bom dia, Ana!"
+```
+
+**2.**
+
+```elixir
+defmodule Geometria do
+  @moduledoc "Cálculos geométricos com círculos."
+
+  @pi 3.14159
+
+  def area_circulo(raio), do: @pi * raio * raio
+  def circunferencia(raio), do: 2 * @pi * raio
+end
+
+Geometria.area_circulo(2)    # => 12.56636
+Geometria.circunferencia(2)  # => 12.56636
+```
+
+**3.**
+
+```elixir
+defmodule Texto do
+  def iniciais(nome) do
+    nome
+    |> String.split()
+    |> Enum.map_join("", &primeira_letra/1)
+  end
+
+  defp primeira_letra(palavra) do
+    palavra |> String.first() |> String.upcase()
+  end
+end
+
+Texto.iniciais("ana paula souza") # => "APS"
+```
+
+O `&primeira_letra/1` é a forma curta de passar a função privada como argumento — veremos
+essa notação na lição de funções.
+
+**4.**
+
+```elixir
+defmodule Texto do
+  alias String, as: Str
+
+  def iniciais(nome) do
+    nome
+    |> Str.split()
+    |> Enum.map_join("", &primeira_letra/1)
+  end
+
+  defp primeira_letra(palavra) do
+    palavra |> Str.first() |> Str.upcase()
+  end
+end
+
+Texto.iniciais("bia regina") # => "BR"
+```
+
+**5.**
+
+- `alias Loja.Catalogo.Produto` — cria o apelido `Produto` para o nome longo, para você
+  escrever `Produto.algo(...)` em vez do caminho inteiro. Usado para **encurtar nomes**.
+- `import Enum, only: [map: 2]` — traz a função `map/2` de `Enum` para o escopo, deixando
+  você chamar `map(lista, fun)` **sem o prefixo** `Enum.`. O `only:` limita a importação a
+  essa única função.
+- `require Integer` — garante que as **macros** de `Integer` (como `is_odd/1`) estejam
+  disponíveis. Necessário porque macros são expandidas em tempo de compilação.
+- `use GenServer` — chama `GenServer.__using__/1`, que **injeta** no seu módulo o código de
+  fundação para construir um servidor de estado (callbacks padrão, `child_spec`, etc.).
+
+</details>
+
+## 📌 Resumo
+
+- **`defmodule`** agrupa funções relacionadas sob um nome em `CamelCase`; você as chama com
+  `Modulo.funcao(...)`.
+- **`def`** define funções públicas (a interface); **`defp`**, funções privadas (detalhe
+  interno, invisível de fora).
+- **Atributos `@`** guardam constantes e metadados; `@moduledoc` e `@doc` alimentam a
+  documentação lida pelo `h` e pelo ExDoc.
+- **Nomes de módulos são atoms** (`String` é `:"Elixir.String"`) — um módulo é só um valor
+  que dá nome a um conjunto de funções, sem estado nem instância.
+- As quatro diretivas: **`alias`** (encurtar nome), **`import`** (chamar sem prefixo),
+  **`require`** (usar macros), **`use`** (injetar código via `__using__`).
+
+## ➡️ Próximos passos
+
+Agora que você sabe organizar funções em módulos, vamos ver como **tomar decisões** no
+código: `if`, `cond`, `case` e `with`, e como o pattern matching torna tudo isso muito mais
+expressivo.
+
+👉 [Controle de fluxo](./controle-de-fluxo)

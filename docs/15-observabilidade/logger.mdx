@@ -1,0 +1,555 @@
+---
+sidebar_position: 2
+title: "Logging com Logger"
+description: "Registrar eventos com níveis, metadados e logs estruturados, configurados por ambiente."
+---
+
+# Logging com Logger
+
+Quando sua aplicação está rodando em produção, você não tem mais o IEx aberto na frente
+para inspecionar valores. O que você tem são os **logs**. Saber registrar os eventos
+certos, no nível certo, com os metadados certos, é o que separa "consigo descobrir o que
+aconteceu às 3h da manhã" de "não faço a menor ideia". O Elixir já traz tudo o que você
+precisa para isso no módulo `Logger`.
+
+## 🎯 O que você vai aprender
+
+- O que é o `Logger` e por que ele **já vem** com o Elixir (não é uma dependência extra).
+- Os **níveis** de log (`debug`, `info`, `warning`, `error`) e quando usar cada um.
+- Como anexar **metadados** (`request_id`, `user_id`) com `Logger.metadata/1`.
+- Por que **logs estruturados** (chave-valor, JSON) são muito melhores em produção.
+- Como **configurar** nível, backend e formato **por ambiente** no `config`.
+- Que o **Phoenix** já loga as requisições para você via Telemetry.
+- Como observar **LiveView e Channels** (processos de vida longa), diferente da requisição efêmera.
+- Que a **BEAM/OTP** já loga crashes de processos automaticamente, com stacktrace.
+
+## 📖 O básico: registrar uma mensagem
+
+O `Logger` faz parte da biblioteca padrão. Para usá-lo, basta `require Logger` (as funções
+são macros, por isso o `require`) e chamar a função do nível desejado:
+
+```elixir
+defmodule Pagamentos do
+  require Logger
+
+  def processar(pedido_id) do
+    Logger.info("Iniciando processamento do pedido")
+    # ... lógica ...
+    Logger.info("Pedido processado com sucesso")
+    :ok
+  end
+end
+```
+
+Por que `require Logger` e não `import`? Porque `Logger.info/2` e suas irmãs são **macros**.
+Isso permite uma otimização importante: se o nível `info` estiver **desabilitado** no
+ambiente atual, a mensagem **nem chega a ser construída** — a macro descarta a chamada em
+tempo de compilação ou de forma muito barata em runtime. Você não paga o custo de montar uma
+string que ninguém vai ler.
+
+Repare também que o argumento pode ser uma **função** em vez de uma string:
+
+```elixir
+# A string só é construída se o nível `debug` estiver ativo.
+Logger.debug(fn -> "Estado atual: #{inspect(estado_caro_de_calcular)}" end)
+```
+
+Isso é útil quando montar a mensagem é caro: passando uma função, o cálculo só roda se o log
+realmente for emitido.
+
+:::tip[Vindo de POO]
+Se você vem de Java ou C#, o `Logger` ocupa o mesmo lugar que **SLF4J + Logback** ou o
+**Serilog**. A ideia de níveis (`debug`/`info`/`warn`/`error`) é idêntica. A diferença
+cultural: em Elixir o logger é **parte da linguagem** e padronizado, então toda biblioteca
+do ecossistema loga do mesmo jeito — você não precisa escolher e configurar uma fachada de
+logging no início de cada projeto.
+:::
+
+## 📖 Os níveis: debug, info, warning, error
+
+O `Logger` tem vários níveis. Os quatro que você vai usar no dia a dia são:
+
+```elixir
+Logger.debug("Detalhe técnico útil só ao desenvolver")
+Logger.info("Algo normal e esperado aconteceu")
+Logger.warning("Algo estranho, mas a aplicação seguiu em frente")
+Logger.error("Algo deu errado e precisa de atenção")
+```
+
+A regra mental para escolher o nível:
+
+- **`debug`** — informação verbosa de diagnóstico (valores intermediários, payloads). Útil
+  para você, ruído para produção. Normalmente **desligado** em produção.
+- **`info`** — eventos de negócio normais: "usuário se cadastrou", "pedido confirmado".
+- **`warning`** — situações anormais que **não** quebraram nada, mas merecem olhar: um
+  retry, um cache que falhou e caiu no fallback, um campo opcional ausente.
+- **`error`** — algo falhou de verdade: uma exceção, uma chamada externa que estourou todos
+  os retries. É o nível que costuma disparar alertas.
+
+Os níveis são **ordenados**. Quando você configura o nível mínimo como `:info`, tudo que for
+`debug` é **filtrado** e descartado; `info`, `warning` e `error` passam. É exatamente assim
+que você reduz o volume em produção sem mexer no código.
+
+```elixir
+# Se o nível configurado for :info, esta linha é silenciosamente ignorada:
+Logger.debug("payload completo: #{inspect(payload)}")
+```
+
+## 📖 Metadados: contexto que viaja com o log
+
+Uma mensagem solta como `"Pedido processado com sucesso"` é quase inútil em produção: **qual**
+pedido? De **qual** usuário? Em **qual** requisição? Em vez de espremer tudo na string, você
+anexa **metadados** — pares chave-valor associados ao log.
+
+Há duas formas. A primeira é passar metadados **pontuais** na própria chamada:
+
+```elixir
+Logger.info("Pedido processado", pedido_id: 42, valor: 199.90)
+```
+
+A segunda, mais poderosa, é registrar metadados no **processo atual** com
+`Logger.metadata/1`. A partir daí, **todo** log emitido por aquele processo carrega esses
+campos automaticamente:
+
+```elixir
+def processar(pedido_id, usuario_id) do
+  Logger.metadata(pedido_id: pedido_id, usuario_id: usuario_id)
+
+  Logger.info("Iniciando")        # já sai com pedido_id e usuario_id
+  cobrar()
+  Logger.info("Concluído")        # idem, sem repetir os campos
+end
+```
+
+Como cada requisição web roda em seu **próprio processo**, os metadados de uma requisição
+não vazam para outra. Você anexa o `request_id` e o `user_id` no começo do tratamento e o
+resto do código nem precisa saber que isso existe — todos os logs daquela requisição já vêm
+carimbados.
+
+:::tip[Vindo de POO]
+Isso é exatamente o **MDC** (_Mapped Diagnostic Context_) do Logback/SLF4J, ou o
+`LogContext.PushProperty` do Serilog. Em ambos, você empurra um valor (como o `traceId`) no
+contexto e ele aparece em todas as linhas seguintes. A diferença: em Java o MDC é
+_thread-local_ e você precisa lembrar de limpá-lo (senão um valor vaza para a próxima
+requisição que reusar a thread do pool). Em Elixir, os metadados vivem no **processo**, que é
+descartado ao fim da requisição — não há thread reaproveitada, então **não há vazamento** para
+limpar.
+:::
+
+Para os metadados aparecerem na saída, eles precisam estar listados na configuração do
+formato (veremos adiante) ou você usa um backend JSON, que costuma incluir **tudo**.
+
+## 📖 Por que logs estruturados
+
+Pare e compare. Um log "humano", em texto livre:
+
+```text
+14:32:07.512 [info] Pedido 42 do usuario 7 processado em 153ms com valor 199.9
+```
+
+Agora o **mesmo** evento como log **estruturado** (JSON):
+
+```json
+{
+  "time": "2026-06-04T14:32:07.512Z",
+  "level": "info",
+  "message": "Pedido processado",
+  "pedido_id": 42,
+  "usuario_id": 7,
+  "duracao_ms": 153,
+  "valor": 199.9
+}
+```
+
+A versão em texto é gostosa de ler no terminal. Mas em produção seus logs vão para uma
+ferramenta de agregação (Grafana Loki, Elasticsearch/Kibana, Datadog, CloudWatch...). Lá, a
+diferença é gritante:
+
+- Com JSON, você pesquisa `usuario_id = 7 AND duracao_ms > 100` de forma trivial. Com texto,
+  você reza para o seu regex funcionar.
+- Campos viram **dados consultáveis e agregáveis**: dá para fazer um gráfico de
+  `duracao_ms` médio por minuto. Com texto livre, é praticamente impossível.
+- A mensagem fica **estável** (`"Pedido processado"`) e os valores variáveis vão para campos.
+  Isso permite **agrupar** todas as ocorrências do mesmo evento.
+
+A regra de ouro: a `message` descreve **o que** aconteceu (texto fixo); os **dados** que
+variam vão para **metadados/campos**, nunca interpolados na mensagem. Você não escreve
+`"Pedido #{id} falhou"`, e sim `Logger.error("Pedido falhou", pedido_id: id)`.
+
+## 📖 Configuração por ambiente
+
+O comportamento do `Logger` não é definido no código que loga, e sim na **configuração** do
+projeto. Isso é ótimo: o mesmo `Logger.debug(...)` se comporta diferente em dev e em
+produção, sem você tocar no módulo.
+
+A configuração vive em `config/`. Comece pelo `config/config.exs`, com o que vale para
+todos os ambientes:
+
+```elixir
+# config/config.exs
+import Config
+
+config :logger, :default_formatter,
+  format: "$time $metadata[$level] $message\n",
+  metadata: [:request_id, :pedido_id, :usuario_id]
+```
+
+O `format` define o layout do texto. O `metadata: [...]` é **importante**: o formatador
+só imprime os metadados **listados aqui**. Se você anexa `pedido_id` mas esquece de
+listá-lo, ele não aparece na saída. Use `metadata: :all` para imprimir todos (útil ao
+depurar).
+
+:::note[Três chaves de config — qual é a atual?]
+Você vai topar com três nomes de configuração em projetos e tutoriais, e convém saber a
+diferença para não misturar:
+
+- **`config :logger, :console, ...`** — a forma **legada** (Elixir até 1.14). Configurava o
+  `Logger.Backends.Console`, o backend antigo do próprio Logger.
+- **`config :logger, :default_formatter, ...`** — a forma **atual** (Elixir 1.15+). A partir
+  do 1.15, o Elixir adotou por padrão o **`:logger` do Erlang/OTP**, e o `:default_formatter`
+  configura o **formatador** desse handler padrão (formato e quais metadados imprimir).
+- **`config :logger, :default_handler, ...`** — também do 1.15+, configura o **handler**
+  padrão em si (para onde os logs vão, nível, e qual `formatter` usar — útil para plugar um
+  formatador JSON como o `LoggerJSON`).
+
+Regra prática para um projeto novo (1.15+): use **`:default_formatter`** para ajustar
+formato/metadados do console, e **`:default_handler`** quando precisar trocar o formatador
+inteiro (por exemplo, para JSON em produção). O `:console` ainda funciona por
+compatibilidade, mas num projeto recém-gerado ele pode nem estar ativo — prefira os dois
+novos. **Neste módulo, padronizamos em `:default_formatter`.**
+:::
+
+Em **desenvolvimento** você quer ver tudo, com cores, no terminal:
+
+```elixir
+# config/dev.exs
+import Config
+
+config :logger, :default_formatter, format: "[$level] $message\n"
+config :logger, level: :debug
+```
+
+Em **produção**, você quer menos ruído e, idealmente, **JSON estruturado**. Com Elixir 1.15+
+o backend padrão é o `:default_handler` baseado em `:logger` do Erlang, e a forma moderna de
+emitir JSON é o `LoggerJSON`. No `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:logger_json, "~> 7.0"}
+  ]
+end
+```
+
+E na configuração de produção:
+
+```elixir
+# config/prod.exs
+import Config
+
+config :logger, level: :info
+
+config :logger, :default_handler,
+  formatter: {LoggerJSON.Formatters.Basic, metadata: :all}
+```
+
+Repare na escolha de níveis: `:debug` em dev (quero ver tudo) e `:info` em produção (não
+quero o ruído verboso). Trocar o nível é a alavanca mais simples para controlar o volume.
+
+:::note
+O exemplo acima é **ilustrativo**: o `Logger` faz parte do Elixir, mas a configuração só
+existe dentro de um **projeto** (um app Mix/Phoenix com pasta `config/`). Se você está só no
+IEx, pode ajustar o nível em runtime com `Logger.configure(level: :info)` para experimentar.
+:::
+
+## 📖 O Phoenix já loga as requisições
+
+Boa notícia: você **não** precisa escrever um `Logger.info` em cada controller para registrar
+as requisições. O Phoenix já vem com `Phoenix.Logger`, que escuta os eventos de **Telemetry**
+do framework e loga automaticamente cada requisição — método HTTP, caminho, status da
+resposta e duração:
+
+```text
+[info] GET /pedidos/42
+[info] Sent 200 in 12ms
+```
+
+Esse logger também é quem atribui o `request_id` (um identificador único por requisição) e o
+coloca nos metadados, graças ao `Plug.RequestId` no seu `endpoint.ex`. Por isso, ao listar
+`:request_id` no `metadata` da config, **toda** linha de log de uma requisição passa a
+carregar o mesmo id — e você consegue rastrear uma requisição inteira filtrando por ele no
+agregador.
+
+Veremos no próximo capítulo que esse mecanismo (Telemetry) é muito mais geral: o Phoenix, o
+Ecto e o Oban emitem **eventos** de Telemetry, e o logging das requisições é só uma das
+coisas que você pode plugar neles.
+
+## 📖 LiveView e Channels: processos de vida longa
+
+Tudo o que vimos até aqui assume o modelo **requisição-resposta** do HTTP: uma requisição
+chega, roda num processo **efêmero**, responde e o processo morre. O `request_id` nasce e
+morre com ela, e os `Logger.metadata/1` daquela requisição vão embora junto. Esse é o caso da
+[lição de Phoenix](/docs/phoenix-fundamentos) — controllers REST, JSON, HTML.
+
+Mas você também aprendeu [LiveView](/docs/phoenix-liveview) e
+[Canais/WebSockets](/docs/canais-websockets), e ali o modelo é **outro**. Uma sessão LiveView
+ou um channel é um processo de **vida longa**: ele sobe quando o usuário abre a página (ou
+conecta o socket) e fica vivo **enquanto durar a conexão** — minutos, às vezes horas —
+recebendo dezenas de eventos (`handle_event`, `handle_info`). Isso muda como você observa:
+
+- **Não existe um `request_id` por interação.** O `Plug.RequestId` carimba a requisição HTTP
+  **inicial** (o primeiro carregamento da página). Mas os cliques e digitações que vêm depois
+  chegam pelo **WebSocket**, não como novas requisições HTTP — então não ganham um novo
+  `request_id` automaticamente. Se você quer correlacionar os logs de uma sessão, anexe **você
+  mesmo** um identificador no `mount/3`:
+
+  ```elixir
+  def mount(_params, _session, socket) do
+    Logger.metadata(live_session_id: socket.id, user_id: socket.assigns.current_user.id)
+    {:ok, socket}
+  end
+  ```
+
+- **O metadata do Logger persiste pela sessão inteira.** Como o metadata vive **no processo**
+  e o processo LiveView **não morre** a cada interação, o que você anexa no `mount/3`
+  acompanha **todos** os `handle_event` seguintes — exatamente o que você quer. O outro lado da
+  moeda: se você sobrescrever um metadado no meio de um `handle_event`, ele **fica** para os
+  próximos (não há "reset" por interação como há por requisição). Em geral isso é uma
+  vantagem; só tenha em mente que o ciclo de vida é da **sessão**, não da interação.
+
+- **O LiveView também emite eventos `:telemetry`.** Cada etapa do ciclo gera eventos que você
+  pode medir como qualquer outro: `[:phoenix, :live_view, :mount, :stop]`,
+  `[:phoenix, :live_view, :handle_event, :stop]`, `[:phoenix, :live_view, :handle_params, :stop]`
+  (e os `:start`/`:exception` correspondentes). Os channels emitem
+  `[:phoenix, :channel_joined]` e `[:phoenix, :channel_handled_in]`. Veremos no próximo
+  capítulo como transformar esses eventos em métricas — a diferença aqui é só **conceitual**:
+  você está medindo a latência de um **clique** dentro de uma sessão persistente, não a de uma
+  requisição HTTP isolada.
+
+:::tip[Vindo de POO]
+Se você pensa em termos de servlets ou controllers MVC, cada requisição era uma thread do
+pool, com o seu MDC limpo no fim. Um LiveView é mais parecido com um **objeto de sessão de
+longa duração** (como um _stateful session bean_ ou um ator) que recebe mensagens ao longo do
+tempo — só que aqui é um **processo BEAM** dedicado a aquele usuário. O contexto de log que
+você anexa no início vale para a vida toda do componente, não para uma única chamada.
+:::
+
+## 📖 A BEAM já loga crashes para você
+
+Vindo de POO, um reflexo comum é achar que você precisa **envolver tudo em `try/catch`** para
+que nada passe despercebido. Em Elixir, não precisa — e nem deve. A BEAM/OTP já tem um
+mecanismo de **relatório de erros** acoplado ao Logger: quando um processo **quebra** (uma
+exceção não tratada num `GenServer`, num `Task`, num worker), o supervisor o reinicia (a
+filosofia _let it crash_ do [módulo de Concorrência & OTP](/docs/concorrencia-otp)) **e** o
+runtime emite **automaticamente** um log de nível `error` com a mensagem, o `stacktrace` e o
+estado do processo no momento da falha. Você não escreveu nenhum `Logger.error` — ele saiu
+sozinho.
+
+```text
+[error] GenServer MeuApp.Worker terminating
+** (ArithmeticError) bad argument in arithmetic expression
+    (meu_app 0.1.0) lib/meu_app/worker.ex:42: MeuApp.Worker.handle_call/3
+    ...
+Last message: {:dividir, 10, 0}
+State: %{contador: 3}
+```
+
+Em uma requisição Phoenix, o mesmo vale: se o seu controller levanta uma exceção, o Phoenix
+loga o erro com `stacktrace` (e devolve 500 ao cliente) — sem você capturar nada. Por isso,
+em Elixir, `try/rescue` é para o caso **excepcional** em que você quer **tratar** o erro de
+forma específica, não para "não perder o log". O log você já tem de graça.
+
+:::tip[Vindo de POO]
+É o oposto do hábito Java/C# de "engolir" exceções em blocos `try/catch` enormes só para
+logar e seguir. Lá, uma exceção não capturada pode derrubar a thread silenciosamente; aqui,
+ela é **registrada** pelo runtime e o **supervisor** decide o que fazer com o processo. O
+trabalho de "garantir que o erro apareça no log" é da plataforma, não seu.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Logar dados sensíveis.** Senhas, tokens, números de cartão, CPF, e-mails — nada disso pode
+ir para o log. Logs costumam ser retidos por meses e acessíveis por muita gente; vazar um
+token ali é um incidente de segurança. Cuidado especial com `inspect(params)` ou
+`inspect(conn)`: você pode estar despejando o corpo inteiro de um formulário, com a senha
+junto. O Phoenix já filtra parâmetros sensíveis via `config :phoenix, :filter_parameters`
+(por padrão já inclui `"password"`), mas **adicione** os campos do seu domínio:
+
+```elixir
+# config/config.exs
+config :phoenix, :filter_parameters, ["password", "token", "cpf", "cartao"]
+```
+
+Para structs próprias, lembre do `@derive {Inspect, except: [:senha]}` que vimos em Protocols:
+ele evita que o campo apareça quando a struct é inspecionada em um log.
+:::
+
+Outros tropeços frequentes:
+
+- **Deixar `level: :debug` em produção.** Além do ruído, logs `debug` costumam conter
+  payloads grandes — o que aumenta custo de armazenamento, pode **vazar dados** e ainda pesa
+  na performance. Em produção, comece em `:info`.
+- **Logs não estruturados.** `Logger.info("usuário #{id} fez login às #{hora}")` parece
+  inofensivo, mas você acabou de criar uma mensagem **única** por usuário, impossível de
+  agrupar. Prefira `Logger.info("login efetuado", usuario_id: id)`.
+- **Esquecer o `require Logger`.** Como as funções são macros, sem o `require` você recebe um
+  erro de compilação dizendo que `Logger.info/1` é indefinida.
+- **Logar e relançar a mesma coisa várias vezes.** Se cada camada loga `error` ao repassar a
+  exceção, um único problema vira dez linhas de `error` e dispara alertas em duplicidade.
+  Logue o erro **uma vez**, no ponto em que ele é efetivamente tratado.
+- **Confiar no log para fluxo de controle.** Log é para observar, não para decidir. Não
+  parseie a sua própria saída de log para tomar decisões no código.
+
+## ✏️ Exercícios
+
+Para os exercícios de configuração, use um projeto Mix/Phoenix real (com pasta `config/`);
+para os de código, o IEx basta após `require Logger`.
+
+**1. 🟢** Em um módulo qualquer, escreva uma função `saudar/1` que recebe um nome, registra
+no nível `info` a mensagem `"saudação enviada"` com o metadado `nome:` e devolve `:ok`.
+Lembre do `require Logger`.
+
+**2. 🟢** No IEx, ajuste o nível do `Logger` para `:warning` em runtime e mostre que um
+`Logger.info(...)` deixa de aparecer, enquanto um `Logger.warning(...)` continua aparecendo.
+
+**3. 🟡** Reescreva a linha abaixo, que é um log **não estruturado**, para a forma
+**estruturada** (mensagem fixa + metadados), e explique por que a nova forma é melhor para
+produção:
+
+```elixir
+Logger.info("Pedido #{pedido_id} do cliente #{cliente_id} pago com valor #{valor}")
+```
+
+**4. 🟡** Escreva a configuração de `Logger` para `config/prod.exs` que: usa nível `:info`,
+emite **JSON** com `LoggerJSON` (formatter `Basic`) e inclui todos os metadados. Diga também
+qual linha você colocaria em `config/dev.exs` para ver `debug` durante o desenvolvimento.
+
+**5. 🔴** Você precisa logar uma falha ao cobrar um cartão. Os dados disponíveis são
+`%{pedido_id: 42, usuario_id: 7, numero_cartao: "4111111111111111", erro: :recusado}`.
+Escreva a chamada de `Logger.error` correta, decidindo **quais** campos vão para os metadados
+e **qual** fica de fora, e justifique.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Saudacoes do
+  require Logger
+
+  def saudar(nome) do
+    Logger.info("saudação enviada", nome: nome)
+    :ok
+  end
+end
+```
+
+A mensagem é **fixa** (`"saudação enviada"`) e o que varia (`nome`) vai para metadado — já no
+formato estruturado correto.
+
+**2.**
+
+```elixir
+iex> require Logger
+Logger
+
+iex> Logger.configure(level: :warning)
+:ok
+
+iex> Logger.info("isto não deve aparecer")
+:ok
+# (nenhuma linha de info é impressa, pois o nível mínimo agora é :warning)
+
+iex> Logger.warning("isto deve aparecer")
+:ok
+# [warning] isto deve aparecer
+
+# Para voltar ao normal:
+iex> Logger.configure(level: :debug)
+:ok
+```
+
+O nível `:warning` filtra tudo que estiver **abaixo** dele na ordem (incluindo `info` e
+`debug`).
+
+**3.**
+
+```elixir
+Logger.info("pedido pago",
+  pedido_id: pedido_id,
+  cliente_id: cliente_id,
+  valor: valor
+)
+```
+
+A nova forma é melhor porque a **mensagem** `"pedido pago"` é estável: todas as ocorrências
+do mesmo evento ficam agrupáveis. Os valores que mudam viram **campos consultáveis** — dá
+para filtrar por `cliente_id`, somar `valor`, contar pagamentos por minuto. Na versão antiga,
+cada log era uma string única, impossível de agregar.
+
+**4.**
+
+```elixir
+# config/prod.exs
+import Config
+
+config :logger, level: :info
+
+config :logger, :default_handler,
+  formatter: {LoggerJSON.Formatters.Basic, metadata: :all}
+```
+
+```elixir
+# config/dev.exs
+config :logger, level: :debug
+```
+
+Em produção, `:info` corta o ruído de `debug` e o `LoggerJSON` produz saída estruturada para
+o agregador; em desenvolvimento, `:debug` deixa você ver os detalhes durante o trabalho.
+
+**5.**
+
+```elixir
+Logger.error("falha ao cobrar cartão",
+  pedido_id: 42,
+  usuario_id: 7,
+  erro: :recusado
+)
+```
+
+O `numero_cartao` fica **de fora**: é um dado sensível e não pode aparecer em log nenhum
+(seria, inclusive, violação de boas práticas e de normas como o PCI-DSS). `pedido_id`,
+`usuario_id` e `erro` são suficientes para diagnosticar e correlacionar a falha com segurança.
+
+</details>
+
+## 📎 Resumo
+
+- O `Logger` **já vem com o Elixir**; use `require Logger` e chame `Logger.info/2`,
+  `Logger.warning/2`, `Logger.error/2` ou `Logger.debug/2`.
+- Os **níveis** são ordenados, do menos para o mais severo (`debug`, `info`, `warning`,
+  `error`): configurar o nível mínimo **filtra** o que está abaixo, sem mexer no código.
+- **Metadados** anexam contexto (`request_id`, `user_id`); com `Logger.metadata/1` eles
+  passam a acompanhar todo log do **processo** atual.
+- **Logs estruturados** (JSON/chave-valor) são muito melhores em produção: campos
+  **consultáveis** e mensagens **estáveis**. A `message` é fixa; os dados que variam vão para
+  metadados.
+- A **configuração** vive em `config/` e muda **por ambiente** (nível, formato, backend) —
+  JSON em produção, texto colorido em dev.
+- O **Phoenix** já loga as requisições e cria o `request_id` via **Telemetry**.
+- **LiveView e Channels** são processos de **vida longa**: anexe seu próprio identificador no
+  `mount/3`, pois não há um `request_id` novo a cada interação pelo WebSocket; o metadata
+  persiste pela sessão inteira.
+- A **BEAM/OTP** já loga **crashes** de processos automaticamente (nível `error`, com
+  stacktrace) — você não precisa envolver tudo em `try/rescue` só para registrar o erro.
+- **Nunca** logue dados sensíveis, e não deixe `:debug` ligado em produção.
+
+## ➡️ Próximos passos
+
+Vimos que o Phoenix loga as requisições escutando **eventos** internos. Esse mecanismo de
+eventos tem nome e é a base de toda a observabilidade no ecossistema: a próxima lição mostra
+como **emitir, medir e reagir** a métricas com ele.
+
+👉 [Telemetry](./telemetry)

@@ -1,0 +1,539 @@
+---
+sidebar_position: 8
+title: "Tempo real e comentários"
+description: "Comentários ao vivo e presença no quadro com Channels, PubSub e Presence."
+---
+
+# Tempo real e comentários
+
+O quadro (_board_) do TaskFlow já é um LiveView reativo: arrastar uma tarefa de `:todo`
+para `:doing` atualiza a tela na hora. Mas hoje essa reatividade é **local** — só quem
+provocou a mudança a vê. Se a Bia comenta uma tarefa pela API enquanto o Caio olha o mesmo
+projeto no navegador, o Caio só descobre o comentário quando recarrega a página. Neste
+capítulo a gente conserta isso: vamos fazer cada comentário **aparecer ao vivo** para todo
+mundo que está vendo o projeto, e mostrar **quem** está no quadro agora, com Presence.
+
+A peça que torna tudo isso possível você já conhece dos módulos anteriores: o
+**`Phoenix.PubSub`**, o mesmo barramento que o LiveView e os Channels usam por baixo. A
+graça é perceber que **uma única** publicação no tópico `"project:ID"` alcança qualquer
+assinante — não importa se ele chegou via LiveView, via Channel JavaScript ou se o comentário
+nasceu numa requisição REST. Toda a teoria de Sockets, Channels, PubSub e Presence está no
+módulo [Canais & WebSockets](/docs/canais-websockets); aqui a gente **integra** isso ao
+domínio do TaskFlow.
+
+## 🎯 O que vamos construir
+
+- Um **broadcast** no contexto `Projects`: sempre que um comentário é criado, publicamos no
+  tópico `"project:ID"`, venha ele do LiveView, da API REST ou do GraphQL.
+- O **board LiveView** assinando esse tópico e **inserindo** o comentário na hora, sem
+  reload.
+- **Presence** no board: a lista de "quem está vendo este projeto agora", atualizada ao vivo.
+- Um **Channel** `ProjectChannel` (`"project:ID"`) com um cliente JS, para clientes que
+  **não** são LiveView (um app mobile, um widget externo) consumirem os mesmos eventos.
+- Clareza sobre **quando usar LiveView e quando usar Channel** — os dois sobre o mesmo PubSub.
+
+O fluxo que vamos montar:
+
+```
+Comentário criado (LiveView | REST | GraphQL)
+        │
+        ▼
+  TaskFlow.Projects.add_comment/3  ──>  Repo.insert + broadcast
+        │
+        ▼
+  Phoenix.PubSub  →  tópico "project:ID"
+        │
+        ├──────────────► BoardLive (LiveView)  → insere o comentário na tela
+        └──────────────► ProjectChannel        → push para clientes JS
+```
+
+## 📖 Um único tópico, três produtores
+
+A regra de ouro do tempo real no TaskFlow: **quem grava o comentário também o difunde**.
+Se deixássemos o broadcast a cargo de cada porta de entrada (LiveView, REST, GraphQL), uma
+delas esqueceria — e o comentário entraria no banco sem avisar ninguém. Colocando o broadcast
+**dentro do contexto**, qualquer caminho que crie um comentário difunde de graça.
+
+O tópico segue a convenção da bíblia do projeto: `"project:ID"`, onde `ID` é o id do
+projeto. Vamos centralizar a montagem desse nome numa função, para nunca digitar a string
+solta:
+
+```elixir
+# lib/task_flow/projects.ex (adicione ao módulo)
+@doc "Nome do tópico PubSub de um projeto."
+def topic(project_id), do: "project:#{project_id}"
+```
+
+Agora a função `add_comment/3`. Ela insere o comentário e, **em caso de sucesso**, publica
+o evento no tópico do projeto da tarefa. Repare que o `case` sobre `{:ok, _}` / `{:error, _}`
+é o mesmo padrão que você usa o curso inteiro — só que, no ramo de sucesso, encaixamos o
+broadcast antes de devolver a tupla:
+
+```elixir
+# lib/task_flow/projects.ex
+alias Phoenix.PubSub
+alias TaskFlow.Projects.Comment
+
+@doc """
+Adiciona um comentário a uma tarefa, em nome de um usuário, e difunde o
+evento `{:comment_added, comment}` no tópico do projeto.
+"""
+def add_comment(%Task{} = task, %User{} = user, attrs) do
+  result =
+    %Comment{}
+    |> Comment.changeset(attrs)
+    |> Ecto.Changeset.put_assoc(:task, task)
+    |> Ecto.Changeset.put_assoc(:user, user)
+    |> Repo.insert()
+
+  case result do
+    {:ok, comment} ->
+      comment = Repo.preload(comment, :user)
+      broadcast(task.project_id, {:comment_added, comment})
+      {:ok, comment}
+
+    {:error, changeset} ->
+      {:error, changeset}
+  end
+end
+
+# Difunde uma mensagem para todos os assinantes do projeto.
+defp broadcast(project_id, message) do
+  PubSub.broadcast(TaskFlow.PubSub, topic(project_id), message)
+end
+```
+
+Duas decisões de projeto valem destaque:
+
+- Fazemos `Repo.preload(comment, :user)` **antes** de difundir. Quem recebe o evento (o
+  board, o Channel) vai querer mostrar o **autor** do comentário — então mandamos o comentário
+  já com o `:user` carregado, e ninguém precisa de outra ida ao banco para descobrir quem
+  escreveu.
+- A mensagem é uma **tupla com tag**: `{:comment_added, comment}`. Esse formato é o que o
+  `handle_info/2` do LiveView vai casar com pattern matching, do jeito que você viu lá no
+  [pattern matching](/docs/fundamentos-elixir). A tag torna o evento autoexplicativo e fácil
+  de rotear.
+
+:::tip[Vindo de POO]
+Em uma arquitetura orientada a eventos no mundo Java/C# você provavelmente montaria isto com
+um _message broker_ externo (RabbitMQ, Kafka) ou um _event bus_ na aplicação, com publishers,
+subscribers e configuração de _serialização_. Aqui, `PubSub.broadcast/3` entrega uma **tupla
+Elixir** — uma mensagem entre processos do mesmo BEAM, sem serializar nada — para todos os que
+deram `subscribe` no tópico. É _publish/subscribe_ de verdade, embutido no runtime, e funciona
+**entre nós do cluster** sem broker. O `PubSub.broadcast` é a "fila", e os processos são os
+"consumidores".
+:::
+
+## 📖 O board LiveView assina o tópico
+
+Agora o consumidor mais importante: o **board**. Ele **já existe** do
+[capítulo anterior](./interface-liveview), montado com **streams** (um por coluna de status) e
+assinando o tópico `"project:ID"` no `mount`. Não vamos reescrever esse board: vamos
+**estendê-lo** para reagir também aos comentários. Para referência, o `mount` de streams que já
+temos é este — repare que ele assina o tópico (protegido por `connected?/1`) e joga as tarefas nos
+streams, **sem** manter uma lista `:tasks` solta nos assigns:
+
+```elixir
+# lib/task_flow_web/live/board_live.ex (mount já existente, do capítulo anterior)
+@impl true
+def mount(%{"id" => id}, _session, socket) do
+  project = Projects.get_project!(socket.assigns.current_user, id)
+
+  if connected?(socket), do: Projects.subscribe(project.id)
+
+  socket =
+    socket
+    |> assign(:project, project)
+    |> assign(:page_title, project.title)
+    |> assign(:form, to_form(Projects.change_task(%Task{})))
+    |> stream_tasks(Projects.list_tasks(project))
+
+  {:ok, socket}
+end
+```
+
+Com a assinatura feita, toda mensagem difundida no tópico chega ao processo do LiveView como
+uma mensagem comum — e o `handle_info/2` a recebe. Aqui o pattern matching faz o roteamento:
+a cláusula casa exatamente a tupla `{:comment_added, comment}` que o contexto publicou. Como o
+board é de **streams**, não temos uma lista `:tasks` para percorrer — em vez disso, recarregamos
+a tarefa do comentário (com seus comentários pré-carregados) e fazemos `stream_insert` dela na
+coluna do seu status. O `stream_insert` casa pelo `dom_id` do card e **substitui** o nó existente,
+então o cartão da tarefa re-renderiza já com o novo comentário:
+
+```elixir
+# lib/task_flow_web/live/board_live.ex (adicione esta cláusula de handle_info)
+@impl true
+def handle_info({:comment_added, comment}, socket) do
+  user = socket.assigns.current_user
+  task = Projects.get_task!(user, comment.task_id)
+
+  socket =
+    socket
+    |> stream_insert(stream_name(task.status), task)
+    |> put_flash(:info, "Novo comentário de #{comment.user.email}")
+
+  {:noreply, socket}
+end
+```
+
+O detalhe que fecha o ciclo: o usuário que **escreveu** o comentário também está assinando
+o próprio tópico, então **ele também** recebe o `{:comment_added, _}` e vê o comentário pela
+mesma porta que todo mundo. Não precisamos de um caminho especial "atualize minha própria
+tela": o broadcast já cuida disso de forma uniforme. E como reusamos `stream_insert` na coluna do
+status — o **mesmo** mecanismo do `:task_created` e do `:task_updated` —, os comentários convivem
+com o board de streams sem nenhum modelo de estado paralelo.
+
+Para o card mostrar os comentários, o componente `column/1` (do capítulo anterior) precisa
+iterar `task.comments`. Como `get_task!/2` já pré-carrega `:comments`, basta exibi-los no HEEx do
+card — por exemplo, logo abaixo do título da tarefa:
+
+```heex
+<ul :if={task.comments != []} class="mt-2 space-y-1 text-xs text-zinc-500">
+  <li :for={comment <- task.comments}>{comment.body}</li>
+</ul>
+```
+
+E o `handle_event` do formulário de comentário fica **enxuto** — ele só chama o contexto e
+deixa o broadcast/`handle_info` cuidar da renderização:
+
+```elixir
+# lib/task_flow_web/live/board_live.ex (trecho)
+@impl true
+def handle_event("add_comment", %{"task_id" => task_id, "comment" => params}, socket) do
+  user = socket.assigns.current_user
+  task = Projects.get_task!(user, task_id)
+
+  case Projects.add_comment(task, user, params) do
+    {:ok, _comment} ->
+      # Não mexemos nas assigns aqui: o broadcast volta pelo handle_info
+      # e atualiza a tela. Só limpamos o formulário.
+      {:noreply, assign(socket, comment_form: empty_comment_form())}
+
+    {:error, changeset} ->
+      {:noreply, assign(socket, comment_form: to_form(changeset))}
+  end
+end
+```
+
+:::tip[Vindo de POO]
+Note a inversão em relação ao instinto de um _event handler_ clássico: no submit a gente
+**não** atualiza a UI diretamente. O handler grava e confia que o evento vai voltar pelo
+`handle_info`. Isso parece um rodeio, mas é o que garante que **uma única** lógica de
+renderização sirva tanto ao comentário que eu escrevi quanto ao que outra pessoa escreveu —
+e que comentários vindos de REST ou GraphQL caiam no mesmo lugar. Uma fonte da verdade, um
+caminho de atualização.
+:::
+
+## 📖 Presence: quem está vendo o quadro agora
+
+Difundir comentários responde "o que aconteceu?". O Presence responde a outra pergunta do
+tempo real: **quem está aqui agora?** No board, queremos mostrar os avatares (ou e-mails) de
+todos que têm o projeto aberto. O `Phoenix.Presence` rastreia isso de forma distribuída e
+**sem banco**, exatamente como você viu no módulo de [Canais & WebSockets](/docs/canais-websockets).
+
+Primeiro, declare o módulo de Presence e ligue-o à árvore de supervisão:
+
+```elixir
+# lib/task_flow_web/presence.ex
+defmodule TaskFlowWeb.Presence do
+  use Phoenix.Presence,
+    otp_app: :task_flow,
+    pubsub_server: TaskFlow.PubSub
+end
+```
+
+```elixir
+# lib/task_flow/application.ex (adicione TaskFlowWeb.Presence aos children, DEPOIS do PubSub)
+children = [
+  TaskFlow.Repo,
+  {Phoenix.PubSub, name: TaskFlow.PubSub},
+  TaskFlowWeb.Presence,
+  # ... Endpoint e demais children
+  TaskFlowWeb.Endpoint
+]
+```
+
+:::note
+A `Presence` precisa subir **depois** do `{Phoenix.PubSub, ...}` (ela é construída sobre ele).
+Este é só o trecho relevante — a árvore de supervisão **completa e ordenada**, com todos os
+children que os capítulos vão somando, está consolidada no [capítulo de Deploy](./deploy).
+:::
+
+Agora estendemos o `mount` de streams (o do capítulo anterior) para, quando conectado, também
+**registrar** o usuário no Presence daquele projeto e ler a lista atual. Repare que continuamos
+jogando as tarefas nos **streams** (`stream_tasks/2`) e só **acrescentamos** a assign `:viewers` —
+nenhuma lista `:tasks` solta entra aqui:
+
+```elixir
+# lib/task_flow_web/live/board_live.ex (estenda o mount de streams)
+@impl true
+def mount(%{"id" => id}, _session, socket) do
+  user = socket.assigns.current_user
+  project = Projects.get_project!(user, id)
+  topic = Projects.topic(project.id)
+
+  if connected?(socket) do
+    Phoenix.PubSub.subscribe(TaskFlow.PubSub, topic)
+
+    {:ok, _ref} =
+      TaskFlowWeb.Presence.track(self(), topic, user.id, %{
+        email: user.email,
+        online_at: System.system_time(:second)
+      })
+  end
+
+  socket =
+    socket
+    |> assign(:project, project)
+    |> assign(:page_title, project.title)
+    |> assign(:form, to_form(Projects.change_task(%Task{})))
+    |> assign(:viewers, list_viewers(topic))
+    |> stream_tasks(Projects.list_tasks(project))
+
+  {:ok, socket}
+end
+
+defp list_viewers(topic) do
+  topic
+  |> TaskFlowWeb.Presence.list()
+  |> Enum.map(fn {_user_id, %{metas: [meta | _]}} -> meta end)
+end
+```
+
+:::tip
+Esse `mount` precisa do alias `alias TaskFlow.Projects.Task` (para o `%Task{}` do formulário) e da
+função `stream_tasks/2` — ambos já estão no `BoardLive` do
+[capítulo de interface LiveView](./interface-liveview). Aqui só **somamos** o Presence e a assign
+`:viewers` ao que já existia, mantendo o board 100% em streams.
+:::
+
+O Presence difunde, no **mesmo** tópico, um evento `"presence_diff"` sempre que alguém entra
+ou sai. Como o board já está assinado nesse tópico, basta tratar esse evento e recalcular a
+lista de quem está online:
+
+```elixir
+# lib/task_flow_web/live/board_live.ex (adicione o handle_info)
+@impl true
+def handle_info(%{event: "presence_diff"}, socket) do
+  topic = Projects.topic(socket.assigns.project.id)
+  {:noreply, assign(socket, viewers: list_viewers(topic))}
+end
+```
+
+No template do board, mostrar os espectadores é uma lista simples sobre a assign `@viewers`:
+
+```heex
+<aside class="viewers">
+  <h3>Vendo agora ({length(@viewers)})</h3>
+  <ul>
+    <li :for={viewer <- @viewers}>{viewer.email}</li>
+  </ul>
+</aside>
+```
+
+Quando o usuário fecha a aba, o processo do LiveView morre; o Presence detecta e difunde o
+`presence_diff` de saída — e o avatar dele some das telas dos outros **automaticamente**.
+Não há "logout" a fazer: a vida do processo **é** a presença.
+
+## 📖 Channels e LiveView: dois sabores do mesmo PubSub
+
+Se o board já recebe tudo via LiveView, por que escrever um **Channel**? Porque nem todo
+cliente é um LiveView. Um app **mobile**, um **widget** embutido em outro site, ou um script
+que escuta atividade do projeto não rodam HEEx — eles falam WebSocket "cru" via JavaScript.
+O Channel é a porta para esses clientes, e o melhor: ele consome **exatamente os mesmos
+eventos**, porque escuta o **mesmo** tópico PubSub `"project:ID"`.
+
+O Channel assina o tópico no `join` e repassa cada `{:comment_added, _}` como um `push` para
+o cliente JS:
+
+```elixir
+# lib/task_flow_web/channels/project_channel.ex
+defmodule TaskFlowWeb.ProjectChannel do
+  use TaskFlowWeb, :channel
+
+  alias TaskFlow.Projects
+
+  @impl true
+  def join("project:" <> project_id, _payload, socket) do
+    # Aqui você valida que o socket.assigns.current_user pode ver o projeto.
+    Phoenix.PubSub.subscribe(TaskFlow.PubSub, "project:#{project_id}")
+    {:ok, assign(socket, :project_id, project_id)}
+  end
+
+  # Recebe a mensagem difundida pelo contexto e empurra para o cliente JS.
+  @impl true
+  def handle_info({:comment_added, comment}, socket) do
+    push(socket, "comment_added", %{
+      id: comment.id,
+      task_id: comment.task_id,
+      body: comment.body,
+      author: comment.user.email
+    })
+
+    {:noreply, socket}
+  end
+end
+```
+
+Declare o Channel no Socket e **autentique a conexão**. O `UserSocket` recebe o token no
+`connect/3`, valida-o com `Phoenix.Token` (o mesmo esquema da API REST, visto em
+[autenticação](/docs/autenticacao-oidc)) e guarda o `current_user` no socket — toda a teoria de
+sockets autenticados está em [Canais & WebSockets](/docs/canais-websockets):
+
+```elixir
+# lib/task_flow_web/channels/user_socket.ex
+defmodule TaskFlowWeb.UserSocket do
+  use Phoenix.Socket
+
+  channel "project:*", TaskFlowWeb.ProjectChannel
+
+  @impl true
+  def connect(%{"token" => token}, socket, _connect_info) do
+    case Phoenix.Token.verify(TaskFlowWeb.Endpoint, "user socket", token, max_age: 86_400) do
+      {:ok, user_id} ->
+        user = TaskFlow.Accounts.get_user!(user_id)
+        {:ok, assign(socket, :current_user, user)}
+
+      {:error, _reason} ->
+        :error
+    end
+  end
+
+  def connect(_params, _socket, _connect_info), do: :error
+
+  @impl true
+  def id(socket), do: "user_socket:#{socket.assigns.current_user.id}"
+end
+```
+
+Para o cliente JS ter um `window.userToken`, gere o token no servidor e injete-o no **layout
+raiz**. No `root.html.heex`, dentro do `<head>`, quando há um usuário logado:
+
+```heex
+<%= if @current_user do %>
+  <script>
+    window.userToken = "<%= Phoenix.Token.sign(@conn, "user socket", @current_user.id) %>"
+  </script>
+<% end %>
+```
+
+Esse **mesmo** `window.userToken` é reutilizado pelo socket das `subscriptions` do GraphQL no
+[próximo capítulo](./api-graphql) — uma única identidade de socket para Channels e GraphQL.
+
+E o cliente JavaScript que entra no tópico e reage ao evento:
+
+```js
+// assets/js/project_channel.js
+import { Socket } from "phoenix"
+
+const socket = new Socket("/socket", { params: { token: window.userToken } })
+socket.connect()
+
+export function joinProject(projectId) {
+  const channel = socket.channel(`project:${projectId}`, {})
+
+  channel.join()
+    .receive("ok", () => console.log(`Entrou em project:${projectId}`))
+    .receive("error", (reason) => console.error("Falha no join", reason))
+
+  channel.on("comment_added", (payload) => {
+    console.log(`Novo comentário de ${payload.author}: ${payload.body}`)
+    // aqui você atualiza o DOM do seu cliente não-LiveView
+  })
+
+  return channel
+}
+```
+
+A simetria é o ponto: o LiveView trata `{:comment_added, comment}` no `handle_info` e
+re-renderiza HEEx; o Channel trata a **mesma** tupla e faz `push` de um JSON para o JS.
+Mesmo evento, mesma origem (o broadcast do contexto), dois consumidores diferentes.
+
+**Quando usar cada um?**
+
+- **LiveView** quando a interface é renderizada pelo **servidor** (o board do TaskFlow). O
+  estado vive no servidor, você escreve HEEx e quase **nenhum** JavaScript. É a escolha
+  padrão para telas do próprio app.
+- **Channel** quando o **cliente** controla o DOM (um SPA, um app nativo, um terceiro
+  integrando) e você só quer um **fluxo de eventos** para alimentar essa UI. Você manda
+  JSON pelo fio e o cliente decide o que fazer.
+
+Ambos sobre o **mesmo** `Phoenix.PubSub`. É por isso que um comentário criado pela **API
+REST** — que não conhece nem LiveView nem Channel — aparece nos dois: ele só precisou chamar
+`Projects.add_comment/3`, e o broadcast do contexto alcançou todos os assinantes do tópico.
+
+## ⚠️ Armadilhas
+
+:::warning
+**Assinar o tópico fora do `connected?/1`.** O `mount` roda **duas vezes**: uma no SSR (sem
+socket) e outra após a conexão WebSocket. Se você chamar `subscribe` ou `Presence.track`
+sem o `if connected?(socket)`, você registra presença e assina o tópico num processo
+efêmero que vai morrer logo — gerando "fantasmas" no Presence e assinaturas duplicadas.
+Sempre proteja o tempo real com `connected?/1`.
+:::
+
+Outros tropeços comuns:
+
+- **Difundir antes de gravar (ou no ramo errado).** O broadcast tem que ficar **dentro** do
+  `{:ok, comment}` do `add_comment/3`. Se você difundir fora do `case`, vai anunciar
+  comentários que falharam na validação. Difunda só depois do `Repo.insert` confirmar.
+- **Esquecer o `Repo.preload(:user)` antes do broadcast.** Sem isso, o `comment.user` chega
+  como `%Ecto.Association.NotLoaded{}` no `handle_info` e o template quebra ao tentar mostrar
+  o autor. Carregue a associação **antes** de difundir, não depois.
+- **Tratar o `handle_event` como se fosse a única atualização.** No board, não atualize a
+  lista de tarefas no `handle_event` do submit **e** no `handle_info` do broadcast — você
+  inseriria o comentário **duas vezes** para o próprio autor. Deixe a renderização **só** no
+  `handle_info`; o `handle_event` apenas grava e limpa o formulário.
+- **Tópico com nome divergente.** O LiveView, o Channel e o contexto precisam montar a string
+  **idêntica**: `"project:ID"`. Use sempre `Projects.topic/1` em vez de digitar a string solta
+  — um espaço ou um separador diferente e os lados deixam de se enxergar, sem erro nenhum.
+
+## 🧩 Desafios
+
+Estenda o tempo real do TaskFlow com estas ideias — todas reaproveitam o tópico `"project:ID"`
+que você já montou.
+
+**1. 🟢** **Indicador de "digitando…".** Quando alguém abre o formulário de comentário de uma
+tarefa, difunda um evento `{:typing, user_email, task_id}` (sem gravar nada no banco) e mostre
+"Fulano está digitando…" abaixo da tarefa para os outros. Dica: um broadcast efêmero, sem
+passar pelo `Repo`.
+
+**2. 🟡** **Atualização de status ao vivo.** Hoje só comentários são difundidos. Faça
+`update_task_status/2` também publicar `{:task_updated, task}` no tópico, e o board reordenar
+a coluna na hora. Assim, mover uma tarefa numa aba reflete em todas as outras.
+
+**3. 🟡** **Contador de espectadores no card do projeto.** Na lista `/projects`, mostre quantas
+pessoas estão vendo cada projeto agora, lendo `TaskFlowWeb.Presence.list(Projects.topic(id))`.
+Dica: a lista de projetos também é um LiveView e pode assinar os tópicos relevantes.
+
+**4. 🔴** **Histórico ao entrar pelo Channel.** Quando um cliente JS dá `join` em
+`"project:ID"`, devolva no `{:ok, payload, socket}` os últimos N comentários do projeto, para
+ele não começar com a tela vazia. Dica: carregue do contexto no `join` e mande no payload de
+resposta.
+
+## 📎 Resumo
+
+- O tempo real do TaskFlow nasce de **um** broadcast no tópico `"project:ID"`, feito **dentro**
+  do contexto `Projects` (`add_comment/3`). Assim, comentários de **LiveView, REST ou GraphQL**
+  difundem do mesmo jeito.
+- O **board LiveView** (de **streams**, do capítulo anterior) assina o tópico no `mount`
+  (protegido por `connected?/1`) e casa `{:comment_added, comment}` no `handle_info`: ele recarrega
+  a tarefa com `get_task!/2` e faz `stream_insert` dela na coluna do status, re-renderizando o card
+  com o novo comentário — inclusive para quem o escreveu. Nada de lista `:tasks` paralela.
+- O **Presence** rastreia quem está vendo o projeto, distribuído e **sem banco**; o evento
+  `presence_diff` chega pelo mesmo tópico e mantém a lista de espectadores ao vivo.
+- Um **Channel** `ProjectChannel` escuta o **mesmo** PubSub e faz `push` dos eventos como JSON
+  para clientes **não-LiveView** (mobile, SPA, integrações).
+- **LiveView** para telas renderizadas no servidor; **Channel** para clientes que controlam o
+  próprio DOM. Os dois sobre o **mesmo** `Phoenix.PubSub` — por isso um comentário criado pela
+  API aparece em todos.
+
+## ➡️ Próximos passos
+
+Você já tem comentários ao vivo, presença e dois sabores de cliente — tudo apoiado num único
+tópico PubSub. Mas ainda falta dar ao TaskFlow uma API moderna, tipada e flexível, onde o
+cliente pede **exatamente** os campos que precisa e ainda assina mutações em tempo real. É a
+hora do Absinthe entrar em cena, e você vai ver as `subscriptions` de GraphQL difundindo pelo
+**mesmo** PubSub que acabamos de usar.
+
+👉 [API GraphQL](./api-graphql)

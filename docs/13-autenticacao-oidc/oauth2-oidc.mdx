@@ -1,0 +1,517 @@
+---
+sidebar_position: 6
+title: "OAuth2 e OpenID Connect"
+description: "Login social e SSO: entender os fluxos do OAuth2/OIDC e implementar no Elixir."
+---
+
+# OAuth2 e OpenID Connect
+
+"Entrar com o Google", "Entrar com o GitHub", o SSO corporativo que faz você logar uma vez
+e usar dez sistemas. Por trás de tudo isso estão dois padrões que costumam ser confundidos:
+**OAuth2** e **OpenID Connect (OIDC)**. Eles resolvem problemas **diferentes**, e entender
+essa diferença é o que separa uma integração segura de uma cheia de buracos. Vamos com calma.
+
+## 🎯 O que você vai aprender
+
+- A diferença fundamental entre **OAuth2** (autorização) e **OIDC** (autenticação).
+- O que é o **`id_token`** (um JWT) e por que ele é o coração do OIDC.
+- O fluxo **Authorization Code** passo a passo: redirecionar, _callback_, trocar `code` por tokens.
+- Como **validar** um `id_token` corretamente: `issuer`, `audience` e assinatura via **JWKS**.
+- As bibliotecas do ecossistema: **Ueberauth**, **Assent** e **openid_connect**.
+- Como tudo isso se compara ao **Spring Security OAuth/SSO** do mundo Java.
+
+## 📖 Autorização não é autenticação
+
+Esses dois conceitos parecem irmãos, mas têm papéis distintos:
+
+- **Autenticação** responde: _"quem é você?"_ — provar a identidade do usuário.
+- **Autorização** responde: _"o que você pode fazer?"_ — conceder acesso a recursos.
+
+**OAuth2 é um protocolo de autorização delegada.** Ele foi criado para um cenário específico:
+um aplicativo (digamos, um app de fotos) quer acessar **recursos** que estão em outro serviço
+(suas fotos no Google Drive), **sem** que você entregue sua senha do Google para o app. Em
+vez da senha, o app recebe um **`access_token`** — um "crachá temporário" que dá acesso a um
+escopo limitado de recursos.
+
+Repare: OAuth2 **não foi desenhado para dizer quem você é**. O `access_token` é opaco para o
+cliente; ele serve para chamar APIs, não para identificar o usuário. Muita gente usou OAuth2
+"sozinho" para login social e construiu coisas inseguras justamente por isso.
+
+**OIDC é uma camada fina de autenticação em cima do OAuth2.** Ele reaproveita todo o fluxo do
+OAuth2 e adiciona uma peça nova: o **`id_token`**, um **JWT** assinado que carrega as
+informações de identidade do usuário (o `sub`, que é o ID único, o e-mail, o nome, etc.). É
+isso que torna o login social **seguro e padronizado**.
+
+A regra mental para guardar:
+
+```text
+OAuth2  -> access_token  -> "este portador pode acessar tais recursos"  (autorização)
+OIDC    -> id_token (JWT) -> "este é o usuário X, autenticado pelo provedor Y"  (autenticação)
+```
+
+:::tip[Vindo de POO]
+No mundo Spring, isso mapeia quase um-para-um. O `spring-security-oauth2-client` cuida do
+papel de **cliente OAuth2/OIDC** (o seu app que redireciona para o provedor), e o
+`OidcUser` que você recebe no `Authentication` é justamente o resultado de validar o
+`id_token`, o equivalente do que vamos montar aqui com Ueberauth/Assent. A diferença é
+cultural: em Spring, muita configuração é "mágica" via `application.yml` e auto-configuração;
+em Elixir você enxerga o fluxo explicitamente, o que ajuda a entender o que está acontecendo
+de verdade.
+:::
+
+## 📖 Os papéis do OAuth2/OIDC
+
+Antes do fluxo, fixe o vocabulário, porque a documentação dos provedores usa esses termos o
+tempo todo:
+
+- **Resource Owner** — o usuário final (você).
+- **Client** — a **sua** aplicação Phoenix, que quer autenticar o usuário.
+- **Authorization Server / Identity Provider (IdP)** — o provedor: Google, GitHub, Keycloak,
+  Auth0. É quem autentica o usuário e emite os tokens.
+- **Redirect URI** (ou _callback_) — a URL da **sua** app para onde o provedor manda o usuário
+  de volta depois do login. Precisa estar **registrada previamente** no provedor.
+- **Scopes** — a lista de permissões/dados pedidos. Em OIDC, o escopo `openid` é
+  **obrigatório** (é o que ativa a emissão do `id_token`); `email` e `profile` são comuns.
+
+## 📖 O fluxo Authorization Code, passo a passo
+
+Este é o fluxo recomendado para apps web server-side (como o seu Phoenix). Hoje, a boa
+prática é usá-lo **com PKCE** (_Proof Key for Code Exchange_), mesmo em apps confidenciais.
+As bibliotecas que veremos cuidam do PKCE para você. O passo a passo:
+
+```text
+1. Usuário clica em "Entrar com o Google".
+2. Sua app REDIRECIONA o navegador para o Authorization Server, passando:
+   client_id, redirect_uri, scope=openid email profile, state, e (com PKCE) o code_challenge.
+3. O provedor autentica o usuário (tela de login/consentimento dele, não sua).
+4. O provedor REDIRECIONA de volta para sua redirect_uri com um ?code=... e o &state=...
+   (este passo é o "callback").
+5. Sua app (no backend, em segredo) TROCA o `code` por tokens, chamando o token endpoint
+   com client_id, client_secret, o code e (com PKCE) o code_verifier.
+6. O provedor responde com access_token, refresh_token (opcional) e, em OIDC, o id_token.
+7. Sua app VALIDA o id_token e cria a sessão local do usuário.
+```
+
+Dois detalhes de segurança que aparecem ali e são **inegociáveis**:
+
+- **`state`**: um valor aleatório que sua app gera no passo 2 e **confere** no passo 4. Ele
+  protege contra CSRF no fluxo de login. Se o `state` que voltou não bate com o que você
+  guardou, **aborte**.
+- **O `code` é trocado no backend**, nunca no navegador. O `code` sozinho não vale nada para
+  um atacante porque, no passo 5, é preciso o `client_secret` (e/ou o `code_verifier` do
+  PKCE), que nunca saem do servidor.
+
+Por que dois redirecionamentos em vez de o provedor mandar o token direto? Porque o
+**`code`** é de uso único e curta duração, e a troca por tokens acontece em um canal
+**servidor-a-servidor**, longe do navegador e do histórico/URL. É o que torna o fluxo robusto.
+
+## 📖 O `id_token` é um JWT, e você precisa validá-lo
+
+O `id_token` é um **JWT** (JSON Web Token): três partes separadas por ponto
+(`header.payload.signature`), em Base64URL. O `payload` carrega as **claims** de identidade.
+Um exemplo (decodificado) de claims típicas:
+
+```json
+{
+  "iss": "https://accounts.google.com",
+  "sub": "10769150350006150715113082367",
+  "aud": "seu-client-id.apps.googleusercontent.com",
+  "exp": 1717520000,
+  "iat": 1717516400,
+  "email": "ana@exemplo.com",
+  "email_verified": true,
+  "name": "Ana Souza"
+}
+```
+
+Receber um JWT **não** significa confiar nele. Qualquer um pode forjar um JSON e codificá-lo
+em Base64. O que dá segurança é **validar** o token. As verificações obrigatórias:
+
+1. **Assinatura** — o token foi mesmo assinado pelo provedor? O provedor publica suas chaves
+   públicas num endpoint **JWKS** (_JSON Web Key Set_), normalmente descoberto via o documento
+   `/.well-known/openid-configuration`. Você baixa o JWKS, encontra a chave cujo `kid` (key ID)
+   bate com o do header do JWT e verifica a assinatura com ela.
+2. **`iss` (issuer)** — o emissor é **exatamente** o provedor que você espera? Compare com a
+   string exata da documentação (ex.: `https://accounts.google.com`).
+3. **`aud` (audience)** — o token foi emitido **para a sua app**? O `aud` precisa conter o
+   **seu** `client_id`. Sem isso, um `id_token` válido emitido para **outro** app poderia ser
+   reaproveitado contra o seu.
+4. **`exp` / `iat`** — o token não está expirado (`exp`) nem foi emitido no futuro (`iat`)?
+
+Pular a validação de `iss` e `aud` é o erro de segurança clássico do OIDC. Voltamos a ele na
+seção de erros comuns.
+
+:::tip[Vindo de POO]
+O JWKS e o `/.well-known/openid-configuration` são exatamente os mesmos artefatos que o Spring
+consome quando você configura `spring.security.oauth2.client.provider.<x>.issuer-uri`. O Spring
+faz a **descoberta** automática (busca o `openid-configuration`, baixa o JWKS, valida `iss`,
+`aud`, assinatura). As bibliotecas Elixir fazem o mesmo trabalho; a vantagem é que aqui é
+trivial **ver e auditar** cada etapa, em vez de confiar numa caixa-preta.
+:::
+
+## 📖 As bibliotecas do ecossistema Elixir
+
+Você raramente vai implementar JWKS e troca de `code` na mão. Três bibliotecas dominam o tema,
+e a escolha depende do seu caso:
+
+| Biblioteca | Quando usar | Característica |
+| --- | --- | --- |
+| **Ueberauth** | Login social/SSO em apps web (Phoenix) | Framework de _plugs_ + _strategies_ por provedor |
+| **Assent** | Quando você quer controle total, sem _plugs_ | Funções puras de requisição/troca; usado pelo `mix phx.gen.auth` |
+| **openid_connect** | OIDC "puro" com descoberta/JWKS | Foco em validar `id_token` corretamente |
+
+### Ueberauth: o caminho mais batido para login social
+
+O **Ueberauth** padroniza o fluxo em dois _plugs_ (`request` e `callback`) e delega o trabalho
+específico de cada provedor a uma **strategy** (`ueberauth_google`, `ueberauth_github`, etc.).
+No fim, você recebe sempre uma struct `Ueberauth.Auth` normalizada, independentemente do
+provedor.
+
+Comece pelas dependências no `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:ueberauth, "~> 0.10"},
+    {:ueberauth_google, "~> 0.12"}
+    # outras strategies: {:ueberauth_github, "~> 0.8"}, etc.
+  ]
+end
+```
+
+Configure os provedores e as credenciais. As **credenciais nunca ficam no código**: leia de
+variáveis de ambiente em `config/runtime.exs`.
+
+```elixir
+# config/config.exs
+config :ueberauth, Ueberauth,
+  providers: [
+    google: {Ueberauth.Strategy.Google, [default_scope: "openid email profile"]}
+  ]
+```
+
+```elixir
+# config/runtime.exs
+config :ueberauth, Ueberauth.Strategy.Google.OAuth,
+  client_id: System.fetch_env!("GOOGLE_CLIENT_ID"),
+  client_secret: System.fetch_env!("GOOGLE_CLIENT_SECRET")
+```
+
+No router, monte um escopo para o fluxo de autenticação, com o _plug_ do Ueberauth:
+
+```elixir
+# lib/meu_app_web/router.ex
+scope "/auth", MeuAppWeb do
+  pipe_through :browser
+
+  get "/:provider", AuthController, :request
+  get "/:provider/callback", AuthController, :callback
+end
+```
+
+E o controller. O `Ueberauth.plug/1` intercepta a rota `request` e dispara o
+redirecionamento; na volta, ele preenche `conn.assigns.ueberauth_auth` (sucesso) ou
+`conn.assigns.ueberauth_failure` (falha):
+
+```elixir
+# lib/meu_app_web/controllers/auth_controller.ex
+defmodule MeuAppWeb.AuthController do
+  use MeuAppWeb, :controller
+  plug Ueberauth
+
+  # Em caso de falha (state inválido, usuário cancelou, etc.)
+  def callback(%{assigns: %{ueberauth_failure: _fails}} = conn, _params) do
+    conn
+    |> put_flash(:error, "Falha ao autenticar.")
+    |> redirect(to: ~p"/")
+  end
+
+  # Em caso de sucesso: `auth` é a struct normalizada Ueberauth.Auth
+  def callback(%{assigns: %{ueberauth_auth: auth}} = conn, _params) do
+    case MeuApp.Contas.encontrar_ou_criar_por_oauth(auth) do
+      {:ok, usuario} ->
+        conn
+        |> put_session(:usuario_id, usuario.id)
+        |> configure_session(renew: true)
+        |> put_flash(:info, "Bem-vindo, #{usuario.nome}!")
+        |> redirect(to: ~p"/")
+
+      {:error, _changeset} ->
+        conn
+        |> put_flash(:error, "Não foi possível criar sua conta.")
+        |> redirect(to: ~p"/")
+    end
+  end
+end
+```
+
+O ponto importante: você **não toca** em `code`, `state` ou JWKS — a strategy faz isso. Seu
+trabalho fica restrito à regra de negócio: mapear a identidade externa (`auth.uid`,
+`auth.info.email`) para um usuário local. Esse mapeamento (`encontrar_ou_criar_por_oauth/1`)
+é o `Ecto` de sempre, nada de novo.
+
+:::warning[Por que `configure_session(renew: true)` no login — _session fixation_]
+Repare na linha `configure_session(renew: true)` logo depois de `put_session`. Ela **renova o
+identificador da sessão** (gera um novo cookie de sessão) no momento exato em que o usuário se
+autentica. Isso defende contra um ataque chamado **fixação de sessão** (_session fixation_): um
+atacante força a vítima a usar um ID de sessão que **ele** já conhece (por exemplo, plantando o
+cookie antes do login); se esse mesmo ID continuasse valendo **depois** da autenticação, o
+atacante passaria a compartilhar a sessão **já logada** da vítima. Trocar o ID no login quebra
+esse vínculo: o ID antigo (que o atacante conhece) deixa de valer, e só o **novo** — gerado
+depois do login — identifica o usuário autenticado.
+
+A regra geral: **sempre que o nível de privilégio muda** (login, troca de senha, elevação para
+admin), **rotacione** a sessão. Por isso o próprio `log_in_user/2` que o `phx.gen.auth` gera
+também renova o ID da sessão no login — agora você sabe **por quê**.
+:::
+
+### Assent: controle total sem plugs
+
+O **Assent** é a "encarnação funcional" do mesmo problema: em vez de _plugs_ mágicos, ele
+expõe **funções** que você chama no momento que quiser. É a biblioteca por trás da opção de
+provedores OAuth do `mix phx.gen.auth`. O esqueleto:
+
+```elixir
+# Passo 1: gerar a URL de autorização (e guardar a session com state + PKCE)
+config = [
+  client_id: System.fetch_env!("GITHUB_CLIENT_ID"),
+  client_secret: System.fetch_env!("GITHUB_CLIENT_SECRET"),
+  redirect_uri: "https://app.exemplo.com/auth/github/callback"
+]
+
+{:ok, %{url: url, session_params: session_params}} =
+  Assent.Strategy.Github.authorize_url(config)
+# Redirecione o usuário para `url`; guarde `session_params` na sessão.
+```
+
+```elixir
+# Passo 2: no callback, trocar o code por tokens e obter o usuário
+config = Keyword.put(config, :session_params, session_params_da_sessao)
+
+case Assent.Strategy.Github.callback(config, params) do
+  {:ok, %{user: user, token: token}} ->
+    # `user` já vem normalizado em claims OIDC-like: "sub", "email", "name"...
+    MeuApp.Contas.encontrar_ou_criar_por_oauth(user)
+
+  {:error, error} ->
+    # state inválido, code expirado, etc.
+    {:error, error}
+end
+```
+
+Repare como o estilo é o `{:ok, _}` / `{:error, _}` idiomático que você já conhece: o Assent
+devolve **resultados**, e você decide o fluxo com pattern matching, sem efeitos colaterais
+escondidos. É a opção preferida quando você quer o fluxo explícito ou está usando LiveView,
+onde _plugs_ no meio do caminho atrapalham.
+
+### openid_connect: foco na validação do id_token
+
+Quando o seu provedor é um IdP OIDC genérico (Keycloak, Auth0, ou o SSO da sua empresa) e
+você quer a **descoberta automática** e a validação rigorosa do `id_token`, a biblioteca
+**openid_connect** é a peça certa. Ela busca o `/.well-known/openid-configuration`, mantém o
+**JWKS** em cache e valida assinatura, `iss` e `aud` para você:
+
+```elixir
+# config: cada provedor aponta para seu discovery_document_uri
+config = [
+  discovery_document_uri:
+    "https://login.empresa.com/realms/app/.well-known/openid-configuration",
+  client_id: System.fetch_env!("OIDC_CLIENT_ID"),
+  client_secret: System.fetch_env!("OIDC_CLIENT_SECRET"),
+  redirect_uri: "https://app.exemplo.com/auth/oidc/callback"
+]
+
+# No callback: troca o code e já valida o id_token (assinatura + iss + aud + exp)
+{:ok, tokens} = OpenIDConnect.fetch_tokens(config, %{code: code})
+{:ok, claims} = OpenIDConnect.verify(config, tokens["id_token"])
+
+claims["sub"]   # ID único do usuário no provedor
+claims["email"] # e-mail (se o escopo email foi pedido)
+```
+
+A grande vantagem de uma lib OIDC dedicada é que a validação de assinatura/`iss`/`aud` vem
+**pronta e correta**, em vez de você arriscar fazê-la na mão.
+
+## 📖 Login social e SSO: os provedores na prática
+
+O fluxo é sempre o mesmo; o que muda é o **registro do client** e os nomes dos endpoints:
+
+- **Google** — registre o OAuth Client no Google Cloud Console; o `issuer` é
+  `https://accounts.google.com`. Emite `id_token` (é um IdP OIDC de verdade).
+- **GitHub** — registre uma OAuth App; atenção: o GitHub é **OAuth2 puro**, **não** emite
+  `id_token`. Para obter a identidade você chama a API (`/user`) com o `access_token`. Por
+  isso o "login com GitHub" é autorização sendo **usada como** autenticação; é aceitável
+  porque o GitHub é o dono daquele recurso de identidade, mas note a diferença conceitual.
+- **Keycloak / Auth0** — IdPs OIDC completos, ideais para **SSO** corporativo. Você aponta
+  para o `issuer`/`discovery_document_uri` do seu _realm_/_tenant_ e ganha login único entre
+  todas as apps que confiam naquele IdP.
+
+:::tip[Vindo de POO]
+SSO com Keycloak ou Auth0 no Spring é configurar um `issuer-uri` e deixar o
+`spring-boot-starter-oauth2-client` resolver o resto. Em Elixir, `openid_connect` com o
+`discovery_document_uri` ocupa esse papel. Em ambos os mundos, a chave do SSO é que **vários
+clients confiam no mesmo IdP**: o usuário autentica uma vez no IdP, e cada app só precisa
+**validar** o `id_token` que veio dele.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Não validar `iss` e `aud` ao verificar o `id_token`.** Este é o erro de segurança número um
+do OIDC. Verificar só a assinatura **não basta**: um `id_token` legítimo, mas emitido para
+**outro** `client_id` (ou por **outro** provedor), tem assinatura válida e ainda assim **não é
+para você**. Sempre confira:
+
+```text
+claims["iss"] == issuer_esperado    # o emissor é o provedor certo?
+claims["aud"] contém o seu client_id  # o token foi emitido PARA a sua app?
+```
+
+Se você usa `openid_connect` ou as strategies do Ueberauth/Assent, essa checagem já vem feita.
+O risco aparece quando alguém decide "decodificar o JWT na mão" e esquece dessas claims.
+:::
+
+Outros tropeços frequentes:
+
+- **Confundir OAuth2 com OIDC.** OAuth2 entrega `access_token` (autorização: acessar
+  recursos). OIDC entrega `id_token` (autenticação: provar identidade). Usar `access_token`
+  como "prova de quem o usuário é" é abrir a porta para confused-deputy. Para login, você quer
+  o **`id_token`**.
+- **Esquecer o escopo `openid`.** Sem `openid` na lista de _scopes_, o provedor faz um fluxo
+  OAuth2 normal e **não emite** o `id_token`. Login social com OIDC exige `openid`.
+- **Não conferir o `state`.** Pular a verificação do `state` no callback deixa o login
+  vulnerável a CSRF. As bibliotecas fazem isso, desde que você **guarde e devolva** os
+  `session_params`/sessão entre os dois passos.
+- **`redirect_uri` divergente.** A `redirect_uri` enviada no passo 2 precisa **bater
+  exatamente** com uma registrada no provedor (incluindo `http` vs `https` e barra final).
+  Divergência gera `redirect_uri_mismatch`, um dos erros mais comuns na primeira integração.
+- **Vazar o `client_secret`.** Ele é um segredo de servidor: nunca o coloque no código, em
+  config versionada, ou no front-end. Leia de variável de ambiente em `runtime.exs`.
+
+## ✏️ Exercícios
+
+Estes exercícios são **conceituais e de configuração** — o objetivo é fixar o fluxo e a
+segurança, não rodar contra um provedor real.
+
+**1. 🟢** Em uma frase para cada, explique a diferença entre **`access_token`** e
+**`id_token`**, dizendo a qual protocolo (OAuth2 ou OIDC) cada um pertence e para que serve.
+
+**2. 🟢** Liste, na **ordem correta**, os 7 passos do fluxo Authorization Code, do clique em
+"Entrar com o Google" até a criação da sessão local. Aponte em qual passo o `code` é trocado
+por tokens e por que isso acontece no backend.
+
+**3. 🟡** Você está revisando um código que valida o `id_token` apenas verificando a
+**assinatura** via JWKS. Quais **duas** claims adicionais precisam ser validadas para o login
+ser seguro, e que ataque cada uma previne?
+
+**4. 🟡** Complete a configuração do Ueberauth para o provedor Google, preenchendo o escopo
+OIDC correto e indicando **onde** (qual arquivo) o `client_id`/`client_secret` devem ser lidos
+e por quê.
+
+```elixir
+# config/config.exs
+config :ueberauth, Ueberauth,
+  providers: [
+    google: {Ueberauth.Strategy.Google, [default_scope: "____"]}
+  ]
+```
+
+**5. 🔴** Um colega diz: _"o login com GitHub funciona igual ao com Google, os dois são
+OIDC"_. Explique por que essa afirmação está **tecnicamente errada**, e descreva como sua app
+obtém a identidade do usuário em cada caso.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+- **`access_token`** pertence ao **OAuth2**. É um crachá de **autorização**: serve para a sua
+  app chamar APIs/recursos protegidos em nome do usuário, dentro dos escopos concedidos. Não
+  é, por si só, prova de identidade.
+- **`id_token`** pertence ao **OIDC**. É um JWT de **autenticação**: prova **quem** é o usuário
+  (via claims como `sub`, `email`), emitido e assinado pelo provedor para a **sua** app.
+
+**2.**
+
+```text
+1. Usuário clica em "Entrar com o Google".
+2. App redireciona o navegador ao Authorization Server (client_id, redirect_uri,
+   scope=openid email profile, state, code_challenge).
+3. O provedor autentica o usuário (login/consentimento no provedor).
+4. O provedor redireciona de volta à redirect_uri com ?code=...&state=...  (callback).
+5. A app troca o `code` por tokens no token endpoint (servidor-a-servidor).
+6. O provedor responde com access_token (+ refresh_token) e, em OIDC, o id_token.
+7. A app valida o id_token e cria a sessão local.
+```
+
+O `code` é trocado no **passo 5**, no **backend**, porque a troca exige o `client_secret`
+(e/ou o `code_verifier` do PKCE), que nunca devem sair do servidor. Assim, um `code`
+interceptado no navegador não é suficiente para um atacante obter tokens.
+
+**3.**
+
+Além da assinatura, é preciso validar:
+
+- **`iss` (issuer)** — garante que o token foi emitido pelo **provedor esperado**. Previne
+  aceitar um token assinado por **outro** provedor/IdP (substituição de emissor).
+- **`aud` (audience)** — garante que o token foi emitido **para a sua app** (contém o seu
+  `client_id`). Previne o reaproveitamento de um `id_token` legítimo emitido para **outro**
+  client (_token substitution_ / confused-deputy).
+
+(E, na prática, também se valida `exp`/`iat` para rejeitar tokens expirados.)
+
+**4.**
+
+```elixir
+# config/config.exs
+config :ueberauth, Ueberauth,
+  providers: [
+    google: {Ueberauth.Strategy.Google, [default_scope: "openid email profile"]}
+  ]
+```
+
+```elixir
+# config/runtime.exs  -> aqui ficam as credenciais
+config :ueberauth, Ueberauth.Strategy.Google.OAuth,
+  client_id: System.fetch_env!("GOOGLE_CLIENT_ID"),
+  client_secret: System.fetch_env!("GOOGLE_CLIENT_SECRET")
+```
+
+O escopo precisa conter **`openid`** (sem ele o Google não emite `id_token`); `email` e
+`profile` trazem as claims correspondentes. As credenciais ficam em **`config/runtime.exs`**
+e são lidas de variáveis de ambiente porque elas só existem em tempo de execução no servidor
+e **não podem ser versionadas** — `runtime.exs` roda quando a release inicia, no ambiente real.
+
+**5.**
+
+A afirmação está errada porque o **GitHub é OAuth2 puro** e **não** é um provedor OIDC: ele
+**não emite `id_token`**. O Google é um IdP OIDC completo e emite `id_token`.
+
+- **Google (OIDC):** a app recebe o `id_token` (JWT) junto dos tokens, valida assinatura/`iss`/
+  `aud` e lê a identidade direto das claims (`sub`, `email`, ...).
+- **GitHub (OAuth2):** a app recebe apenas o `access_token` e, para descobrir quem é o usuário,
+  **chama a API do GitHub** (ex.: `GET /user`) usando esse `access_token`. A "identidade" vem
+  de uma chamada de API autorizada, não de um `id_token` assinado.
+
+</details>
+
+## 📌 Resumo
+
+- **OAuth2** é **autorização delegada** (`access_token` para acessar recursos); **OIDC** é a
+  camada de **autenticação** em cima dele (`id_token`, um JWT, para provar identidade).
+- O fluxo **Authorization Code** redireciona ao provedor, recebe um `code` no _callback_ e o
+  **troca por tokens no backend**, protegido por `state` e PKCE.
+- Validar o **`id_token`** significa checar **assinatura (JWKS)**, **`iss`**, **`aud`** e
+  **`exp`/`iat`** — não basta a assinatura.
+- No ecossistema Elixir: **Ueberauth** (login social via _plugs_/_strategies_), **Assent**
+  (controle total, sem _plugs_) e **openid_connect** (OIDC com descoberta e validação prontas).
+- Erros clássicos: **não validar `iss`/`aud`**, **confundir OAuth2 com OIDC**, esquecer o
+  escopo **`openid`** e divergir a **`redirect_uri`**.
+
+## ➡️ Próximos passos
+
+Agora você sabe **como** autenticar o usuário com um provedor externo. O passo seguinte é
+usar essa identidade para **proteger** suas interfaces: validar tokens em endpoints REST,
+guardar resolvers no GraphQL e restringir o acesso em LiveViews.
+
+👉 [Protegendo REST, GraphQL e LiveView](./protegendo-api-graphql-liveview)

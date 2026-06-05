@@ -1,0 +1,605 @@
+---
+sidebar_position: 7
+title: "Protegendo REST, GraphQL e LiveView"
+description: "Aplicar autenticação e autorização nas três camadas: controllers, resolvers Absinthe e LiveViews."
+---
+
+# Protegendo REST, GraphQL e LiveView
+
+Nos módulos anteriores você montou as peças: sessão, tokens, OIDC, papéis e permissões.
+Agora vamos juntá-las e responder a pergunta prática: **como eu protejo de verdade cada
+porta de entrada da minha aplicação?** Uma app Phoenix moderna costuma expor três camadas ao
+mesmo tempo — uma API REST, um endpoint GraphQL e telas em LiveView. Cada uma tem um ponto
+natural para autenticar e outro para autorizar. Vamos passar por todas elas com o **mesmo
+princípio** guiando as decisões.
+
+:::note
+Esta lição é **ilustrativa**: o foco é o padrão de onde colocar cada checagem, não uma app
+completa pronta para rodar. Os trechos assumem um projeto Phoenix 1.8 com Absinthe e
+LiveView já configurados, e um contexto `Accounts` com `current_user` resolvido (como você
+montou nas lições de sessão e tokens).
+:::
+
+## 🎯 O que você vai aprender
+
+- O princípio que organiza tudo: **autenticar na borda, autorizar perto do domínio**.
+- Como proteger uma **API REST** com um plug de autenticação no pipeline e checagem de
+  autorização no controller/contexto.
+- Como proteger **GraphQL (Absinthe)** pondo o `current_user` no _context_ via plug e
+  autorizando campos com um **middleware**.
+- Como proteger **LiveView** com `on_mount` e `live_session` antes do mount, e revalidar nos
+  `handle_event`.
+- Por que proteger só a UI (ou só o front) é uma falha de segurança, não um detalhe.
+
+## 📖 O princípio: autenticar na borda, autorizar perto do domínio
+
+Vale separar dois conceitos que costumam ser confundidos:
+
+- **Autenticação** (_authentication_) responde "**quem** é você?". É descobrir a identidade
+  de quem fez a requisição — ler um cookie de sessão, validar um token, confirmar um login
+  OIDC.
+- **Autorização** (_authorization_) responde "você **pode** fazer isto?". É decidir se
+  aquela identidade tem permissão para a ação específica sobre o recurso específico.
+
+O padrão saudável é:
+
+1. **Autenticar na borda.** Logo na entrada de cada camada (o pipeline do router, o plug do
+   Absinthe, o `on_mount` do LiveView), você descobre quem é o usuário **uma vez** e guarda
+   essa identidade no lugar certo (`conn.assigns`, contexto do Absinthe, `socket.assigns`).
+2. **Autorizar perto do domínio.** A decisão "pode ou não pode" fica o mais próximo possível
+   da regra de negócio — idealmente dentro do **contexto**, junto da operação que ela
+   protege. Assim, **qualquer** camada que chame aquela função herda a mesma regra.
+
+Por que separar assim? Porque a autenticação é genérica e a autorização é específica do
+domínio. Se você espalhar a regra "só o dono pode editar o post" por três controllers, um
+resolver e dois LiveViews, mais cedo ou mais tarde uma das cópias vai ficar para trás. Se
+ela mora no contexto, existe **uma** verdade.
+
+:::tip[Vindo de POO]
+Em Spring/ASP.NET você anota cada endpoint ou método: `@PreAuthorize("hasRole('ADMIN')")`,
+`[Authorize(Roles = "Admin")]`. É declarativo e fica colado no método. O equivalente em
+Elixir não é uma anotação mágica: a autenticação vira um **plug** no pipeline (composição
+explícita de funções) e a autorização vira uma **chamada de função** que devolve
+`{:ok, _}` ou `{:error, :unauthorized}`. Menos mágica, mais visível — você consegue ler o
+caminho da requisição de cima a baixo sem caçar anotações espalhadas. E, como a regra mora
+no contexto, ela protege a API, o GraphQL e o LiveView de uma vez, em vez de uma anotação por
+endpoint.
+:::
+
+Vamos começar pela autorização no domínio, já que ela é compartilhada pelas três camadas.
+
+## 📖 A autorização que mora no contexto
+
+Antes de proteger qualquer porta, escrevemos a regra **uma vez**, no contexto. Uma forma
+simples e idiomática é uma função que recebe o usuário e o recurso e devolve uma tupla:
+
+```elixir
+defmodule Blog do
+  alias Blog.Accounts.User
+  alias Blog.Posts.Post
+
+  # ...
+
+  @doc """
+  Decide se `user` pode `action` sobre `post`.
+  Devolve :ok ou {:error, :unauthorized}.
+  """
+  def authorize(:edit_post, %User{id: user_id}, %Post{author_id: user_id}), do: :ok
+  def authorize(:edit_post, %User{role: :admin}, %Post{}), do: :ok
+  def authorize(:edit_post, _user, _post), do: {:error, :unauthorized}
+end
+```
+
+Repare que usamos **pattern matching** na cabeça das funções: a primeira cláusula só casa
+quando o `id` do usuário é o mesmo `author_id` do post (o dono); a segunda libera admins;
+a última, mais genérica, nega o resto. É o mesmo trio `:ok` / `{:error, motivo}` que você já
+conhece, e agora qualquer camada pode perguntar `Blog.authorize(:edit_post, user, post)`.
+
+Para operações que de fato modificam dados, é ainda mais seguro embutir a checagem **dentro**
+da função do contexto, de modo que seja **impossível** chamar a operação sem passar pela
+autorização:
+
+```elixir
+def update_post(%User{} = user, %Post{} = post, attrs) do
+  with :ok <- authorize(:edit_post, user, post) do
+    post
+    |> Post.changeset(attrs)
+    |> Repo.update()
+  end
+end
+```
+
+Se `authorize/3` devolver `{:error, :unauthorized}`, o `with` interrompe e a função inteira
+devolve esse erro — o `Repo.update` nem chega a rodar. A regra de negócio ficou **inviolável**
+no centro, e cada camada só precisa traduzir esse `{:error, :unauthorized}` para a resposta
+adequada (um 403 HTTP, um erro GraphQL, um flash no LiveView). É exatamente isso que faremos a
+seguir.
+
+## 📖 Camada 1 — REST: plug no pipeline, autorização no controller
+
+Na API REST, a **borda** é o pipeline do router. Criamos um plug que autentica a requisição
+(lendo o token ou a sessão) e coloca o usuário em `conn.assigns`.
+
+```elixir
+defmodule MyAppWeb.Plugs.RequireAuth do
+  import Plug.Conn
+  import Phoenix.Controller, only: [json: 2]
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    case get_current_user(conn) do
+      %MyApp.Accounts.User{} = user ->
+        assign(conn, :current_user, user)
+
+      nil ->
+        conn
+        |> put_status(:unauthorized)
+        |> json(%{error: "unauthorized"})
+        |> halt()
+    end
+  end
+
+  # Lê o token do header "authorization: Bearer ..." e resolve o usuário.
+  defp get_current_user(conn) do
+    with ["Bearer " <> token] <- get_req_header(conn, "authorization"),
+         {:ok, user} <- MyApp.Accounts.fetch_user_by_token(token) do
+      user
+    else
+      _ -> nil
+    end
+  end
+end
+```
+
+O ponto-chave é o `halt()`: sem ele, o Plug continuaria a cadeia mesmo após responder, e a
+requisição não autenticada chegaria ao controller. Com `halt()`, a borda **barra** quem não
+provou identidade — ninguém sem token sequer toca no controller.
+
+Plugamos isso num pipeline e o aplicamos ao escopo da API:
+
+```elixir
+defmodule MyAppWeb.Router do
+  use MyAppWeb, :router
+
+  pipeline :api do
+    plug :accepts, ["json"]
+  end
+
+  pipeline :api_auth do
+    plug MyAppWeb.Plugs.RequireAuth
+  end
+
+  scope "/api", MyAppWeb do
+    pipe_through [:api, :api_auth]
+
+    resources "/posts", PostController, only: [:index, :show, :update]
+  end
+end
+```
+
+Autenticado o usuário, falta **autorizar** a ação específica. Isso fica no controller, que só
+**delega** para o contexto — o controller traduz o `{:error, :unauthorized}` em um HTTP 403:
+
+```elixir
+defmodule MyAppWeb.PostController do
+  use MyAppWeb, :controller
+
+  def update(conn, %{"id" => id, "post" => post_params}) do
+    user = conn.assigns.current_user
+    post = MyApp.Blog.get_post!(id)
+
+    case MyApp.Blog.update_post(user, post, post_params) do
+      {:ok, post} ->
+        json(conn, %{data: %{id: post.id, title: post.title}})
+
+      {:error, :unauthorized} ->
+        conn |> put_status(:forbidden) |> json(%{error: "forbidden"})
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{errors: changeset_errors(changeset)})
+    end
+  end
+
+  # ...
+end
+```
+
+Observe a divisão: o **plug** cuidou do "quem é você" (401 quando falha); o **contexto**
+cuidou do "você pode?" (`{:error, :unauthorized}`), e o controller apenas mapeou isso para
+403. A autenticação na borda, a autorização perto do domínio.
+
+:::note
+Vale distinguir os dois códigos HTTP: **401 Unauthorized** quer dizer "não sei quem você é"
+(falta autenticação) e **403 Forbidden** quer dizer "sei quem você é, mas você não pode"
+(falta autorização). Nosso plug devolve 401; nossa autorização vira 403.
+:::
+
+## 📖 Camada 2 — GraphQL (Absinthe): contexto via plug, autorização por middleware
+
+No GraphQL existe **um único endpoint** (`/api/graphql`), então não dá para proteger por
+rota como na REST: a mesma URL serve uma query pública de leitura e uma mutation sensível.
+A autenticação na borda aqui significa **colocar o usuário no _context_ do Absinthe**, e a
+autorização acontece campo a campo, com um **middleware**.
+
+Primeiro, um plug que resolve o usuário e o injeta no contexto do Absinthe. Esse plug roda
+antes do `Absinthe.Plug` no pipeline do router:
+
+```elixir
+defmodule MyAppWeb.Plugs.AbsintheContext do
+  @behaviour Plug
+  import Plug.Conn
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    Absinthe.Plug.put_options(conn, context: build_context(conn))
+  end
+
+  defp build_context(conn) do
+    with ["Bearer " <> token] <- get_req_header(conn, "authorization"),
+         {:ok, user} <- MyApp.Accounts.fetch_user_by_token(token) do
+      %{current_user: user}
+    else
+      _ -> %{}
+    end
+  end
+end
+```
+
+Diferente da REST, aqui o plug **não** rejeita a requisição quando não há usuário — ele
+apenas deixa o contexto vazio (`%{}`). Isso é proposital: queries públicas devem continuar
+funcionando para visitantes. Quem decide o que exige login é cada campo, no schema.
+
+No router, esse plug entra **antes** do `Absinthe.Plug`:
+
+```elixir
+scope "/api" do
+  pipe_through [:api, MyAppWeb.Plugs.AbsintheContext]
+
+  forward "/graphql", Absinthe.Plug, schema: MyAppWeb.Schema
+end
+```
+
+Agora a autorização. Escrevemos um **middleware** do Absinthe — uma função que roda antes do
+`resolve` de um campo e pode **interromper** a resolução. Este exige que haja um
+`current_user` no contexto:
+
+```elixir
+defmodule MyAppWeb.Middleware.RequireAuth do
+  @behaviour Absinthe.Middleware
+
+  def call(resolution, _config) do
+    case resolution.context do
+      %{current_user: %MyApp.Accounts.User{}} ->
+        resolution
+
+      _ ->
+        Absinthe.Resolution.put_result(resolution, {:error, "unauthorized"})
+    end
+  end
+end
+```
+
+Quando o usuário existe, devolvemos a `resolution` intacta e o campo segue para o `resolve`.
+Quando não existe, chamamos `put_result/2` com um erro: a resolução é encerrada ali, o
+`resolve` **não** roda e o cliente recebe o erro no GraphQL. É o equivalente ao `halt()` do
+Plug, mas no nível do campo.
+
+No schema, aplicamos o middleware só aos campos que precisam de login:
+
+```elixir
+defmodule MyAppWeb.Schema do
+  use Absinthe.Schema
+
+  # ... import_types ...
+
+  mutation do
+    field :update_post, :post do
+      arg :id, non_null(:id)
+      arg :title, non_null(:string)
+
+      middleware MyAppWeb.Middleware.RequireAuth
+      resolve &MyAppWeb.Resolvers.Blog.update_post/3
+    end
+  end
+end
+```
+
+E a **autorização** de fato (dono ou admin)? Ela continua morando no contexto. O resolver
+recebe o `current_user` pelo terceiro argumento (`%{context: ...}`) e delega exatamente como
+o controller REST fez:
+
+```elixir
+defmodule MyAppWeb.Resolvers.Blog do
+  def update_post(_parent, %{id: id} = args, %{context: %{current_user: user}}) do
+    post = MyApp.Blog.get_post!(id)
+
+    case MyApp.Blog.update_post(user, post, args) do
+      {:ok, post} -> {:ok, post}
+      {:error, :unauthorized} -> {:error, "forbidden"}
+      {:error, changeset} -> {:error, changeset_to_message(changeset)}
+    end
+  end
+end
+```
+
+Repare que o **middleware** trata a autenticação ("tem login?") e o **contexto** trata a
+autorização ("é o dono?"). É a mesma `MyApp.Blog.update_post/3` que a REST chamou. Uma regra,
+duas portas.
+
+:::tip[Vindo de POO]
+Um middleware do Absinthe é parente próximo de um _interceptor_ ou _filter_ que você
+encaixaria antes de um método em frameworks de POO — mas aqui ele é só uma função com a
+assinatura `call(resolution, config)` que devolve a resolução, possivelmente já com um
+resultado. Sem reflexão, sem anotações: você **vê** `middleware ...` listado antes do
+`resolve` no schema, na ordem em que roda.
+:::
+
+## 📖 Camada 3 — LiveView: `on_mount` e `live_session` antes do mount
+
+LiveView tem uma particularidade que torna a segurança **mais** importante, não menos: a
+página vive em dois momentos. Primeiro há um request HTTP normal (o _dead render_); depois o
+LiveView estabelece uma **conexão WebSocket** persistente e tudo passa a fluir por
+`handle_event`. Proteger só o request HTTP inicial **não basta**: a borda real é o `mount` e
+cada `handle_event`.
+
+A peça central é o callback **`on_mount`**: uma função que roda antes do `mount` de cada
+LiveView e pode interromper a montagem. Ela recebe o socket, resolve o usuário a partir da
+sessão e decide se continua (`{:cont, socket}`) ou aborta (`{:halt, socket}`).
+
+```elixir
+defmodule MyAppWeb.UserAuth do
+  import Phoenix.Component, only: [assign_new: 3]
+  import Phoenix.LiveView, only: [redirect: 2, put_flash: 3]
+
+  def on_mount(:ensure_authenticated, _params, session, socket) do
+    socket = mount_current_user(socket, session)
+
+    if socket.assigns.current_user do
+      {:cont, socket}
+    else
+      socket =
+        socket
+        |> put_flash(:error, "Você precisa entrar para acessar esta página.")
+        |> redirect(to: "/users/log-in")
+
+      {:halt, socket}
+    end
+  end
+
+  defp mount_current_user(socket, session) do
+    assign_new(socket, :current_user, fn ->
+      with token when is_binary(token) <- session["user_token"],
+           {:ok, user} <- MyApp.Accounts.fetch_user_by_session_token(token) do
+        user
+      else
+        _ -> nil
+      end
+    end)
+  end
+end
+```
+
+Dois detalhes valem ouro aqui. O `assign_new/3` evita rebuscar o usuário no banco **duas
+vezes** (no dead render e no connected mount) — ele só executa a função se o assign ainda não
+existe. E o `{:halt, socket}` com `redirect` impede que o `mount` do LiveView protegido
+chegue a rodar para um visitante.
+
+Para aplicar isso a um **grupo** de LiveViews de uma vez, usamos `live_session` no router. Um
+`live_session` agrupa rotas que compartilham os mesmos `on_mount` — e como bônus garante que
+navegar entre elas (via `live_redirect`) não exija um novo request HTTP completo:
+
+```elixir
+scope "/", MyAppWeb do
+  pipe_through [:browser]
+
+  # Páginas públicas
+  live_session :public do
+    live "/", HomeLive, :index
+  end
+
+  # Páginas que exigem login
+  live_session :authenticated,
+    on_mount: [{MyAppWeb.UserAuth, :ensure_authenticated}] do
+    live "/dashboard", DashboardLive, :index
+    live "/posts/:id/edit", PostEditLive, :edit
+  end
+end
+```
+
+Qualquer LiveView dentro de `:authenticated` passa pelo `on_mount` antes de montar. Se não há
+usuário, o visitante é redirecionado para o login **antes** de ver qualquer dado.
+
+:::note
+O **nome** do hook (`:ensure_authenticated`) é o que o `mix phx.gen.auth` gera no Phoenix 1.8.
+Em projetos/versões diferentes, ele pode ter outro nome — a fonte da verdade é sempre o módulo
+`UserAuth` gerado no **seu** projeto. O que não muda é o **mecanismo**: um `on_mount` que resolve
+o usuário e devolve `{:cont, socket}` ou `{:halt, socket}`.
+:::
+
+Mas lembre-se do segundo momento: os **eventos**. Autenticar no `on_mount` garante que só
+usuários logados montam a página — porém **autorizar** uma ação específica (editar
+**este** post) precisa ser revalidado no `handle_event`, porque o cliente pode disparar
+eventos que você não previu na UI. Nunca confie no fato de o botão estar escondido.
+
+```elixir
+defmodule MyAppWeb.PostEditLive do
+  use MyAppWeb, :live_view
+
+  def mount(%{"id" => id}, _session, socket) do
+    post = MyApp.Blog.get_post!(id)
+    {:ok, assign(socket, post: post, form: to_form(MyApp.Blog.change_post(post)))}
+  end
+
+  def handle_event("save", %{"post" => params}, socket) do
+    %{current_user: user, post: post} = socket.assigns
+
+    case MyApp.Blog.update_post(user, post, params) do
+      {:ok, post} ->
+        {:noreply,
+         socket
+         |> put_flash(:info, "Post atualizado.")
+         |> assign(post: post)}
+
+      {:error, :unauthorized} ->
+        {:noreply, put_flash(socket, :error, "Você não pode editar este post.")}
+
+      {:error, changeset} ->
+        {:noreply, assign(socket, form: to_form(changeset))}
+    end
+  end
+end
+```
+
+De novo: a **mesma** `MyApp.Blog.update_post/3`. O `on_mount` cuidou da autenticação na
+borda; o `handle_event` revalidou a autorização chamando o contexto. Três camadas, uma única
+regra de domínio.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Proteger só a UI e esquecer a API.** Esconder um botão no template, ou redirecionar no
+`on_mount`, **não** protege os dados. A API REST e o endpoint GraphQL continuam acessíveis
+por `curl`, e o LiveView ainda processa `handle_event` que o cliente forjar. A UI escondida
+melhora a experiência; ela **não** é segurança. A barreira real é a checagem no servidor —
+de preferência no contexto.
+:::
+
+Outros tropeços frequentes:
+
+- **Autorizar só no front (no JavaScript/no template).** O cliente está sob controle do
+  usuário. Qualquer `if @current_user.role == :admin` no `.heex` é apenas cosmético — a
+  decisão que importa é a que roda no servidor. Use o template para **mostrar/esconder**,
+  nunca para **permitir/negar**.
+- **Esquecer o `halt()` no plug.** Sem `halt()`, o plug responde 401 mas a requisição
+  **continua** para o controller, que pode acabar respondendo de novo ou vazando dados. Após
+  rejeitar, sempre `halt()`.
+- **Confundir 401 com 403.** Devolver 401 quando o usuário está logado mas sem permissão
+  confunde clientes (eles tentam relogar à toa). Falta de identidade é 401; identidade sem
+  permissão é 403.
+- **Autenticar no `on_mount` e não revalidar nos eventos.** O `on_mount` protege a montagem,
+  não os `handle_event` seguintes. Cada evento sensível precisa reconsultar a regra de
+  autorização — o socket é uma conexão de longa duração que recebe o que o cliente mandar.
+- **Repetir a regra em cada camada.** Se você escreve `if user.id == post.author_id` no
+  controller, no resolver e no LiveView, três cópias vão divergir com o tempo. Centralize no
+  contexto e deixe cada camada só **traduzir** o erro.
+
+## ✏️ Exercícios
+
+Estes exercícios são de **leitura e raciocínio de código** — pense na resposta antes de abrir
+a solução.
+
+**1. 🟢** No plug `RequireAuth` da camada REST, alguém removeu a chamada `halt()` do ramo que
+responde 401. Qual problema concreto isso causa? O que o cliente não autenticado consegue
+fazer?
+
+**2. 🟢** No middleware `RequireAuth` do Absinthe, por que ele cuida apenas da
+**autenticação** ("tem login?") e deixa a checagem "é o dono do post?" para o resolver/contexto?
+Que vantagem isso traz quando a mesma regra precisa valer também na API REST?
+
+**3. 🟡** Um colega protegeu um LiveView com o `on_mount` de usuário autenticado dentro do
+`live_session` e escondeu o botão "Excluir" no template para quem não é admin. Mesmo assim,
+um usuário comum conseguiu excluir um registro. Onde está o furo e como corrigir?
+
+**4. 🟡** Escreva uma cláusula de `authorize/3` no contexto `Blog` para a ação
+`:delete_post`, permitindo que **apenas** o autor do post ou um admin o excluam, e negando o
+resto. Use pattern matching na cabeça das funções.
+
+**5. 🔴** Você precisa de um campo GraphQL `:all_users` que **só admins** podem consultar
+(não basta estar logado). O middleware `RequireAuth` que vimos só checa se há login. Escreva
+um novo middleware `RequireRole` que receba o papel exigido por configuração e o aplique a
+esse campo no schema.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Sem o `halt()`, o plug coloca o status 401 e o corpo JSON na `conn`, mas a cadeia de
+plugs **continua**. A requisição chega ao controller como se estivesse autenticada — porém
+sem `conn.assigns.current_user`. Na melhor das hipóteses isso gera um erro (um `KeyError` ao
+ler o assign inexistente); na pior, se o controller tiver algum caminho que não dependa do
+usuário, dados podem ser servidos a quem nunca provou identidade. O `halt()` é o que torna a
+rejeição **definitiva**.
+
+**2.** Autenticação ("tem login?") é uma regra **genérica**: vale para qualquer campo
+protegido, independe do domínio, e por isso cabe num middleware reutilizável. Autorização
+("é o dono?") é **específica do negócio** e depende do recurso concreto, então mora no
+contexto, junto da operação. A vantagem prática: como a regra "dono ou admin" está em
+`MyApp.Blog.update_post/3`, tanto o resolver GraphQL quanto o controller REST a chamam e
+herdam **a mesma** decisão. Se ela estivesse no middleware, a REST teria que duplicá-la.
+
+**3.** O furo é confiar no template. Esconder o botão "Excluir" é só cosmético: o cliente
+pode disparar o evento mesmo assim (alterando o DOM, ou enviando o evento direto pelo canal).
+Se o `handle_event("delete", ...)` não revalida a autorização chamando o contexto, a exclusão
+acontece. A correção é chamar `MyApp.Blog.delete_post(user, post)` (ou
+`Blog.authorize(:delete_post, user, post)`) dentro do `handle_event` e tratar o
+`{:error, :unauthorized}` — a checagem precisa estar no **servidor**, não no template.
+
+**4.**
+
+```elixir
+def authorize(:delete_post, %User{id: user_id}, %Post{author_id: user_id}), do: :ok
+def authorize(:delete_post, %User{role: :admin}, %Post{}), do: :ok
+def authorize(:delete_post, _user, _post), do: {:error, :unauthorized}
+```
+
+A primeira cláusula casa quando o `id` do usuário é igual ao `author_id` do post (o autor); a
+segunda libera admins; a terceira, genérica, nega todo o resto.
+
+**5.**
+
+```elixir
+defmodule MyAppWeb.Middleware.RequireRole do
+  @behaviour Absinthe.Middleware
+
+  def call(resolution, role) do
+    case resolution.context do
+      %{current_user: %MyApp.Accounts.User{role: ^role}} ->
+        resolution
+
+      _ ->
+        Absinthe.Resolution.put_result(resolution, {:error, "forbidden"})
+    end
+  end
+end
+```
+
+No schema, passamos o papel exigido como segundo elemento da tupla do middleware:
+
+```elixir
+field :all_users, list_of(:user) do
+  middleware MyAppWeb.Middleware.RequireRole, :admin
+  resolve &MyAppWeb.Resolvers.Accounts.list_users/3
+end
+```
+
+O segundo argumento de `call/2` recebe o `:admin` configurado. Usamos o **pin** (`^role`) no
+padrão para **comparar** o papel do usuário com o exigido, em vez de religar a variável. Quem
+não for admin recebe `{:error, "forbidden"}` e o `resolve` nem roda.
+
+</details>
+
+## 📎 Resumo
+
+- O princípio: **autenticar na borda, autorizar perto do domínio**. Descubra quem é o usuário
+  uma vez, na entrada de cada camada; decida "pode ou não pode" dentro do **contexto**.
+- A regra de autorização mora **uma vez** no contexto (`authorize/3`, ou embutida na operação
+  com `with`), e as três camadas apenas **traduzem** o `{:error, :unauthorized}`.
+- **REST**: plug `RequireAuth` no pipeline (com `halt()` ao falhar) autentica; o controller
+  delega ao contexto e mapeia o erro para **403**.
+- **GraphQL (Absinthe)**: um plug põe o `current_user` no _context_; um **middleware** exige
+  login no campo; o resolver delega a autorização ao contexto.
+- **LiveView**: `on_mount` dentro de `live_session` autentica antes do `mount`; cada
+  `handle_event` sensível **revalida** a autorização chamando o contexto.
+- Proteger só a UI (ou só o front) **não** é segurança: a barreira real é a checagem no
+  servidor. **401** é falta de identidade; **403** é identidade sem permissão.
+
+## ➡️ Próximos passos
+
+Você já sabe onde colocar cada checagem nas três camadas. Antes de juntar tudo num app real,
+falta uma camada extra de defesas — contra abuso, requisições maliciosas e configurações
+inseguras — que toda aplicação em produção precisa.
+
+👉 [Segurança web (hardening)](./hardening-web)

@@ -1,0 +1,511 @@
+---
+sidebar_position: 8
+title: "Registry e DynamicSupervisor"
+description: "Nomear e descobrir processos dinamicamente e iniciar filhos sob demanda."
+---
+
+# Registry e DynamicSupervisor
+
+Até agora, quando precisávamos falar com um processo, ou guardávamos o PID numa variável ou
+dávamos um **nome fixo** ao registrá-lo (`name: MeuServidor`). Isso funciona quando você sabe,
+em tempo de compilação, **quais** processos existirão. Mas e quando os processos nascem
+**em tempo de execução**, um por usuário, um por sessão, um por sala de chat — e você não
+sabe quantos serão nem como se chamam?
+
+Para isso existem duas peças que se completam: o **Registry** (uma agenda que mapeia uma
+chave qualquer para o PID de um processo) e o **DynamicSupervisor** (um supervisor que inicia
+filhos **sob demanda**, em vez de uma lista fixa). Juntos, eles são o jeito idiomático de
+gerenciar uma frota de processos que aparece e some durante a vida do sistema.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Registry** e como **registrar** e **descobrir** processos por uma chave qualquer.
+- O padrão `{:via, Registry, {NomeRegistry, chave}}` para **nomear GenServers dinâmicos**.
+- O que é um **DynamicSupervisor** e como iniciar filhos **sob demanda** com `start_child/2`.
+- Como montar um **gerenciador** que cria um processo por usuário e o encontra de novo pela chave.
+- Por que o Registry **se limpa sozinho** quando um processo morre — e como evitar **vazar** processos.
+
+## 📖 O problema: nomes que você não conhece de antemão
+
+Um nome fixo só aceita um **átomo conhecido em compilação**:
+
+```elixir
+# Funciona, mas só serve para UM processo bem definido:
+GenServer.start_link(MeuServidor, :ok, name: MeuServidor)
+```
+
+Agora imagine um carrinho de compras: cada usuário logado tem o **seu** carrinho, vivo num
+processo separado. Você teria milhares de carrinhos, criados conforme as pessoas entram. Não
+dá para inventar um átomo `name:` para cada um — átomos nem sequer são coletados pelo garbage
+collector, criá-los dinamicamente é um vazamento. Você precisa de chaves **arbitrárias**
+(o `id` do usuário, uma string, uma tupla) e de uma forma de, dado o `id`, **achar** o processo.
+
+É exatamente isso que o Registry faz.
+
+## 📖 Registry: uma agenda de processos
+
+Um Registry é, conceitualmente, um mapa concorrente de `chave => PID`. Você o inicia como
+qualquer processo, escolhendo se as chaves são **únicas** (`:unique` — uma chave aponta para
+no máximo um processo) ou **duplicadas** (`:duplicate` — uma chave pode apontar para vários,
+útil para _pub/sub_).
+
+```elixir
+# Um registry de chaves únicas, chamado MeuRegistry
+{:ok, _} = Registry.start_link(keys: :unique, name: MeuRegistry)
+```
+
+Um processo se **registra** sob uma chave (e pode anexar um valor qualquer). Depois, qualquer
+um descobre quem está lá com `lookup/2`:
+
+```elixir
+# o processo atual se registra sob a chave "sessao_42" com o valor :algum_valor
+{:ok, _owner} = Registry.register(MeuRegistry, "sessao_42", :algum_valor)
+
+Registry.lookup(MeuRegistry, "sessao_42")
+# => [{#PID<0.94.0>, :algum_valor}]
+
+Registry.lookup(MeuRegistry, "inexistente")
+# => []
+```
+
+Repare em dois detalhes que vão importar muito:
+
+- O `lookup/2` devolve uma **lista** de `{pid, valor}`. Numa chave única, ou é uma lista com
+  um elemento, ou uma lista vazia (`[]`) se ninguém está registrado.
+- Quem chama `register/3` é **o próprio processo que quer ser encontrado**. A chave fica
+  ligada àquele PID.
+
+E se o mesmo processo tentar registrar a **mesma** chave de novo num registry `:unique`?
+
+```elixir
+Registry.register(MeuRegistry, "sessao_42", :outro)
+# => {:error, {:already_registered, #PID<0.94.0>}}
+```
+
+O Registry recusa: a chave já tem dono. Guarde isso — é a primeira causa de bug desta lição.
+
+## 📖 O padrão `{:via, Registry, ...}`: nomeando GenServers dinâmicos
+
+Registrar "na mão" funciona, mas o uso mais comum do Registry é mais elegante. Em vez de
+chamar `Registry.register/3` dentro do `init`, você passa um **nome especial** na hora de
+iniciar o GenServer, e o Elixir cuida do registro **e** do roteamento das mensagens para você:
+
+```elixir
+{:via, Registry, {NomeRegistry, chave}}
+```
+
+Esse formato `{:via, ...}` é aceito em **qualquer** lugar que aceitaria um nome de processo:
+no `name:` do `start_link`, e também no destino de `GenServer.call/2` e `GenServer.cast/2`.
+O Elixir entende "use o módulo `Registry` para resolver esse nome", consulta o registry pela
+`chave` e entrega a mensagem ao PID certo. Você nunca precisa carregar o PID por aí.
+
+Vamos ver isso num exemplo completo: uma **sessão de carrinho por usuário**.
+
+```elixir
+defmodule Sessao do
+  use GenServer
+
+  # --- API pública (recebe sempre o user_id, nunca um PID) ---
+
+  def start_link(user_id) do
+    GenServer.start_link(__MODULE__, user_id, name: via(user_id))
+  end
+
+  def adicionar(user_id, item) do
+    GenServer.call(via(user_id), {:adicionar, item})
+  end
+
+  def carrinho(user_id) do
+    GenServer.call(via(user_id), :carrinho)
+  end
+
+  # o "nome via": resolve user_id -> PID através do SessaoRegistry
+  defp via(user_id) do
+    {:via, Registry, {SessaoRegistry, user_id}}
+  end
+
+  # --- Callbacks ---
+
+  @impl true
+  def init(user_id) do
+    {:ok, %{user_id: user_id, itens: []}}
+  end
+
+  @impl true
+  def handle_call({:adicionar, item}, _from, estado) do
+    {:reply, :ok, %{estado | itens: [item | estado.itens]}}
+  end
+
+  @impl true
+  def handle_call(:carrinho, _from, estado) do
+    {:reply, Enum.reverse(estado.itens), estado}
+  end
+end
+```
+
+A peça-chave é a função privada `via/1`. Toda a API pública trabalha com o `user_id`
+(uma string, um inteiro, o que você quiser) e o `via/1` traduz isso para o nome `{:via, ...}`.
+O resto do módulo é um GenServer comum — a "mágica" do roteamento por chave acontece fora dele.
+
+:::tip[Vindo de POO]
+Pense no Registry como um **service locator** ou um mapa de _singletons por chave_. Em POO,
+você talvez tivesse um `Map<UserId, Sessao>` guardado num objeto gerente, com `synchronized`
+para não dar corrida quando duas threads mexem no mapa ao mesmo tempo.
+
+O Registry é esse mapa — só que **concorrente por natureza**, sem locks no seu código, e com
+um bônus que aquele `HashMap` não tem: quando o processo registrado **morre**, a entrada
+**some sozinha**. Você nunca fica com um ponteiro para um objeto "morto" que ainda ocupa
+lugar no mapa. No mundo de processos do BEAM, "morrer" e "ser desregistrado" são a mesma coisa.
+:::
+
+## 📖 DynamicSupervisor: filhos sob demanda
+
+Já temos como **nomear** uma sessão por `user_id`. Falta **iniciar** essas sessões conforme
+os usuários chegam — e, claro, queremos que sejam **supervisionadas** (se uma sessão crashar,
+o supervisor decide o que fazer). Um `Supervisor` comum espera uma **lista fixa** de filhos
+declarada na partida. Aqui não sabemos a lista: ela cresce e encolhe em tempo de execução.
+
+A resposta é o **DynamicSupervisor**. Ele começa **vazio** e ganha filhos via `start_child/2`:
+
+```elixir
+defmodule GerenciadorSessoes do
+  # cria (sob demanda) uma sessão para um usuário
+  def iniciar(user_id) do
+    DynamicSupervisor.start_child(SessoesSupervisor, {Sessao, user_id})
+  end
+
+  # encerra a sessão de um usuário, achando o PID pelo Registry
+  def encerrar(user_id) do
+    case Registry.lookup(SessaoRegistry, user_id) do
+      [{pid, _valor}] -> DynamicSupervisor.terminate_child(SessoesSupervisor, pid)
+      [] -> {:error, :nao_encontrada}
+    end
+  end
+
+  # quantas sessões estão vivas agora
+  def ativas do
+    DynamicSupervisor.which_children(SessoesSupervisor) |> length()
+  end
+end
+```
+
+O `{Sessao, user_id}` é uma **especificação de filho** (_child spec_): o DynamicSupervisor vai
+chamar `Sessao.start_link(user_id)` por baixo dos panos. Como a `Sessao` se registra no
+`SessaoRegistry` ao nascer (graças ao `name: via(user_id)`), assim que o filho inicia ele já
+está **encontrável** pela chave. Iniciar e registrar acontecem numa tacada só.
+
+Para rodar tudo, ligamos o Registry e o DynamicSupervisor (numa aplicação real, isso fica na
+árvore de supervisão — assunto da próxima lição):
+
+```elixir
+{:ok, _} = Registry.start_link(keys: :unique, name: SessaoRegistry)
+{:ok, _} = DynamicSupervisor.start_link(strategy: :one_for_one, name: SessoesSupervisor)
+
+GerenciadorSessoes.iniciar("ana")   # => {:ok, #PID<0.107.0>}
+GerenciadorSessoes.iniciar("bia")   # => {:ok, #PID<0.108.0>}
+
+Sessao.adicionar("ana", "Livro")
+Sessao.adicionar("ana", "Caneca")
+Sessao.adicionar("bia", "Teclado")
+
+Sessao.carrinho("ana")   # => ["Livro", "Caneca"]
+Sessao.carrinho("bia")   # => ["Teclado"]
+GerenciadorSessoes.ativas()  # => 2
+```
+
+Cada usuário tem um **processo isolado** com o seu próprio estado. A `ana` mexer no carrinho
+dela não afeta em nada o da `bia`, e um crash em uma sessão não derruba a outra (é para isso
+que serve o `strategy: :one_for_one`). Tudo isso sem você gerenciar nenhum PID na mão: a chave
+(`user_id`) é o único identificador que circula no seu código.
+
+## 🧪 Experimente no IEx
+
+Salve o módulo `Sessao` e o `GerenciadorSessoes` acima num arquivo `sessoes.exs` e abra com
+`iex sessoes.exs`. Depois, linha por linha:
+
+```elixir
+# 1. Ligar a infraestrutura
+iex> {:ok, _} = Registry.start_link(keys: :unique, name: SessaoRegistry)
+{:ok, #PID<0.95.0>}
+iex> {:ok, _} = DynamicSupervisor.start_link(strategy: :one_for_one, name: SessoesSupervisor)
+{:ok, #PID<0.97.0>}
+
+# 2. Criar sessões sob demanda
+iex> GerenciadorSessoes.iniciar("ana")
+{:ok, #PID<0.99.0>}
+iex> GerenciadorSessoes.iniciar("bia")
+{:ok, #PID<0.100.0>}
+
+# 3. Descobrir um processo pela chave
+iex> Registry.lookup(SessaoRegistry, "ana")
+[{#PID<0.99.0>, nil}]
+iex> Registry.lookup(SessaoRegistry, "ninguem")
+[]
+
+# 4. Conversar com a sessão usando só a chave
+iex> Sessao.adicionar("ana", "Livro")
+:ok
+iex> Sessao.carrinho("ana")
+["Livro"]
+
+# 5. Tentar criar a MESMA chave de novo -> o GenServer recusa
+iex> GerenciadorSessoes.iniciar("ana")
+{:error, {:already_started, #PID<0.99.0>}}
+
+# 6. Encerrar a sessão e ver o Registry se limpar sozinho
+iex> GerenciadorSessoes.encerrar("ana")
+:ok
+iex> Registry.lookup(SessaoRegistry, "ana")
+[]
+iex> GerenciadorSessoes.ativas()
+1
+```
+
+O passo 6 é o mais bonito: ao terminar o processo da `ana`, **não** precisamos remover nada do
+Registry. A entrada `"ana"` desaparece automaticamente porque o Registry monitora os processos
+registrados. Processo vivo, chave presente; processo morto, chave some.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Registrar duas vezes a mesma chave num registry `:unique`.** Se você tentar iniciar uma
+sessão para um `user_id` que já tem uma viva, o GenServer não nasce e você recebe:
+
+```elixir
+GerenciadorSessoes.iniciar("ana")
+# => {:error, {:already_started, #PID<0.99.0>}}
+```
+
+Isso **não é um bug**, é a proteção funcionando — mas seu código precisa **tratar** esse
+retorno. O padrão idiomático é "pega ou cria": tente o `lookup` primeiro e só inicie se vier
+vazio, ou trate o `{:error, {:already_started, pid}}` reaproveitando o PID que veio nele.
+:::
+
+Outros tropeços frequentes:
+
+- **Chamar uma chave que não existe (ou que já morreu).** Mandar `GenServer.call/2` para um
+  `{:via, Registry, {Reg, chave}}` sem processo associado **explode** com um `exit`:
+
+  ```elixir
+  GenServer.call({:via, Registry, {SessaoRegistry, "fantasma"}}, :oi)
+  # ** (exit) exited in: GenServer.call(...)
+  #     ** (EXIT) no process: the process is not alive or there's no process
+  #        currently associated with the given name, ...
+  ```
+
+  Antes de conversar com uma sessão "antiga", confira com `Registry.lookup/2` se ela ainda
+  está viva, ou garanta a criação com o padrão "pega ou cria".
+
+- **Vazar processos (não encerrar o que não se usa mais).** O DynamicSupervisor **não**
+  remove filhos sozinho — eles ficam vivos até crashar ou serem encerrados. Se você cria uma
+  sessão por usuário e nunca chama `terminate_child/2`, vai acumular milhares de processos
+  ociosos consumindo memória. A solução clássica é dar à própria `Sessao` um **timeout de
+  inatividade** (`{:noreply, estado, timeout}` + `handle_info(:timeout, ...)` devolvendo
+  `{:stop, :normal, estado}`), para que ela se encerre sozinha após um tempo sem uso.
+
+- **Confundir o registry `:unique` com o `:duplicate`.** Para "um processo por chave" (sessões,
+  carrinhos) use `:unique`. O `:duplicate` permite vários processos sob a mesma chave e serve
+  para _pub/sub_ (vários assinantes de um tópico) — usá-lo por engano faz o `lookup` devolver
+  uma lista com mais de um PID, e o `{:via, ...}` deixa de fazer sentido.
+
+- **Esquecer de ligar o Registry/Supervisor.** Se o `SessaoRegistry` ou o `SessoesSupervisor`
+  não foram iniciados, tudo falha logo na partida. Numa app de verdade, eles entram na árvore
+  de supervisão da aplicação — exatamente o tema da próxima lição.
+
+## ✏️ Exercícios
+
+Salve o código num arquivo `.exs` e rode com `elixir arquivo.exs` (ou `iex arquivo.exs`) **antes**
+de abrir a solução. Lembre de iniciar o Registry e o DynamicSupervisor no começo do script.
+
+**1. 🟢** Inicie um `Registry` de chaves únicas chamado `Sala` e registre o **processo atual**
+sob a chave `"lobby"` com o valor `nil`. Em seguida, use `Registry.lookup/2` para confirmar que
+a chave `"lobby"` aponta para o seu PID e que a chave `"vip"` devolve `[]`.
+
+**2. 🟢** Sem alterar o módulo `Sessao` desta lição, escreva uma função `Sessao.existe?/1` que
+receba um `user_id` e devolva `true` se houver uma sessão registrada para ele e `false` caso
+contrário. Dica: use `Registry.lookup/2` e cheque se a lista está vazia.
+
+**3. 🟡** Crie um GenServer `Contador` que guarda um inteiro e seja nomeado por uma **chave**
+via `{:via, Registry, {ContadorRegistry, nome}}`. Ele deve ter `incrementar/1` (um `cast`) e
+`valor/1` (um `call`). Inicie dois contadores sob demanda num `DynamicSupervisor`
+(chaves `"views"` e `"likes"`), incremente o `"views"` duas vezes e confirme que `valor("views")`
+devolve `2` enquanto `valor("likes")` continua `0`.
+
+**4. 🟡** Escreva uma função `pega_ou_cria/1` no `GerenciadorSessoes` que **nunca** falhe por
+chave duplicada: dado um `user_id`, ela deve devolver `{:ok, pid}` iniciando a sessão se ela
+não existir, **ou** o `{:ok, pid}` da sessão que já existe. Dica: trate tanto o `{:ok, pid}`
+quanto o `{:error, {:already_started, pid}}` do `start_child/2`.
+
+**5. 🔴** Dê ao `Contador` do exercício 3 um **timeout de inatividade** de 2 segundos: se
+ninguém mandar mensagem por esse tempo, ele deve se encerrar normalmente (sem deixar o
+supervisor reiniciá-lo num laço). Mostre, com `which_children`, que o filho some do supervisor
+depois do timeout. Dica: devolva `{:ok, estado, 2_000}` no `init` e `{:noreply, novo_estado, 2_000}`
+nos handlers, e implemente `handle_info(:timeout, estado)` retornando `{:stop, :normal, estado}`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+{:ok, _} = Registry.start_link(keys: :unique, name: Sala)
+{:ok, _} = Registry.register(Sala, "lobby", nil)
+
+Registry.lookup(Sala, "lobby")  # => [{#PID<0.94.0>, nil}]  (o seu PID)
+Registry.lookup(Sala, "vip")    # => []
+```
+
+O `register/3` é chamado **pelo** processo que deve ser encontrado, então a chave `"lobby"`
+fica ligada ao PID de quem rodou a linha.
+
+**2.**
+
+```elixir
+defmodule Sessao do
+  # ... (resto do módulo da lição) ...
+
+  def existe?(user_id) do
+    case Registry.lookup(SessaoRegistry, user_id) do
+      [] -> false
+      [_] -> true
+    end
+  end
+end
+
+Sessao.existe?("ana")     # => true   (se a sessão da ana estiver viva)
+Sessao.existe?("ninguem") # => false
+```
+
+Como o registry é `:unique`, o `lookup` ou volta `[]` (ninguém) ou uma lista de um elemento.
+
+**3.**
+
+```elixir
+defmodule Contador do
+  use GenServer
+
+  def start_link(nome) do
+    GenServer.start_link(__MODULE__, 0, name: via(nome))
+  end
+
+  def incrementar(nome), do: GenServer.cast(via(nome), :inc)
+  def valor(nome), do: GenServer.call(via(nome), :valor)
+
+  defp via(nome), do: {:via, Registry, {ContadorRegistry, nome}}
+
+  @impl true
+  def init(n), do: {:ok, n}
+
+  @impl true
+  def handle_cast(:inc, n), do: {:noreply, n + 1}
+
+  @impl true
+  def handle_call(:valor, _from, n), do: {:reply, n, n}
+end
+
+{:ok, _} = Registry.start_link(keys: :unique, name: ContadorRegistry)
+{:ok, _} = DynamicSupervisor.start_link(strategy: :one_for_one, name: ContadorSup)
+
+{:ok, _} = DynamicSupervisor.start_child(ContadorSup, {Contador, "views"})
+{:ok, _} = DynamicSupervisor.start_child(ContadorSup, {Contador, "likes"})
+
+Contador.incrementar("views")
+Contador.incrementar("views")
+
+Contador.valor("views")  # => 2
+Contador.valor("likes")  # => 0
+```
+
+**4.**
+
+```elixir
+defmodule GerenciadorSessoes do
+  # ... (resto do módulo da lição) ...
+
+  def pega_ou_cria(user_id) do
+    case DynamicSupervisor.start_child(SessoesSupervisor, {Sessao, user_id}) do
+      {:ok, pid} -> {:ok, pid}
+      {:error, {:already_started, pid}} -> {:ok, pid}
+    end
+  end
+end
+
+{:ok, pid1} = GerenciadorSessoes.pega_ou_cria("ana")
+{:ok, pid2} = GerenciadorSessoes.pega_ou_cria("ana")
+pid1 == pid2  # => true  (a segunda chamada reaproveitou o mesmo processo)
+```
+
+Ao tratar os dois retornos, a função é **idempotente**: chamar `pega_ou_cria("ana")` várias
+vezes sempre devolve o mesmo PID, sem nunca explodir por chave duplicada.
+
+**5.**
+
+```elixir
+defmodule Contador do
+  use GenServer, restart: :transient
+
+  @inatividade 2_000
+
+  def start_link(nome), do: GenServer.start_link(__MODULE__, 0, name: via(nome))
+  def incrementar(nome), do: GenServer.cast(via(nome), :inc)
+  def valor(nome), do: GenServer.call(via(nome), :valor)
+  defp via(nome), do: {:via, Registry, {ContadorRegistry, nome}}
+
+  @impl true
+  def init(n), do: {:ok, n, @inatividade}
+
+  @impl true
+  def handle_cast(:inc, n), do: {:noreply, n + 1, @inatividade}
+
+  @impl true
+  def handle_call(:valor, _from, n), do: {:reply, n, n, @inatividade}
+
+  @impl true
+  def handle_info(:timeout, n), do: {:stop, :normal, n}
+end
+
+{:ok, _} = Registry.start_link(keys: :unique, name: ContadorRegistry)
+{:ok, _} = DynamicSupervisor.start_link(strategy: :one_for_one, name: ContadorSup)
+{:ok, _} = DynamicSupervisor.start_child(ContadorSup, {Contador, "views"})
+
+DynamicSupervisor.which_children(ContadorSup) |> length()  # => 1
+
+Process.sleep(2_500)  # espera passar do timeout de inatividade
+
+DynamicSupervisor.which_children(ContadorSup) |> length()  # => 0
+```
+
+O segredo é repetir o `timeout` em **todo** retorno (`init`, `handle_cast`, `handle_call`):
+cada mensagem recebida "rearma" o relógio, e só depois de 2 segundos **em silêncio** chega o
+`:timeout`. Paramos com `:stop, :normal`, mas isso só não dispara um reinício porque
+declaramos `use GenServer, restart: :transient`: com `:transient` o filho só é reiniciado em
+saída **anormal**, então numa saída `:normal` ele para e o supervisor **não** o reinicia — por
+isso o `which_children` volta a `0`. Atenção: o padrão é `restart: :permanent`, que reiniciaria
+o filho **mesmo** numa saída normal, fazendo o `which_children` continuar em `1`.
+
+</details>
+
+## 📎 Resumo
+
+- **Registry** é uma agenda concorrente de `chave => PID`: você **registra** processos e os
+  **descobre** com `Registry.lookup/2`, que devolve uma lista de `{pid, valor}` (ou `[]`).
+- Use `keys: :unique` para "um processo por chave" (sessões, carrinhos) e `keys: :duplicate`
+  para vários processos por chave (_pub/sub_).
+- O padrão `{:via, Registry, {NomeRegistry, chave}}` **nomeia GenServers dinâmicos**: passe-o
+  em `name:` e como destino de `call`/`cast`, e o Elixir resolve a chave para o PID por você.
+- **DynamicSupervisor** inicia filhos **sob demanda** com `start_child/2`, em vez de uma lista
+  fixa — ideal para frotas de processos que nascem e morrem em runtime.
+- Quando um processo registrado **morre**, sua entrada **some do Registry sozinha**: nunca
+  sobra um ponteiro para um processo morto.
+- Cuidado com **chave duplicada** (`{:error, {:already_started, pid}}` — use "pega ou cria"),
+  com **chamar chaves inexistentes** (`exit` por `:noproc`) e com **vazar processos** (encerre
+  o que não usa, ex.: timeout de inatividade).
+
+## ➡️ Próximos passos
+
+Nesta lição nós iniciamos o Registry e o DynamicSupervisor "na mão", com `start_link`, só para
+estudar. Numa aplicação de verdade, essas peças vivem na **árvore de supervisão**, iniciada
+automaticamente quando a aplicação sobe. É hora de juntar tudo e entender como uma aplicação
+Elixir organiza e dá partida nos seus processos.
+
+👉 [Application e a árvore de supervisão](./application)

@@ -1,0 +1,267 @@
+---
+sidebar_position: 3
+title: "Funcional vs POO: a virada de chave"
+description: "A mudança de mentalidade de objetos para funções e dados: imutabilidade, funções puras e composição."
+---
+
+# Funcional vs POO: a virada de chave
+
+Esta é a lição mais importante do módulo. Se você internalizar a ideia aqui, todo o resto
+do curso vai fazer sentido. Não vamos decorar sintaxe ainda — vamos **mudar a forma de
+pensar**.
+
+## 🎯 O que você vai aprender
+
+- A diferença central entre **organizar código em objetos** e em **funções + dados**.
+- O que é **imutabilidade** e por que ela muda tudo.
+- O que são **funções puras** e por que elas facilitam sua vida.
+- Como a POO e o funcional resolvem os mesmos problemas de formas diferentes.
+
+## 📖 A grande diferença em uma frase
+
+> **POO** junta **dados e comportamento** dentro de objetos que **guardam estado** e o
+> **modificam** ao longo do tempo.
+>
+> **Funcional** **separa** dados (estruturas imutáveis) de comportamento (funções) e prefere
+> **transformar** dados criando **novos valores** em vez de modificar os existentes.
+
+Parece sutil, mas a consequência é enorme. Vamos destrinchar.
+
+## 📖 1. Dados e comportamento: juntos vs separados
+
+Em POO, você pensa em **substantivos**: uma `ContaBancaria` é um objeto com dados (`saldo`)
+e métodos que agem sobre ele (`depositar`, `sacar`). O objeto é o "dono" do comportamento.
+
+```java
+// Java — pensamento POO
+class ContaBancaria {
+    private double saldo;
+
+    public void depositar(double valor) {
+        this.saldo += valor; // modifica o estado interno
+    }
+}
+```
+
+Em Elixir, você pensa em **verbos sobre dados**: existe um **dado** (um mapa que representa
+a conta) e existem **funções** que recebem esse dado e devolvem um **novo** dado.
+
+```elixir
+# Elixir — pensamento funcional
+defmodule Conta do
+  def depositar(conta, valor) do
+    # NÃO modifica `conta`. Devolve uma conta NOVA com o saldo atualizado.
+    %{conta | saldo: conta.saldo + valor}
+  end
+end
+```
+
+Repare: `depositar` não "pertence" a um objeto. É só uma função que recebe os dados de que
+precisa e devolve o resultado. Dados são dados; comportamento são funções. Separados.
+
+## 📖 2. Imutabilidade: você não muda, você cria
+
+No exemplo Java, `this.saldo += valor` **modificou** o objeto. O saldo antigo deixou de
+existir. Em Elixir, **nenhum valor pode ser modificado depois de criado**. A função
+`depositar` não altera a conta recebida — ela produz uma **nova** conta.
+
+```elixir
+conta = %{titular: "Ana", saldo: 100}
+
+nova_conta = Conta.depositar(conta, 50)
+
+# A conta original continua intacta:
+conta.saldo      # => 100
+nova_conta.saldo # => 150
+```
+
+Isso pode parecer um desperdício ("vou ficar criando cópias o tempo todo?"), mas:
+
+1. A BEAM é otimizada para isso com **compartilhamento estrutural** (_structural sharing_).
+   Como os dados antigos **nunca mudam**, a "nova" versão pode reaproveitar com segurança as
+   partes que não mudaram do dado original, em vez de copiar tudo. Pense numa lista enorme à
+   qual você só adiciona um item na frente: a versão nova aponta para o item novo seguido da
+   **mesma** lista antiga, intacta — nada foi duplicado. Como nada nunca é modificado,
+   compartilhar é **seguro**. (Veremos isso em detalhe no
+   [módulo de estruturas de dados](/docs/estruturas-abstracoes).)
+2. O ganho em **previsibilidade** é gigante: nenhuma função consegue, secretamente, alterar
+   um dado que você passou para ela. O que entra não muda "pelas suas costas".
+
+:::tip[Vindo de POO]
+Em POO, _aliasing_ é uma fonte clássica de bugs: dois pedaços do código guardam referência
+ao **mesmo** objeto, um modifica, e o outro é surpreendido. Em Elixir isso **não pode
+acontecer** — ninguém modifica nada. Se você quer uma versão diferente, você cria uma nova.
+:::
+
+## 📖 3. Funções puras: a mesma entrada, a mesma saída
+
+Uma **função pura**:
+
+1. Sempre devolve o **mesmo resultado** para os **mesmos argumentos**, e
+2. Não causa **efeitos colaterais** (não escreve em disco, não muda variáveis externas, não
+   imprime na tela...).
+
+```elixir
+# Pura: depende só dos argumentos, não mexe em nada de fora.
+def soma(a, b), do: a + b
+```
+
+Funções puras são fáceis de **entender** (basta olhar os argumentos), **testar** (sem
+preparar um mundo inteiro antes) e **combinar** (o resultado de uma vira a entrada de
+outra). No funcional, empurramos os efeitos colaterais (banco, rede, tela) para as
+**bordas** do sistema e mantemos o **miolo** o mais puro possível.
+
+## 📖 4. Como ideias de POO se traduzem
+
+Você não vai "perder" as ferramentas que conhece — elas têm equivalentes funcionais. Um
+mapa mental para guardar:
+
+| Em POO você usa...                | Em Elixir você usa...                                  |
+|-----------------------------------|--------------------------------------------------------|
+| Classe (dados + métodos)          | **Módulo** (funções) + **struct/map** (dados), separados |
+| Instância com estado mutável      | Um **valor imutável** que você transforma              |
+| Atributos (campos)                | Chaves de um **map** ou campos de uma **struct**       |
+| Métodos                           | **Funções** que recebem o dado como primeiro argumento |
+| `this` / `self`                   | Um parâmetro explícito (geralmente o 1º)               |
+| Interface                         | **Behaviour** (contrato) ou **Protocol** (polimorfismo)|
+| Herança                           | **Composição** de funções e módulos                    |
+| Laço `for` que muta um acumulador | **Recursão** ou funções de `Enum`/`Stream`             |
+| `null` / `NullPointerException`   | Tuplas `{:ok, valor}` / `{:error, motivo}` e pattern matching |
+
+Não decore esta tabela agora. Ela vai "clicar" naturalmente à medida que você praticar —
+volte aqui sempre que quiser se reorientar.
+
+:::note[Termos novos? Calma]
+Vários nomes da coluna direita ainda vão soar estranhos — e tudo bem. Por ora, guarde só a
+intuição mínima; cada um tem um capítulo dedicado mais à frente:
+
+- **map** — uma coleção de pares chave → valor (como um dicionário/`HashMap`).
+- **struct** — um map com **forma fixa**: campos definidos e um nome de tipo (parecido com
+  um "registro" ou os dados de uma classe, sem os métodos). Detalhes no
+  [Módulo 04](/docs/estruturas-abstracoes).
+- **Behaviour** — um **contrato**: a lista de funções que um módulo precisa implementar
+  (o papel de uma `interface`). Também no [Módulo 04](/docs/estruturas-abstracoes).
+- **Protocol** — **polimorfismo** baseado no tipo do dado: o mesmo `to_string/1` se comporta
+  diferente para uma lista, um número, uma struct sua. Também no
+  [Módulo 04](/docs/estruturas-abstracoes).
+
+Esta tabela é um **mapa de para onde olhar**, não uma prova. Siga em frente sem ansiedade.
+:::
+
+## 📖 5. Um gostinho: o mesmo problema, dois jeitos
+
+Imagine "pegar uma lista de preços, aplicar 10% de desconto e somar os que sobraram acima
+de 50". Em estilo imperativo/POO você pensaria em um laço com uma variável acumuladora
+mutável. Em Elixir, você descreve uma **transformação de dados**:
+
+```elixir
+precos = [120, 30, 80, 45, 200]
+
+total =
+  precos
+  |> Enum.map(fn preco -> preco * 0.9 end)   # aplica 10% de desconto
+  |> Enum.filter(fn preco -> preco > 50 end) # mantém os JÁ COM DESCONTO acima de 50
+  |> Enum.sum()                              # soma o que sobrou
+
+total # => 360.0
+```
+
+Repare na **ordem**: como cada etapa recebe o resultado da anterior, o filtro `> 50` incide
+sobre os preços **já com desconto**, não sobre os originais. Acompanhando passo a passo:
+
+```elixir
+[120, 30, 80, 45, 200]
+# após o desconto (× 0.9):
+[108.0, 27.0, 72.0, 180.0, 45.0]
+# após o filtro (> 50): 27.0 e 45.0 saem (já descontados, ficaram abaixo de 50)
+[108.0, 72.0, 180.0]
+# soma:
+360.0
+```
+
+Aquele `|>` é o **operador pipe**: ele pega o resultado da esquerda e passa como primeiro
+argumento da função à direita. Lê-se de cima para baixo, como uma receita: "pegue os
+preços, **então** aplique desconto, **então** filtre, **então** some". A ordem das etapas
+importa — trocar o filtro com o desconto daria outro resultado. Você vai amar o pipe — ele
+é a espinha dorsal do código Elixir idiomático.
+
+:::note
+Não se preocupe em entender cada função (`Enum.map`, `Enum.filter`) agora. O ponto é sentir
+o **estilo**: descrever **o que** acontece com os dados, em etapas, em vez de **como**
+mexer em variáveis passo a passo.
+:::
+
+## ⚠️ Erros comuns de quem vem de POO
+
+- **Procurar por "objetos" e "classes".** Não existem. Há módulos (com funções) e dados
+  (maps, structs, listas, tuplas). Pare de perguntar "que objeto faz isso?" e pergunte
+  "que **função** transforma esse **dado** nesse outro?".
+- **Querer mutar.** `lista = [1, 2, 3]` e depois tentar "adicionar no lugar". Você sempre
+  cria um **novo** valor: `nova = [0 | lista]`.
+- **Esconder estado.** No funcional, o estado é **explícito** — passa como argumento e volta
+  como retorno. Isso parece verboso no começo e vira liberdade depois.
+
+## ✏️ Exercícios de reflexão
+
+Este módulo é conceitual, então estes exercícios são de **reflexão** — sem código ainda. O
+objetivo é exercitar a virada de chave. (A partir do próximo módulo os exercícios viram
+código de verdade, no IEx.) Tente responder com suas palavras **antes** de abrir a solução.
+
+**🟢 1.** Pegue uma classe que você conhece bem da sua experiência em POO (por exemplo,
+`Carro`, `Pedido`, `Usuario`). Liste seus **dados** (atributos) e seus **comportamentos**
+(métodos). Agora descreva como você separaria isso no estilo funcional: o que vira **dado
+imutável** (um map/struct) e o que vira **função** que recebe esse dado e devolve um novo.
+
+<details>
+<summary>✅ Ver uma resposta possível (exemplo com <code>Pedido</code>)</summary>
+
+Em POO: uma classe `Pedido` com atributos `itens`, `status`, `total` e métodos
+`adicionarItem`, `confirmar`, `cancelar` que mexem no estado interno.
+
+No estilo funcional, você separa:
+
+- **Dado imutável**: um map/struct como `%{itens: [...], status: :aberto, total: 0}`.
+- **Funções** (num módulo `Pedido`) que recebem esse dado e devolvem um **novo** dado:
+  - `adicionar_item(pedido, item)` → devolve um pedido novo com o item incluído.
+  - `confirmar(pedido)` → devolve um pedido novo com `status: :confirmado`.
+  - `cancelar(pedido)` → devolve um pedido novo com `status: :cancelado`.
+
+Nenhuma função altera o `pedido` recebido; cada uma produz uma versão nova. O `pedido`
+original continua existindo, intacto.
+
+</details>
+
+**🟡 2.** No exemplo Java do início (`ContaBancaria` com `this.saldo += valor`), explique
+**que tipo de bug** a imutabilidade do Elixir tornaria impossível. Pense no cenário em que
+dois trechos de código guardam referência à **mesma** conta.
+
+<details>
+<summary>✅ Ver solução</summary>
+
+O bug de **_aliasing_**: em POO, se dois trechos guardam referência ao **mesmo** objeto
+`ContaBancaria` e um deles chama `depositar`, o saldo muda "por baixo dos panos" para o
+outro trecho — que não esperava essa mudança e pode tomar decisões erradas com um valor
+que achava estável.
+
+Em Elixir isso **não pode acontecer**: `Conta.depositar(conta, 50)` não altera `conta`;
+devolve uma `nova_conta`. Quem ainda segura a `conta` original vê sempre o mesmo valor.
+Como nada é modificado no lugar, ninguém é surpreendido por uma mudança que não fez.
+
+</details>
+
+## 📌 Resumo
+
+- POO **junta** dados e comportamento em objetos com estado mutável; funcional **separa**
+  dados imutáveis de funções.
+- **Imutabilidade**: você não modifica valores, você **cria novos**. Isso elimina classes
+  inteiras de bugs.
+- **Funções puras** (mesma entrada → mesma saída, sem efeitos) são fáceis de entender,
+  testar e compor.
+- Tudo que você fazia em POO tem um **equivalente funcional** — só muda o jeito de organizar.
+
+## ➡️ Próximos passos
+
+Antes de instalar o Elixir, vamos combinar **como estudar** este curso para aproveitar ao
+máximo os exercícios e mini-projetos.
+
+👉 [Como estudar este curso](./como-estudar)

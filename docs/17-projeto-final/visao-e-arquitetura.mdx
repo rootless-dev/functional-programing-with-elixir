@@ -1,0 +1,373 @@
+---
+sidebar_position: 2
+title: "Visão e arquitetura"
+description: "O que o TaskFlow faz, o modelo de dados e como as peças se encaixam na arquitetura."
+---
+
+# Visão e arquitetura
+
+Antes de abrir o editor e digitar o primeiro `mix`, vale parar e olhar o mapa. Você já
+construiu pedaços do TaskFlow ao longo do curso — um contexto aqui, um LiveView ali, uma
+fila de jobs acolá. Este capítulo junta esses pedaços em **uma figura só**: o que o produto
+faz, como os dados se relacionam e como cada camada conversa com a vizinha.
+
+Nada de código novo de implementação por enquanto. Aqui a gente desenha a planta da casa.
+Nos próximos capítulos a gente levanta as paredes.
+
+## 🎯 O que vamos construir
+
+Nesta visão geral, vamos:
+
+- Descrever o **produto** TaskFlow e suas funcionalidades de ponta a ponta.
+- Entender a **separação** entre o domínio (`TaskFlow`) e a camada web (`TaskFlowWeb`).
+- Ler a **árvore de supervisão** do app e saber o papel de cada processo.
+- Mapear o **modelo de dados** (`User` → `Project` → `Task` → `Comment`).
+- Conectar **cada peça ao módulo do curso** que a ensinou, para você revisitar a teoria
+  quando precisar de profundidade.
+
+## 📖 O produto: o que o TaskFlow faz
+
+O **TaskFlow** é um gerenciador de projetos e tarefas colaborativo — pense em um Trello
+enxuto, porém construído inteiramente em Elixir. Ele entrega cinco capacidades centrais:
+
+- **Usuários autenticados.** Cada pessoa cria conta, confirma o e-mail e faz login. Toda
+  ação acontece em nome de um usuário, e cada um só enxerga os **seus** projetos.
+- **Projetos com tarefas e comentários.** Um usuário cria projetos; cada projeto tem
+  tarefas; cada tarefa pode receber comentários de qualquer participante. As tarefas têm
+  um **status** (`:todo`, `:doing`, `:done`), um prazo opcional e uma posição no quadro.
+- **Quadro em tempo real.** A tela principal de um projeto é um **quadro** (board)
+  estilo Kanban, em LiveView. Quando alguém move uma tarefa ou comenta, **todo mundo que
+  está no quadro vê na hora**, sem recarregar a página. Um indicador de presença mostra
+  quem está olhando o board agora.
+- **Notificações e lembretes.** Ao criar uma tarefa, o sistema dispara uma notificação em
+  segundo plano. Um job diário varre as tarefas com prazo próximo e avisa os responsáveis.
+  Nada disso trava a requisição do usuário — roda em **background**.
+- **APIs REST e GraphQL.** Além da interface web, o TaskFlow expõe duas portas
+  programáticas: uma **API REST JSON** (autenticada por token Bearer) e uma **API
+  GraphQL** com queries, mutations e até subscriptions em tempo real.
+
+Em resumo: um produto pequeno o suficiente para caber em um capstone, mas que **exercita
+todas as ondas do curso** — funcional, OTP, Ecto, Phoenix, LiveView, canais, GraphQL,
+mensageria e observabilidade.
+
+:::tip[Vindo de POO]
+Em um stack tradicional (Spring, Rails, .NET), entregar "tempo real + jobs + duas APIs"
+costuma significar **somar serviços**: um broker de mensagens à parte, um worker pool
+externo (Sidekiq, Celery), um servidor de WebSocket separado, talvez um Redis para
+_pub/sub_. No TaskFlow, **quase tudo isso vem da própria BEAM**: processos leves para
+concorrência, `Phoenix.PubSub` para tempo real, Oban (apoiado no Postgres) para jobs. Menos
+peças móveis, um deploy só. A "arquitetura distribuída" mora **dentro** da aplicação.
+:::
+
+## 📖 As duas metades: `TaskFlow` e `TaskFlowWeb`
+
+Todo projeto Phoenix nasce dividido em duas grandes metades, e o TaskFlow leva essa divisão
+a sério. É a fronteira mais importante de toda a base de código:
+
+```
+                        ┌──────────────────────────────────────────────┐
+   HTTP / WebSocket ──> │                 TaskFlowWeb                   │
+                        │  (a camada de ENTREGA — fala com o mundo)    │
+                        │                                              │
+                        │  Router · Controllers REST · LiveView (board)│
+                        │  Channels · Absinthe (GraphQL) · Telemetry   │
+                        └───────────────────────┬──────────────────────┘
+                                                │  chama funções públicas
+                                                ▼
+                        ┌──────────────────────────────────────────────┐
+                        │                  TaskFlow                     │
+                        │   (o DOMÍNIO — as regras do negócio)         │
+                        │                                              │
+                        │  Accounts · Projects (Project/Task/Comment)  │
+                        │  Repo (Ecto) · Workers (Oban) · PubSub       │
+                        └───────────────────────┬──────────────────────┘
+                                                │
+                                                ▼
+                                          PostgreSQL
+```
+
+A regra de ouro: **`TaskFlowWeb` depende de `TaskFlow`, nunca o contrário.** O domínio não
+sabe que existe HTTP, JSON ou GraphQL. Ele expõe **funções** — e quem chama essas funções
+pode ser um controller, um resolver GraphQL, um LiveView ou um worker. Todos batem na mesma
+porta.
+
+### O que mora em `TaskFlow` (o domínio)
+
+- **Contextos** — as fronteiras públicas do negócio. O TaskFlow tem dois:
+  - `TaskFlow.Accounts` — usuários, login, confirmação de e-mail (gerado pelo
+    `mix phx.gen.auth`). Schema principal: `TaskFlow.Accounts.User`.
+  - `TaskFlow.Projects` — projetos, tarefas e comentários. Schemas:
+    `TaskFlow.Projects.Project`, `TaskFlow.Projects.Task`, `TaskFlow.Projects.Comment`.
+- **`TaskFlow.Repo`** — a porta para o PostgreSQL via Ecto.
+- **`TaskFlow.Workers`** — os jobs Oban (`NotificationWorker`, `DeadlineReminderWorker`).
+- **`TaskFlow.PubSub`** — o barramento de mensagens que liga o tempo real.
+
+Um contexto é a sua **camada de serviço**, e a API pública do `Projects` é o vocabulário do
+domínio inteiro:
+
+```elixir
+# A "linguagem" pública do contexto Projects — quem chama nunca toca no Repo direto.
+TaskFlow.Projects.list_projects(user)
+TaskFlow.Projects.get_project!(user, id)
+TaskFlow.Projects.create_project(user, attrs)
+TaskFlow.Projects.list_tasks(project)
+TaskFlow.Projects.create_task(project, attrs)
+TaskFlow.Projects.update_task_status(task, status)
+TaskFlow.Projects.add_comment(task, user, attrs)
+```
+
+Repare que várias funções recebem o `user` como **primeiro argumento**: é assim que o
+domínio garante que cada pessoa só mexe nos próprios dados (escopo por usuário). Você viu
+essa ideia de contexto como fronteira no [módulo de Ecto](/docs/ecto-banco-de-dados) e a
+praticou no [mini-projeto de Phoenix](/docs/phoenix-fundamentos).
+
+### O que mora em `TaskFlowWeb` (a entrega)
+
+- **Router** — organiza as rotas em pipelines (`:browser`, `:api`) e direciona cada
+  requisição.
+- **Controllers REST** — em `/api`, devolvem JSON (ex.: `/api/projects`,
+  `/api/projects/:id/tasks`), autenticados por token Bearer.
+- **LiveView** — o quadro em `/projects/:id/board`, com estado no servidor e reatividade
+  sem JavaScript escrito à mão.
+- **Channels e Presence** — o canal `"project:ID"` e o rastreamento de quem está no board.
+- **Absinthe** — o schema GraphQL montado em `forward "/api/graphql"` (com GraphiQL em dev).
+- **Telemetry** — métricas e o LiveDashboard.
+
+A simetria é bonita: três portas de entrada (web, REST, GraphQL) e **um único domínio** por
+baixo. Quando a regra de negócio muda, você mexe no contexto — e as três portas seguem a
+mudança de graça.
+
+:::tip[Vindo de POO]
+Se você está acostumado a um `ProjectService` injetado em um `ProjectController`, a ideia é
+a mesma — só que sem injeção de dependência por anotação e sem objetos com estado. O
+"serviço" é o **módulo de contexto**, e o "controller" é uma **função** que recebe a
+conexão, chama o contexto e devolve uma resposta. A dependência é explícita: o módulo web
+dá `alias TaskFlow.Projects` e chama as funções. Nada de container mágico resolvendo
+_beans_ em runtime.
+:::
+
+## 📖 A árvore de supervisão
+
+Um app Elixir não "roda um `main`" e segue em frente: ele **sobe uma árvore de processos
+supervisionados**. No TaskFlow, o `Application` inicia um supervisor raiz com os processos
+de longa duração. Se algum deles morre, o supervisor o reinicia — é a famosa filosofia
+_let it crash_ que você estudou no [módulo de Concorrência & OTP](/docs/concorrencia-otp).
+
+Eis o `start/2` da aplicação, o coração da inicialização. Esta é a **versão inicial** da árvore; a versão final completa — já com `TaskFlowWeb.Presence`, `Oban` e `{Absinthe.Subscription, TaskFlowWeb.Endpoint}` — surge nos capítulos de tempo real, jobs e deploy, conforme cada peça entra em cena.
+
+```elixir
+# lib/task_flow/application.ex
+defmodule TaskFlow.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      # Métricas e telemetria do app
+      TaskFlowWeb.Telemetry,
+      # A conexão com o PostgreSQL via Ecto
+      TaskFlow.Repo,
+      # Migrations automáticas em ambientes que precisam (ex.: prod)
+      {Ecto.Migrator,
+       repos: Application.fetch_env!(:task_flow, :ecto_repos), skip: skip_migrations?()},
+      # O barramento de pub/sub que liga o tempo real
+      {Phoenix.PubSub, name: TaskFlow.PubSub},
+      # Os jobs em background (notificações e lembretes de prazo)
+      {Oban, Application.fetch_env!(:task_flow, Oban)},
+      # O endpoint web: precisa subir por ÚLTIMO, quando tudo já está pronto
+      TaskFlowWeb.Endpoint
+    ]
+
+    opts = [strategy: :one_for_one, name: TaskFlow.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+
+  # ... callbacks de configuração ...
+end
+```
+
+Cada filho tem um papel e um módulo do curso por trás:
+
+- **`TaskFlowWeb.Telemetry`** — coleta métricas (incluindo o contador customizado de
+  tarefas criadas). Detalhes no [módulo de Observabilidade](/docs/observabilidade).
+- **`TaskFlow.Repo`** — o pool de conexões com o Postgres. Visto no
+  [módulo de Ecto](/docs/ecto-banco-de-dados).
+- **`Phoenix.PubSub` (nomeado `TaskFlow.PubSub`)** — entrega mensagens entre processos
+  (e entre nós, em cluster). É a espinha dorsal do tempo real, do
+  [módulo de Canais & WebSockets](/docs/canais-websockets).
+- **`Oban`** — o sistema de jobs apoiado no Postgres, com as filas `:default` e `:mailers`
+  e o cron diário de lembretes. Visto no [módulo de Mensageria](/docs/mensageria).
+- **`TaskFlowWeb.Endpoint`** — o ponto de entrada HTTP/WebSocket. Sobe **por último**, de
+  propósito: só faz sentido aceitar requisições quando Repo, PubSub e Oban já estão de pé.
+
+A **ordem importa**: o supervisor inicia os filhos de cima para baixo. Por isso o `Repo`
+vem antes do `Endpoint` — não adianta aceitar uma requisição que vai bater no banco se o
+banco ainda nem conectou. A estratégia `:one_for_one` diz: se um filho cair, reinicie
+**só ele**, sem derrubar os irmãos.
+
+:::tip[Vindo de POO]
+Em uma app Java típica, "o que sobe junto com o processo" fica espalhado por um framework
+(beans com `@PostConstruct`, _connection pools_ configurados por XML/anotação, um scheduler
+do Quartz registrado em outro canto). Aqui está **tudo em uma lista**, em um arquivo, na
+ordem em que sobe. Quer saber o que o app inicia? Leia `children`. É a documentação viva da
+inicialização — e o supervisor é quem garante que isso continue de pé.
+:::
+
+## 📖 O modelo de dados
+
+O domínio gira em torno de quatro schemas com uma hierarquia clara de "tem muitos"
+(`has_many`). Visualmente:
+
+```
+┌──────────┐ 1      N ┌──────────┐ 1      N ┌──────────┐ 1      N ┌──────────┐
+│   User   │─────────>│  Project │─────────>│   Task   │─────────>│ Comment  │
+└────┬─────┘          └──────────┘          └──────────┘          └────┬─────┘
+     │                                                                 │
+     │                          autor do comentário                    │
+     └─────────────────────────────────────────────────────────────────┘
+                                   1                              N
+```
+
+Lendo a figura:
+
+- Um **`User`** tem muitos **`Project`** (`has_many :projects`). Cada projeto pertence a um
+  dono (`belongs_to :user`).
+- Um **`Project`** tem muitas **`Task`** (`has_many :tasks`). Cada tarefa pertence a um
+  projeto.
+- Uma **`Task`** tem muitos **`Comment`** (`has_many :comments`). Cada comentário pertence a
+  uma tarefa.
+- Um **`Comment`** tem **dois** donos lógicos: a **tarefa** comentada e o **usuário** autor
+  (`belongs_to :task` e `belongs_to :user`). É a única associação que "cruza" a hierarquia
+  principal — por isso a seta que volta do `Comment` para o `User`.
+
+Os campos de cada schema, do jeito que serão modelados (você os declara com Ecto, como viu
+no [módulo de Ecto](/docs/ecto-banco-de-dados)):
+
+```elixir
+# Esboço dos schemas — a forma dos dados (a implementação vem nos próximos capítulos)
+
+# TaskFlow.Accounts.User
+#   email           :string   (único, obrigatório)
+#   hashed_password :string
+#   confirmed_at    :utc_datetime
+#   has_many :projects
+
+# TaskFlow.Projects.Project
+#   title       :string   (obrigatório)
+#   description :string
+#   belongs_to :user        (o dono)
+#   has_many   :tasks
+
+# TaskFlow.Projects.Task
+#   title    :string                 (obrigatório)
+#   status   Ecto.Enum [:todo, :doing, :done]  (default :todo)
+#   due_date :date                   (opcional — o prazo)
+#   position :integer                (a ordem no quadro)
+#   belongs_to :project
+#   has_many   :comments
+
+# TaskFlow.Projects.Comment
+#   body :string   (obrigatório)
+#   belongs_to :task
+#   belongs_to :user
+```
+
+Dois detalhes valem o destaque:
+
+- O **`status`** da tarefa é um `Ecto.Enum` com `[:todo, :doing, :done]`. No banco vira uma
+  string controlada; no Elixir, um átomo. As três colunas do quadro Kanban saem exatamente
+  desses três valores.
+- A **`position`** existe para o quadro: é o inteiro que diz a ordem das tarefas dentro de
+  uma coluna. Quando alguém arrasta uma tarefa, é a `position` que muda.
+
+Essa estrutura — `User 1-N Project 1-N Task 1-N Comment`, com `Comment` também ligado a
+`User` — é a planta que vai sustentar **tudo**: as queries do contexto, os resolvers
+GraphQL com Dataloader, os eventos de PubSub e os jobs de notificação.
+
+## 📖 Como uma ação atravessa o sistema
+
+Para amarrar as peças, siga **uma** ação ponta a ponta — "Bia comenta na tarefa de um
+projeto que Caio também está olhando":
+
+```
+1. Bia (no board LiveView)  ─POST/evento─>  TaskFlowWeb (LiveView/Channel)
+2. LiveView chama  TaskFlow.Projects.add_comment(task, user, attrs)
+3. O contexto valida o changeset e grava o Comment via TaskFlow.Repo (Postgres)
+4. O contexto publica o evento em  TaskFlow.PubSub  no tópico "project:ID"
+5a. O LiveView de Caio (inscrito no tópico) recebe o evento e re-renderiza ── tempo real
+5b. As subscriptions GraphQL inscritas em :comment_added também recebem o evento
+6. Um Oban Worker (NotificationWorker) é enfileirado para avisar os interessados
+```
+
+Repare como **um único caminho** ativa quase todas as ondas do curso: web/LiveView (passo
+1–2), Ecto (passo 3), PubSub/canais (passo 4–5a), GraphQL (passo 5b) e mensageria (passo 6).
+É essa convergência que faz do TaskFlow um bom capstone — cada feature toca várias camadas,
+e todas as camadas conversam pelo domínio.
+
+## ⚠️ Armadilhas
+
+:::warning
+**Vazar a camada web para dentro do domínio.** A tentação clássica é fazer o contexto
+`Projects` "saber" de `conn`, de parâmetros HTTP ou de sockets. Não faça. O domínio recebe
+**dados puros** (structs, mapas, o `user` já carregado) e devolve **dados puros**
+(`{:ok, _}` / `{:error, changeset}`). Quem traduz HTTP ↔ domínio é a camada `TaskFlowWeb`.
+Se um dia o contexto importar `Plug.Conn`, soou o alarme.
+:::
+
+Outros tropeços de arquitetura para evitar desde já:
+
+- **Pôr lógica de negócio no LiveView ou no resolver.** Um `handle_event` ou um resolver
+  GraphQL que monta query Ecto na mão está furando a fronteira. A regra mora no contexto;
+  a camada web só **chama** e **renderiza**.
+- **Esquecer o escopo por usuário.** Funções como `get_project!(user, id)` recebem o `user`
+  de propósito. Buscar por `id` puro abre a porta para alguém ler o projeto alheio. O escopo
+  é parte do domínio, não um detalhe do controller.
+- **Acoplar a árvore de supervisão à ordem errada.** Se o `Endpoint` subir antes do `Repo`
+  ou do `PubSub`, as primeiras requisições podem falhar. Mantenha o `Endpoint` por último na
+  lista de `children`.
+- **Tratar Oban como "fogo e esquece" sem necessidade.** Jobs são para o que **pode** rodar
+  fora da requisição (notificar, lembrar). O que o usuário precisa ver **agora** (gravar o
+  comentário) acontece de forma síncrona no contexto, antes de enfileirar o job.
+
+## 🧩 Desafios
+
+Estes são convites para **estender o produto** depois que você terminar o TaskFlow base.
+Não há solução fechada — são direções de arquitetura para você pensar como projetista.
+
+**1. 🟢** **Etiquetas (labels) nas tarefas.** Desenhe onde entraria um schema `Label` com
+relação muitos-para-muitos com `Task`. Em qual contexto ele vive? Que tabela de junção a
+hierarquia atual pede?
+
+**2. 🟡** **Papéis em um projeto.** Hoje o `Project` tem um único dono (`belongs_to :user`).
+Esboce como adicionar **membros** com papéis (`:owner`, `:editor`, `:viewer`). Onde o escopo
+por usuário (`list_projects(user)`) mudaria para refletir "projetos onde sou membro"?
+
+**3. 🟡** **Auditoria de mudanças de status.** Toda vez que uma tarefa muda de `:todo` para
+`:doing` ou `:done`, registre um evento. Que schema novo guarda esse histórico? Esse registro
+deveria ser síncrono no contexto ou um job Oban? Justifique.
+
+**4. 🔴** **Multi-tenant por organização.** Imagine que o TaskFlow vira um SaaS com várias
+**organizações**. Onde entraria um schema `Organization`? Como isso reescreve o escopo por
+usuário e a árvore de associações? Que impacto tem nas três portas (web, REST, GraphQL)?
+
+## 📎 Resumo
+
+- O **TaskFlow** entrega cinco capacidades: usuários autenticados, projetos com tarefas e
+  comentários, quadro em tempo real, notificações e lembretes, e APIs REST + GraphQL.
+- A base se divide em **`TaskFlow`** (domínio: contextos, Ecto, Oban, PubSub) e
+  **`TaskFlowWeb`** (entrega: router, controllers, LiveView, channels, Absinthe, telemetry).
+  A web depende do domínio, **nunca o contrário**.
+- A **árvore de supervisão** sobe, nesta ordem, `Telemetry`, `Repo`, `Ecto.Migrator`,
+  `PubSub`, `Oban` e `Endpoint` (este por último) — cada um amarrado a um módulo do curso.
+- O **modelo de dados** é `User 1-N Project 1-N Task 1-N Comment`, com `Comment` também
+  ligado ao `User` autor; o `status` da `Task` é um `Ecto.Enum` `[:todo, :doing, :done]`.
+- Uma única ação (comentar) **atravessa quase todas as ondas**: LiveView, Ecto, PubSub,
+  GraphQL e Oban — convergindo no contexto do domínio.
+
+## ➡️ Próximos passos
+
+Com a planta na cabeça, é hora de fundar o terreno: criar o projeto `task_flow`, instalar as
+dependências (Ecto, LiveView, Absinthe, Oban, Telemetry) e deixar a árvore de supervisão de
+pé. No próximo capítulo a gente coloca o esqueleto vivo e roda o servidor pela primeira vez.
+
+👉 [Setup do projeto](./setup-do-projeto)

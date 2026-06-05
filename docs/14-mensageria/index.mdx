@@ -1,0 +1,142 @@
+---
+sidebar_position: 1
+title: "Mensageria"
+description: "Visão geral: trabalho assíncrono e pipelines de dados com Oban, Broadway, GenStage e brokers externos."
+---
+
+# Mensageria
+
+Nem tudo que sua aplicação faz precisa acontecer **enquanto o usuário espera**. Enviar um
+e-mail de boas-vindas, gerar um relatório pesado, redimensionar uma imagem, sincronizar com
+um sistema externo — esse tipo de trabalho pode (e deve) sair do caminho da requisição. E há
+um mundo paralelo: aplicações que **recebem fluxos contínuos** de dados — eventos de sensores,
+mensagens de uma fila, milhões de linhas de um arquivo — e precisam processá-los sem
+explodir a memória. Os dois cenários têm um nome guarda-chuva: **mensageria**.
+
+Este módulo é a sua caixa de ferramentas para esses dois mundos. A boa notícia é que o
+Elixir, por ser construído sobre a BEAM e a OTP, já nasce com vantagem aqui: processos leves,
+isolamento de falhas e supervisão são exatamente o que se precisa para mover trabalho de
+forma confiável.
+
+## 🎯 O que você vai aprender
+
+- O que é **trabalho assíncrono** e por que tirá-lo do ciclo da requisição melhora
+  latência, resiliência e experiência do usuário.
+- A diferença entre **filas de jobs** (uma tarefa para executar depois) e **pipelines de
+  dados** (um fluxo contínuo a processar).
+- Por que **backpressure** e **tolerância a falhas** são os dois pilares de qualquer sistema
+  de mensageria sério.
+- O **leque do ecossistema**: quando alcançar o **Oban**, o **Broadway**, o **GenStage/Flow**
+  ou um broker externo como **RabbitMQ** e **Kafka**.
+
+## 📖 Por que mensageria?
+
+Imagine um endpoint de cadastro que, além de salvar o usuário, dispara um e-mail de
+confirmação por um serviço externo lento. Se você fizer tudo dentro da requisição, o usuário
+espera o serviço de e-mail responder — e se ele cair, o cadastro inteiro falha. A ideia da
+mensageria é **desacoplar**: salve o usuário, **registre** a tarefa "enviar e-mail" em algum
+lugar durável e responda imediatamente. Um trabalhador em segundo plano pega a tarefa e a
+executa depois, com **novas tentativas** se algo falhar.
+
+Esse desacoplamento traz três ganhos centrais:
+
+- **Latência** — a requisição responde rápido, sem esperar o trabalho pesado.
+- **Resiliência** — se uma dependência externa cair, o trabalho fica na fila e é retentado,
+  em vez de derrubar a operação principal.
+- **Vazão (throughput)** — você processa fluxos grandes no ritmo que o sistema aguenta, sem
+  sobrecarregar nem o banco nem a memória.
+
+## 📖 Os dois pilares: backpressure e tolerância a falhas
+
+Dois conceitos vão reaparecer o módulo inteiro, então vale fixá-los desde já.
+
+**Backpressure** é a capacidade de o consumidor dizer ao produtor "mais devagar, ainda estou
+processando". Sem isso, um produtor rápido (um arquivo gigante, um tópico Kafka cheio)
+inundaria um consumidor lento até estourar a memória. Os componentes que veremos negociam
+**demanda**: o consumidor pede a quantidade de itens que consegue processar, e o produtor só
+entrega isso. É um fluxo **puxado** (_pull_), não empurrado (_push_).
+
+**Tolerância a falhas** é o que a OTP já nos ensinou: processos isolados, supervisores que
+reiniciam o que quebrou e estratégias de **retry** para o trabalho que falhou por uma causa
+transitória. Em mensageria, isso vira coisas concretas como "tentar de novo daqui a 30
+segundos", "depois de 20 falhas, mover para uma fila de descartados" e "não perder o job se a
+máquina reiniciar".
+
+:::tip[Vindo de POO]
+Se você vem do mundo Java/.NET, provavelmente associa "fila de tarefas" a uma stack pesada:
+um broker externo (RabbitMQ, ActiveMQ), uma biblioteca de jobs (Hangfire, Sidekiq, Celery) e
+bastante configuração de infraestrutura. No Elixir, muita coisa que ali exige um serviço
+externo já vem resolvida **dentro da própria aplicação**, sobre processos da BEAM. O **Oban**,
+por exemplo, usa o **PostgreSQL que você já tem** como fila durável — sem subir um broker à
+parte. Você ainda pode (e às vezes deve) usar RabbitMQ ou Kafka, mas eles passam a ser uma
+**escolha**, não um pré-requisito.
+:::
+
+## 📖 O leque do ecossistema
+
+Não existe uma ferramenta única para tudo. A escolha depende de você estar lidando com
+**jobs** (tarefas discretas para executar depois) ou com **fluxos** (dados que chegam
+continuamente) — e de onde esses dados vêm.
+
+- **Oban** — fila de **jobs** durável sobre **PostgreSQL**. É a escolha padrão para trabalho
+  assíncrono em apps Phoenix: enviar e-mails, processar uploads, tarefas agendadas (_cron_),
+  com retries, prioridades e visibilidade. Se você só precisa "rodar isso depois, de forma
+  confiável", comece aqui.
+
+- **Broadway** — biblioteca para **ingestão de dados** a partir de fontes externas (filas
+  SQS, RabbitMQ, Kafka, Google Pub/Sub). Resolve backpressure, processamento em lote
+  (_batching_), concorrência e tratamento de falhas **por mensagem**, tudo configurado de
+  forma declarativa. É a ferramenta certa quando o trabalho **chega** de um broker e você
+  precisa consumi-lo com robustez.
+
+- **GenStage / Flow** — a **base** sobre a qual o Broadway é construído. O **GenStage**
+  define o contrato de **produtor/consumidor** com demanda (a mecânica do backpressure); o
+  **Flow** usa isso para processamento de coleções **paralelo** e particionado, no estilo
+  `Enum`, mas distribuído entre vários núcleos. Você desce a esse nível quando precisa de
+  controle fino sobre o pipeline.
+
+- **RabbitMQ / Kafka** — **brokers** externos para quando a mensageria atravessa as fronteiras
+  da sua aplicação: comunicação entre serviços, _event streaming_, integração com sistemas de
+  outros times. Veremos como conectar o Elixir a eles — frequentemente **através** do Broadway.
+
+A regra prática: **Oban** para jobs internos, **Broadway** para consumir fluxos externos,
+**GenStage/Flow** quando precisar construir o pipeline na unha, e **brokers** quando a
+mensageria precisa cruzar os limites do sistema.
+
+## 🗺️ Roteiro do módulo
+
+Vamos do conceito ao código, na seguinte ordem:
+
+- [Introdução à mensageria](./introducao-mensageria) — os conceitos: assíncrono, filas,
+  pipelines, backpressure e quando usar cada abordagem.
+- [Oban: jobs com Postgres](./oban-jobs) — definindo, enfileirando e supervisionando jobs
+  duráveis, com retries, agendamento e observabilidade.
+- [Broadway](./broadway) — ingestão de dados de fontes externas com backpressure, batching e
+  tratamento de falhas por mensagem.
+- [GenStage e Flow](./genstage-flow) — produtor/consumidor com demanda e processamento
+  paralelo de coleções, a base de tudo.
+- [Integração com RabbitMQ e Kafka](./integracao-rabbitmq-kafka) — conectando a BEAM a
+  brokers externos para mensageria entre serviços.
+- [E-mail com Swoosh](./email-com-swoosh) — compondo e enviando e-mails de verdade, com
+  adapters e a integração do envio com a fila `:mailers` do Oban.
+- [Mini-projeto](./mini-projeto) — juntando as peças em um pipeline completo, da requisição
+  ao processamento em segundo plano.
+
+## 📎 Resumo
+
+- **Mensageria** cobre dois cenários: **trabalho assíncrono** (tirar tarefas do caminho da
+  requisição) e **pipelines de dados** (processar fluxos contínuos com segurança).
+- Os ganhos são **latência** menor, mais **resiliência** e maior **vazão**.
+- **Backpressure** (o consumidor controla o ritmo) e **tolerância a falhas** (retries e
+  supervisão) são os dois pilares — e a BEAM/OTP já dão vantagem em ambos.
+- O ecossistema oferece um leque: **Oban** (jobs com Postgres), **Broadway** (ingestão de
+  dados), **GenStage/Flow** (produtor/consumidor e processamento paralelo) e **RabbitMQ/Kafka**
+  (brokers externos).
+
+## ➡️ Próximos passos
+
+Com o mapa do território em mãos, vamos começar firmando os conceitos: o que de fato muda
+quando o trabalho sai da requisição, como pensar em filas e pipelines, e como reconhecer qual
+ferramenta cada problema pede.
+
+👉 [Introdução à mensageria](./introducao-mensageria)

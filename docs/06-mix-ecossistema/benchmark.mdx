@@ -1,0 +1,491 @@
+---
+sidebar_position: 7
+title: "Medindo desempenho"
+description: "Medir desempenho de verdade com :timer.tc/1 e a biblioteca Benchee, em vez de adivinhar onde está o gargalo."
+---
+
+# Medindo desempenho
+
+Toda vez que alguém diz "acho que essa função está lenta", a pergunta certa é: **lenta quanto,
+comparada a quê?** Otimizar "no escuro" — só pela intuição — é uma das melhores formas de
+desperdiçar tempo: você reescreve um trecho que nem era o gargalo e, pior, às vezes deixa o
+código mais difícil de ler **sem** ganho real. Nesta lição você vai aprender a **medir** em
+vez de adivinhar: do jeito rápido (`:timer.tc/1`) ao jeito sério e estatístico (a biblioteca
+**Benchee**).
+
+## 🎯 O que você vai aprender
+
+- Como cronometrar **uma chamada** com `:timer.tc/1` e por que isso é só o primeiro passo.
+- Por que uma medição confiável precisa de **aquecimento**, **repetição** e atenção à
+  **variância** — e como a biblioteca **Benchee** cuida disso para você.
+- Como rodar um benchmark com `Benchee.run/2`: **vários cenários**, **inputs** de tamanhos
+  diferentes, comparação relativa (**ips**, mais rápido/mais lento) e `memory_time` para medir
+  **memória**.
+- Como conectar a medição com o que você já viu: **`Enum` vs `Stream`** e os custos
+  **O(n)/O(1)** das estruturas de dados.
+- Os erros mais comuns ao medir desempenho — e como não cair neles.
+
+## 📖 O jeito rápido: `:timer.tc/1`
+
+A forma mais imediata de cronometrar uma chamada vem da própria máquina virtual do Erlang, sem
+instalar nada. A função `:timer.tc/1` executa uma função e devolve uma tupla
+`{microssegundos, resultado}`:
+
+```elixir
+iex> {tempo, resultado} = :timer.tc(fn -> Enum.sum(1..1_000_000) end)
+{4823, 500000500000}
+
+iex> tempo
+4823
+
+iex> resultado
+500000500000
+```
+
+O primeiro elemento (`4823`) é o tempo gasto **em microssegundos** (μs); o segundo é o **valor
+de retorno** da função. Para ler em milissegundos, divida por mil:
+
+```elixir
+iex> {tempo_us, _} = :timer.tc(fn -> Enum.sum(1..1_000_000) end)
+iex> tempo_us / 1000
+4.823   # milissegundos
+```
+
+Existe também `:timer.tc/3`, que recebe módulo, função e argumentos separados — útil para
+medir uma função nomeada sem embrulhar num `fn`:
+
+```elixir
+iex> {tempo, _resultado} = :timer.tc(Enum, :sum, [1..1_000_000])
+{4711, 500000500000}
+```
+
+:::warning
+**Uma medição isolada mente.** O resultado de `:timer.tc/1` varia muito de uma execução para
+outra: o coletor de lixo (_garbage collector_) pode rodar no meio, o sistema operacional pode
+te interromper, o código pode ainda não estar "aquecido". Cronometrar **uma única vez** dá um
+número que pode estar duas vezes maior (ou menor) do que o típico. O `:timer.tc/1` é ótimo
+para uma **ideia de ordem de grandeza** ("microssegundos ou milissegundos?"), mas **não** para
+comparar duas implementações que estão perto uma da outra.
+:::
+
+## 📖 O jeito sério: a biblioteca Benchee
+
+Para medir de verdade — e principalmente para **comparar** implementações — a ferramenta da
+comunidade é o **[Benchee](https://hexdocs.pm/benchee)**. Ela executa cada cenário **muitas
+vezes**, faz um **aquecimento** antes de cronometrar, calcula **estatísticas** (média, desvio,
+mediana) e ainda compara os cenários entre si, dizendo qual é o mais rápido e por quantas
+vezes.
+
+Como o Benchee só faz sentido **durante o desenvolvimento** (você não mede desempenho em
+produção rodando benchmarks), declare-o com `only: :dev` no `mix.exs`:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:benchee, "~> 1.3", only: :dev}
+  ]
+end
+```
+
+Depois, `mix deps.get` e está pronto para usar.
+
+:::note
+Diferente do ExDoc e do Dialyxir, o Benchee normalmente **não** leva `runtime: false`: o
+benchmark é um script que roda dentro do contexto da aplicação (`mix run`), então a biblioteca
+precisa estar disponível em tempo de execução no ambiente `:dev`. O `only: :dev` já garante que
+ela não vai para o build de produção.
+:::
+
+### O exemplo mais simples
+
+Um benchmark do Benchee é só um mapa de **nome do cenário** → **função a medir**, passado para
+`Benchee.run/1`. Crie um arquivo de script, por exemplo `bench/soma.exs`:
+
+```elixir
+# bench/soma.exs
+lista = Enum.to_list(1..1_000_000)
+
+Benchee.run(%{
+  "Enum.sum" => fn -> Enum.sum(lista) end,
+  "reduce" => fn -> Enum.reduce(lista, 0, &+/2) end
+})
+```
+
+Rode com `mix run` (não é uma tarefa Mix nem um teste — é um script comum):
+
+```bash
+mix run bench/soma.exs
+```
+
+A saída tem esta cara (números ilustrativos, variam por máquina):
+
+```bash
+Operating System: Linux
+CPU Information: ...
+Number of Available Cores: 8
+Elixir 1.19.0
+Erlang 28.0
+
+Benchmark suite executing with the following configuration:
+warmup: 2 s
+time: 5 s
+memory time: 0 ns
+...
+
+Name               ips        average  deviation         median         99th %
+Enum.sum        285.71        3.50 ms     ±4.21%        3.48 ms        3.92 ms
+reduce          243.90        4.10 ms     ±5.10%        4.06 ms        4.71 ms
+
+Comparison:
+Enum.sum        285.71
+reduce          243.90 - 1.17x slower +0.60 ms
+```
+
+Como ler isso:
+
+- **`ips`** (_iterations per second_) — quantas vezes a função rodou por segundo. **Quanto
+  maior, melhor.** É a métrica mais importante para comparar.
+- **`average`** — o tempo médio de uma execução.
+- **`deviation`** — o desvio (variância). Um desvio alto (digamos, acima de uns 15-20%) é sinal
+  de que a medição está **ruidosa** e você não deve confiar muito na comparação.
+- **`median`** e **`99th %`** — a mediana (metade das execuções foi mais rápida que isso) e o
+  percentil 99 (quase o pior caso). A mediana costuma ser mais representativa que a média
+  quando há _outliers_.
+- **`Comparison`** — o Benchee escolhe o mais rápido como base e diz quanto os outros são mais
+  lentos (`1.17x slower`).
+
+:::tip[Vindo de POO]
+Se você vem do Java, o Benchee é o equivalente ao **JMH** (Java Microbenchmark Harness); no
+.NET, ao **BenchmarkDotNet**. A ideia é a mesma nas três ferramentas: cronometrar à mão
+(`System.nanoTime()` / `Stopwatch` / `:timer.tc`) é fácil de errar, então uma biblioteca
+dedicada cuida do **aquecimento** (deixar a JIT/VM "esquentar"), das **repetições** e da
+**estatística**, te entregando números que dão para confiar. Se você já apanhou com
+microbenchmarks enganosos em JMH, vai reconhecer todos os mesmos cuidados aqui.
+:::
+
+## 📖 Comparando com inputs de tamanhos diferentes
+
+Uma implementação pode ser mais rápida para listas pequenas e mais lenta para listas grandes —
+e é exatamente aí que você descobre a **complexidade** (O(n), O(n²)...) na prática. O Benchee
+aceita uma opção `inputs:` que roda **cada cenário contra cada input**:
+
+```elixir
+# bench/busca.exs
+inputs = %{
+  "pequeno (100)" => Enum.to_list(1..100),
+  "médio (10 mil)" => Enum.to_list(1..10_000),
+  "grande (1 milhão)" => Enum.to_list(1..1_000_000)
+}
+
+Benchee.run(
+  %{
+    # Acesso por índice numa LISTA é O(n): precisa percorrer até a posição.
+    "Enum.at (lista)" => fn lista -> Enum.at(lista, div(length(lista), 2)) end,
+    # Soma percorre tudo: O(n) também, mas serve de base de comparação.
+    "Enum.sum" => fn lista -> Enum.sum(lista) end
+  },
+  inputs: inputs
+)
+```
+
+O Benchee imprime um bloco de resultados **por input**, deixando óbvio como cada implementação
+escala conforme o tamanho cresce. É a forma mais honesta de comparar: medir no **caso real**,
+com dados do tamanho que você terá em produção — não só com uma listinha de 3 elementos.
+
+## 📖 Medindo memória, não só tempo
+
+Tempo é só metade da história. Às vezes uma implementação é rápida, mas **aloca** muita
+memória (gerando lixo que o coletor terá de limpar depois). O Benchee mede isso quando você
+liga o `memory_time`:
+
+```elixir
+# bench/memoria.exs
+lista = Enum.to_list(1..1_000_000)
+
+Benchee.run(
+  %{
+    # Materializa uma lista intermediária inteira na memória.
+    "Enum (eager)" => fn ->
+      lista
+      |> Enum.map(&(&1 * 2))
+      |> Enum.filter(&(rem(&1, 3) == 0))
+      |> Enum.sum()
+    end,
+    # Stream é preguiçoso: não cria as listas intermediárias.
+    "Stream (lazy)" => fn ->
+      lista
+      |> Stream.map(&(&1 * 2))
+      |> Stream.filter(&(rem(&1, 3) == 0))
+      |> Enum.sum()
+    end
+  },
+  memory_time: 2
+)
+```
+
+Com `memory_time: 2`, o Benchee dedica 2 segundos a medir **alocação de memória** e acrescenta
+colunas de memória ao relatório (`Memory usage`, comparação relativa de memória). Aqui o
+resultado costuma ser revelador: a versão com `Enum` cria **duas listas intermediárias**
+(uma após o `map`, outra após o `filter`), enquanto a versão com `Stream` **não materializa**
+nada no meio — ela costuma usar bem menos memória, ainda que o tempo seja parecido.
+
+:::note
+**Isto liga com o que você já viu.** No [Módulo 03](/docs/pensar-funcional) você aprendeu que o
+`Stream` é **preguiçoso** e evita listas intermediárias; no [Módulo 04](/docs/estruturas-abstracoes)
+você viu que acessar uma posição numa **lista** é O(n), enquanto num **map** é praticamente
+O(1). Antes, esses custos eram afirmações no papel. Agora você tem a ferramenta para **provar**
+cada um deles com números — e é um exercício excelente medir `Enum` vs `Stream` e lista vs map
+para **ver** a teoria virar gráfico.
+:::
+
+## 📖 Cuidados para não medir errado
+
+Benchmark é cheio de armadilhas. As principais:
+
+- **Aquecimento (_warmup_).** A primeira execução de um código costuma ser mais lenta (módulos
+  carregando, caches frios). O Benchee já faz um aquecimento antes de cronometrar — por isso
+  você vê `warmup: 2 s` na saída. Com `:timer.tc` à mão, lembre de "rodar uma vez para
+  esquentar" antes de medir.
+- **Variância alta = resultado não confiável.** Se o `deviation` está alto, feche outros
+  programas, rode de novo e desconfie de comparações apertadas (algo "1.05x mais rápido" pode
+  ser só ruído).
+- **Medir o caso real.** Otimizar para uma lista de 3 elementos não diz nada sobre o
+  comportamento com 3 milhões. Use `inputs:` com tamanhos parecidos com os de produção.
+- **Não otimizar no escuro.** Meça **antes** de otimizar para achar o gargalo de verdade, e
+  **depois** para confirmar que a mudança ajudou. Sem os dois números, você não sabe se
+  melhorou.
+- **Cuidado com a "otimização" preguiçosa do compilador.** Se a função medida não usa o
+  resultado, a VM pode "pular" trabalho e te dar um número irrealmente bom. Garanta que o
+  benchmark de fato **usa** o valor calculado (somar, inspecionar) para que o trabalho aconteça.
+
+## 🧪 Na prática
+
+Vamos medir, no IEx, a diferença de acesso entre uma **lista** e um **map** — um caso clássico
+de O(n) vs O(1) que vale ver com os próprios olhos. Abra um `iex` simples (não precisa de
+projeto):
+
+```elixir
+# Prepara as estruturas: os mesmos pares, uma como lista, outro como map.
+iex> pares = for i <- 1..100_000, do: {i, i}
+iex> lista = pares
+iex> mapa = Map.new(pares)
+
+# Buscar a chave 99_999 numa LISTA: precisa percorrer (O(n)).
+iex> {tempo_lista, _} = :timer.tc(fn -> List.keyfind(lista, 99_999, 0) end)
+iex> tempo_lista
+1842
+
+# Buscar a mesma chave num MAP: acesso direto (O(1)).
+iex> {tempo_mapa, _} = :timer.tc(fn -> Map.get(mapa, 99_999) end)
+iex> tempo_mapa
+2
+```
+
+Os números exatos variam, mas a **ordem de grandeza** fala por si: a busca na lista leva
+centenas ou milhares de microssegundos (cresce com o tamanho), enquanto a busca no map leva uns
+poucos (praticamente constante). Para confirmar com rigor estatístico — e ver o efeito por
+tamanho de input —, o passo seguinte seria escrever um `bench/acesso.exs` com `Benchee.run/2` e
+a opção `inputs:`, exatamente como fizemos acima.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Tirar conclusão de uma única medição com `:timer.tc`.** Rodar `:timer.tc(fn -> ... end)` uma
+vez e declarar "A é mais rápido que B" é o erro número um. Uma execução isolada sofre com
+coletor de lixo, agendamento do SO e código frio. Para **comparar**, use o Benchee, que repete
+e tira estatística. O `:timer.tc` serve para ordem de grandeza, não para decisões finas.
+:::
+
+Outros tropeços frequentes:
+
+- **Confundir `ips` com tempo.** No relatório do Benchee, **`ips` maior é melhor** (mais
+  execuções por segundo), mas **`average` menor é melhor** (menos tempo por execução). São
+  inversos. Olhe a coluna `Comparison` para não se enganar.
+- **Esquecer o `memory_time`.** Sem `memory_time:`, o Benchee mede **só tempo**. Se a sua
+  dúvida é sobre alocação (o caso `Enum` vs `Stream`), você precisa ligar a medição de memória
+  explicitamente.
+- **Rodar o benchmark como `mix test` ou tarefa.** Um script de benchmark é só um `.exs` rodado
+  com **`mix run bench/arquivo.exs`**. Ele não é um teste (não use `ExUnit`) nem uma tarefa Mix.
+- **Pôr o Benchee como dependência de runtime de produção.** Use `only: :dev`. Benchmark é
+  ferramenta de desenvolvimento; não há motivo para ela ir no build que vai para o ar.
+- **Microbenchmark que não representa nada.** Medir `1 + 1` num laço não diz nada sobre o seu
+  sistema. Meça operações **reais**, com dados de tamanho **real**.
+
+## ✏️ Exercícios
+
+Para os exercícios com Benchee, crie um projeto rápido (`mix new bench_lab`), adicione
+`{:benchee, "~> 1.3", only: :dev}` ao `mix.exs`, rode `mix deps.get` e ponha os scripts em
+`bench/`. Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Use `:timer.tc/1` no IEx para medir quanto tempo leva `Enum.sum(1..5_000_000)`.
+Mostre como obter o tempo **em milissegundos** a partir do resultado.
+
+**2. 🟢** Escreva um script `bench/concat.exs` que compare, com `Benchee.run/1`, duas formas de
+juntar duas listas de 100 mil elementos: `lista_a ++ lista_b` e
+`Enum.concat(lista_a, lista_b)`. Diga como rodar o script.
+
+**3. 🟡** Estenda o script do exercício 2 para usar a opção `inputs:` com três tamanhos de
+lista (`100`, `10_000`, `1_000_000`). Explique, em uma frase, por que medir com vários
+tamanhos é mais informativo do que medir com um só.
+
+**4. 🟡** Escreva um `bench/pipeline.exs` que compare um pipeline com `Enum` (eager) contra o
+mesmo pipeline com `Stream` (lazy) — `map` seguido de `filter` seguido de `Enum.sum` — sobre
+uma lista de 1 milhão de elementos, **ligando** a medição de memória com `memory_time: 2`.
+Diga o que você espera ver na coluna de memória e por quê.
+
+**5. 🔴** Você suspeita que buscar um elemento por chave é muito mais barato num **map** do que
+numa **lista de tuplas**. Escreva um `bench/acesso.exs` que comprove isso com `Benchee.run/2`,
+usando `inputs:` com listas/maps de `1_000`, `100_000` e `1_000_000` pares. Compare
+`List.keyfind/3` (na lista) com `Map.get/2` (no map). Preveja, antes de rodar, como o tempo de
+cada um deve **crescer** com o tamanho do input.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+iex> {tempo_us, resultado} = :timer.tc(fn -> Enum.sum(1..5_000_000) end)
+{23145, 12500002500000}
+
+# Em milissegundos:
+iex> tempo_us / 1000
+23.145
+```
+
+O primeiro elemento da tupla é o tempo em **microssegundos**; dividir por `1000` dá
+milissegundos. (Lembre: por ser uma medição única, esse número é só uma estimativa de ordem de
+grandeza.)
+
+**2.**
+
+```elixir
+# bench/concat.exs
+lista_a = Enum.to_list(1..100_000)
+lista_b = Enum.to_list(100_001..200_000)
+
+Benchee.run(%{
+  "++" => fn -> lista_a ++ lista_b end,
+  "Enum.concat" => fn -> Enum.concat(lista_a, lista_b) end
+})
+```
+
+Rode com:
+
+```bash
+mix run bench/concat.exs
+```
+
+**3.**
+
+```elixir
+# bench/concat.exs
+inputs = %{
+  "pequeno (100)" => {Enum.to_list(1..100), Enum.to_list(101..200)},
+  "médio (10 mil)" => {Enum.to_list(1..10_000), Enum.to_list(10_001..20_000)},
+  "grande (1 milhão)" => {Enum.to_list(1..1_000_000), Enum.to_list(1_000_001..2_000_000)}
+}
+
+Benchee.run(
+  %{
+    "++" => fn {a, b} -> a ++ b end,
+    "Enum.concat" => fn {a, b} -> Enum.concat(a, b) end
+  },
+  inputs: inputs
+)
+```
+
+Medir com vários tamanhos revela como cada implementação **escala**: uma diferença
+imperceptível em listas pequenas pode virar um abismo em listas grandes (ou vice-versa), e é só
+com inputs variados que você enxerga a curva de complexidade em vez de um ponto isolado.
+
+**4.**
+
+```elixir
+# bench/pipeline.exs
+lista = Enum.to_list(1..1_000_000)
+
+Benchee.run(
+  %{
+    "Enum (eager)" => fn ->
+      lista
+      |> Enum.map(&(&1 * 2))
+      |> Enum.filter(&(rem(&1, 3) == 0))
+      |> Enum.sum()
+    end,
+    "Stream (lazy)" => fn ->
+      lista
+      |> Stream.map(&(&1 * 2))
+      |> Stream.filter(&(rem(&1, 3) == 0))
+      |> Enum.sum()
+    end
+  },
+  memory_time: 2
+)
+```
+
+Espera-se que a versão **`Stream`** use **bem menos memória**: o `Enum` materializa duas listas
+intermediárias (uma após o `map`, outra após o `filter`), enquanto o `Stream` processa
+elemento a elemento, sem criar essas listas no meio. O tempo pode ficar parecido, mas a coluna
+de memória deve favorecer claramente o `Stream`.
+
+**5.**
+
+```elixir
+# bench/acesso.exs
+gerar = fn n -> for i <- 1..n, do: {i, i} end
+
+inputs = %{
+  "1 mil" => gerar.(1_000),
+  "100 mil" => gerar.(100_000),
+  "1 milhão" => gerar.(1_000_000)
+}
+
+Benchee.run(
+  %{
+    "List.keyfind (lista)" => fn pares ->
+      alvo = length(pares)
+      List.keyfind(pares, alvo, 0)
+    end,
+    "Map.get (map)" => fn pares ->
+      mapa = Map.new(pares)
+      alvo = map_size(mapa)
+      Map.get(mapa, alvo)
+    end
+  },
+  inputs: inputs
+)
+```
+
+Previsão: o tempo de `List.keyfind/3` deve **crescer junto com o tamanho** do input (busca
+linear, O(n)) — fica visivelmente mais lento de "1 mil" para "1 milhão". Já o `Map.get/2` é
+acesso praticamente **constante** (O(1)): o tempo de busca quase não muda com o tamanho. (Para
+um benchmark ainda mais limpo, dá para construir o `Map.new/1` **fora** da função medida, num
+`before_scenario`, para medir só a busca; aqui deixamos junto por simplicidade.)
+
+</details>
+
+## 📎 Resumo
+
+- **`:timer.tc/1`** (e `:timer.tc/3`) cronometra uma chamada e devolve
+  `{microssegundos, resultado}` — ótimo para **ordem de grandeza**, mas não confie numa
+  medição única para comparar implementações próximas.
+- A biblioteca **Benchee** (`{:benchee, "~> 1.3", only: :dev}`) faz **aquecimento**,
+  **repetição** e **estatística**, e roda com `mix run bench/arquivo.exs`.
+- No relatório, **`ips` maior é melhor**; o `deviation` indica o quanto a medição é confiável; o
+  bloco `Comparison` diz quem é o mais rápido e por quantas vezes.
+- Use `inputs:` para medir **vários tamanhos** (e ver a complexidade na prática) e
+  `memory_time:` para medir **alocação de memória**, não só tempo.
+- Cuidados: aquecer, desconfiar de variância alta, **medir o caso real** e nunca **otimizar no
+  escuro** — meça antes (achar o gargalo) e depois (confirmar o ganho).
+- É a ferramenta para **provar** o que você já viu: **`Enum` vs `Stream`** e os custos
+  **O(n)/O(1)** das estruturas de dados.
+
+## ➡️ Próximos passos
+
+Você fechou o seu kit de ferramentas do ecossistema Mix: estrutura de projeto, dependências,
+configuração, documentação, tarefas, empacotamento e agora medição de desempenho. Hora de
+**juntar tudo** num projeto só, do zero ao executável.
+
+👉 [Mini-projeto: empacotando uma CLI](./mini-projeto)

@@ -1,0 +1,381 @@
+---
+sidebar_position: 7
+title: "Stream: avaliação preguiçosa"
+description: "Quando e por que usar Stream em vez de Enum: pipelines lazy e dados grandes ou infinitos."
+---
+
+# Stream: avaliação preguiçosa
+
+Você já domina o `Enum` para transformar coleções. Agora vamos conhecer seu primo
+**preguiçoso**: o `Stream`. A diferença parece pequena — quase os mesmos nomes de funções —
+mas muda **quando** e **quanto** trabalho o seu código faz. Em dados grandes (ou
+**infinitos**!), essa diferença é a fronteira entre um programa que voa e um que estoura a
+memória.
+
+## 🎯 O que você vai aprender
+
+- A diferença entre avaliação **ansiosa** (_eager_, o `Enum`) e **preguiçosa** (_lazy_, o `Stream`).
+- Como o `Stream` **compõe** operações sem criar listas intermediárias.
+- Por que nada acontece até você **"puxar"** o stream com uma função do `Enum`.
+- Quando vale a pena usar `Stream`: **dados grandes**, **arquivos** linha a linha e **sequências infinitas**.
+- Como gerar sequências sem fim com `Stream.iterate`, `Stream.cycle` e o gerador mais geral `Stream.unfold`.
+
+## 📖 Eager vs lazy: o que muda?
+
+O `Enum` é **ansioso** (_eager_): cada função processa a coleção **inteira** e devolve uma
+**nova lista** completa, ali mesmo, antes de passar para a próxima etapa.
+
+```elixir
+[1, 2, 3, 4, 5]
+|> Enum.map(fn x -> x * 2 end)      # cria [2, 4, 6, 8, 10] na memória
+|> Enum.filter(fn x -> x > 4 end)   # percorre essa lista e cria [6, 8, 10]
+# => [6, 8, 10]
+```
+
+Repare no custo escondido: o `Enum.map` percorre os 5 elementos e materializa uma lista
+intermediária de 5 itens; só então o `Enum.filter` percorre **essa** lista de novo. São
+**duas passagens** e **uma lista descartável** no meio do caminho.
+
+O `Stream` é **preguiçoso** (_lazy_): cada função apenas **anota a receita** do que fazer e
+devolve uma _descrição_ do trabalho — sem processar nada ainda.
+
+```elixir
+[1, 2, 3, 4, 5]
+|> Stream.map(fn x -> x * 2 end)      # não executa: só anota "depois, multiplique por 2"
+|> Stream.filter(fn x -> x > 4 end)   # não executa: só anota "depois, mantenha > 4"
+|> Enum.to_list()                     # AQUI tudo roda, de uma vez
+# => [6, 8, 10]
+```
+
+O resultado final é **idêntico**. A diferença é o caminho: o `Stream` não cria a lista
+intermediária. Quando você finalmente puxa o resultado, ele passa **cada elemento por toda
+a receita de uma vez**, em uma **única passagem**.
+
+## 📖 A prova: ordem de execução
+
+A melhor forma de "ver" a preguiça é colocar um `IO.puts` dentro das funções e observar a
+**ordem** em que as mensagens aparecem. Com `Enum`, primeiro roda **todos** os `map`,
+depois **todos** os `filter`:
+
+```elixir
+1..5
+|> Enum.map(fn x -> IO.puts("map #{x}"); x * 2 end)
+|> Enum.filter(fn x -> IO.puts("filter #{x}"); x > 4 end)
+
+# map 1
+# map 2
+# map 3
+# map 4
+# map 5
+# filter 2
+# filter 4
+# filter 6
+# filter 8
+# filter 10
+```
+
+Com `Stream`, cada elemento atravessa a receita **inteira** antes do próximo entrar:
+
+```elixir
+1..5
+|> Stream.map(fn x -> IO.puts("map #{x}"); x * 2 end)
+|> Stream.filter(fn x -> IO.puts("filter #{x}"); x > 4 end)
+|> Enum.to_list()
+
+# map 1
+# filter 2
+# map 2
+# filter 4
+# map 3
+# filter 6
+# ... e assim por diante
+```
+
+Essa intercalação (`map`, `filter`, `map`, `filter`...) é a assinatura da avaliação
+preguiçosa: **um elemento por vez, do começo ao fim do pipeline**, sem listas no meio.
+
+:::tip[Vindo de POO]
+Se você já usou _lazy sequences_ em outras linguagens — `IEnumerable`/LINQ com `yield` no
+C#, `Stream` no Java, ou geradores (`yield`) em Python — a ideia é a mesma: a coleção só
+produz valores **sob demanda**, quando alguém os consome. O `Stream` do Elixir é
+exatamente isso. E como tudo aqui é **imutável**, não há o risco clássico de "consumir o
+iterador duas vezes e ele já estar esgotado": um `Stream` é uma receita reutilizável, não
+um cursor com estado.
+:::
+
+## 📖 Nada acontece até você "puxar"
+
+Um `Stream` por si só é só uma **descrição**. Ele só executa quando uma função do `Enum`
+(ou `Stream.run/1`) o **consome**. Veja o que o IEx mostra quando você **não** puxa:
+
+```elixir
+Stream.map([1, 2, 3], fn x -> x * 2 end)
+# => #Stream<[enum: [1, 2, 3], funs: [#Function<...>]]>
+```
+
+Isso **não** é a lista `[2, 4, 6]` — é a receita ainda não executada. Para obter os valores,
+você precisa de uma função **ansiosa** que force a avaliação. As mais comuns:
+
+- `Enum.to_list/1` — roda tudo e devolve a lista completa.
+- `Enum.take/2` — roda só o necessário para pegar os **N** primeiros.
+- `Enum.reduce/3`, `Enum.sum/1`, `Enum.each/2`... — qualquer função do `Enum` consome o stream.
+
+```elixir
+Stream.map([1, 2, 3], fn x -> x * 2 end) |> Enum.to_list()
+# => [2, 4, 6]
+```
+
+## 📖 Sequências infinitas: o superpoder do lazy
+
+Como o `Stream` só produz valores sob demanda, ele pode descrever sequências **sem fim**.
+Uma lista infinita travaria seu programa na hora; um stream infinito é tranquilo, porque
+você só consome o pedaço que precisa.
+
+`Stream.iterate/2` começa em um valor e aplica uma função repetidamente para gerar o
+próximo:
+
+```elixir
+# 0, 1, 2, 3, 4, ... infinitamente
+naturais = Stream.iterate(0, fn x -> x + 1 end)
+
+Enum.take(naturais, 5)
+# => [0, 1, 2, 3, 4]
+
+# Potências de 2: 2, 4, 8, 16, 32, ...
+Stream.iterate(2, fn x -> x * 2 end) |> Enum.take(5)
+# => [2, 4, 8, 16, 32]
+```
+
+`Stream.cycle/1` repete uma lista para sempre — ótimo para alternar valores ciclicamente:
+
+```elixir
+Stream.cycle([:vermelho, :verde, :azul]) |> Enum.take(7)
+# => [:vermelho, :verde, :azul, :vermelho, :verde, :azul, :vermelho]
+```
+
+O `Enum.take/2` é o herói aqui: ele consome **só o necessário** e então **para**. Sem ele
+(ou outro limitador), tentar materializar uma sequência infinita roda para sempre.
+
+:::note[E quando o próximo valor depende de mais de um anterior? `Stream.unfold/2`]
+`Stream.iterate/2` é o caso **simples**: o próximo valor só depende do valor atual
+(`x -> x + 1`). Mas como gerar Fibonacci preguiçosamente, onde cada termo depende dos **dois**
+anteriores? Para esses casos existe o gerador mais geral, `Stream.unfold/2`: ele carrega um
+**estado** (do tamanho que você quiser) e, a cada passo, devolve uma tupla
+`{valor_a_emitir, proximo_estado}`.
+
+```elixir
+# Estado = {atual, proximo}. Emitimos `atual` e avançamos o par.
+fib = Stream.unfold({0, 1}, fn {a, b} -> {a, {b, a + b}} end)
+
+Enum.take(fib, 10)
+# => [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
+```
+
+Pense assim: `iterate` carrega **um** valor por vez; `unfold` carrega um **estado rico**
+(aqui, o par `{a, b}`) e decide a cada passo o que emitir e como evoluir. Para sequências
+ainda mais complexas, ou que leem de um recurso externo (um socket, um cursor de banco),
+existe um primo de `unfold`, o `Stream.resource/3` — fora do nosso escopo aqui, mas bom saber
+que existe.
+:::
+
+## 📖 Dados grandes e arquivos: economia de memória
+
+O motivo prático de existir o `Stream` é **não carregar tudo na memória de uma vez**. Pense
+em um arquivo de log com milhões de linhas. Com `File.stream!/1`, você lê o arquivo
+**linha a linha**, processa, e só guarda o resultado — nunca o arquivo inteiro:
+
+```elixir
+# Conta quantas linhas contêm "ERROR" — sem carregar o arquivo todo na memória.
+"servidor.log"
+|> File.stream!()                                  # um stream de linhas (lazy)
+|> Stream.filter(fn linha -> String.contains?(linha, "ERROR") end)
+|> Enum.count()                                    # puxa: lê e conta linha a linha
+```
+
+Compare a intenção:
+
+- Com `Enum`/`File.read!`, você traria o arquivo **inteiro** para a RAM antes de filtrar.
+- Com `Stream`/`File.stream!`, cada linha entra, é processada e **descartada** — o consumo de
+  memória fica praticamente **constante**, não importa o tamanho do arquivo.
+
+A regra de bolso: **encadeou várias transformações** sobre uma coleção **grande**? Troque
+`Enum` por `Stream` em todas as etapas intermediárias e deixe só a **última** função (a que
+materializa o resultado) como `Enum`.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite, observando cada saída:
+
+```elixir
+# 1. Um stream "cru" ainda não é uma lista
+iex> Stream.map([1, 2, 3], fn x -> x * 10 end)
+#Stream<[enum: [1, 2, 3], funs: [#Function<...>]]>
+
+# 2. Puxando o stream com Enum.to_list
+iex> Stream.map([1, 2, 3], fn x -> x * 10 end) |> Enum.to_list()
+[10, 20, 30]
+
+# 3. Sequência infinita + take (só pega o necessário)
+iex> Stream.iterate(1, fn x -> x + 1 end) |> Enum.take(5)
+[1, 2, 3, 4, 5]
+
+# 4. Vendo a preguiça em ação (note a ordem das mensagens)
+iex> Stream.map(1..3, fn x -> IO.puts("processando #{x}"); x * 10 end) |> Enum.take(2)
+processando 1
+processando 2
+[10, 20]
+# => o terceiro elemento NUNCA foi processado: take(2) parou antes!
+
+# 5. cycle alternando valores
+iex> Stream.cycle(["a", "b"]) |> Enum.take(5)
+["a", "b", "a", "b", "a"]
+```
+
+O passo 4 é o mais revelador: como pedimos só 2 elementos, o `x = 3` **nunca** foi tocado.
+Com `Enum`, os três seriam processados antes do `take`.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de "puxar" o stream.** Se o seu pipeline só tem funções `Stream.*`, **nada
+roda** — você fica com um `#Stream<...>` em vez do resultado. Sempre termine com uma função
+do `Enum` (como `Enum.to_list`, `Enum.take`, `Enum.sum`) ou com `Stream.run/1` quando só
+interessam os efeitos colaterais.
+
+```elixir
+# ERRADO: só descreve, nunca executa
+[1, 2, 3] |> Stream.map(fn x -> x + 1 end)
+# => #Stream<...>   (não é [2, 3, 4]!)
+
+# CERTO: puxa o resultado
+[1, 2, 3] |> Stream.map(fn x -> x + 1 end) |> Enum.to_list()
+# => [2, 3, 4]
+```
+:::
+
+:::warning
+**Materializar uma sequência infinita.** Chamar `Enum.to_list` (ou `Enum.map`, `Enum.sum`,
+`Enum.count`...) sobre um stream infinito **nunca termina** e trava o IEx. Sempre limite
+antes com `Enum.take/2` ou `Stream.take/2`.
+
+```elixir
+# TRAVA: tenta materializar infinitos números
+Stream.iterate(0, &(&1 + 1)) |> Enum.to_list()
+
+# OK: pega só os 10 primeiros
+Stream.iterate(0, &(&1 + 1)) |> Enum.take(10)
+```
+:::
+
+:::warning
+**Usar `Stream` para coleções pequenas.** Para listas curtas, o `Stream` não compensa: a
+preguiça tem um custo de organização que, em poucos elementos, deixa o `Enum` mais rápido e
+mais simples de ler. Use `Stream` quando os dados são **grandes**, **infinitos** ou vêm de
+uma fonte cara (arquivo, rede).
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Crie um stream a partir de `[1, 2, 3, 4]` que **eleve cada número ao quadrado**
+(`x * x`) e depois materialize o resultado em uma lista. Confirme que dá `[1, 4, 9, 16]`.
+
+**2. 🟢** Gere os **10 primeiros múltiplos de 3** (3, 6, 9, ...) usando `Stream.iterate` e
+`Enum.take`.
+
+**3. 🟡** Usando `Stream.cycle`, produza uma lista com o padrão `[:on, :off]` repetido até
+ter **6** elementos.
+
+**4. 🟡** Você tem `numeros = 1..1000`. Monte um pipeline **lazy** que: (a) mantenha só os
+**pares**, (b) multiplique cada um por 10, e (c) pegue os **3 primeiros** resultados. Use
+`Stream` nas etapas intermediárias e `Enum.take/2` no final.
+
+**5. 🔴** Sem rodar, **preveja** o que cada expressão devolve e por quê; depois confira no IEx:
+
+```elixir
+a = Stream.map([1, 2, 3], fn x -> x + 1 end)
+b = Stream.map([1, 2, 3], fn x -> x + 1 end) |> Enum.to_list()
+c = Stream.iterate(0, &(&1 + 2)) |> Enum.take(4)
+```
+
+Explique, em uma frase, por que `a` e `b` são diferentes.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+[1, 2, 3, 4]
+|> Stream.map(fn x -> x * x end)
+|> Enum.to_list()
+# => [1, 4, 9, 16]
+```
+
+**2.**
+
+```elixir
+Stream.iterate(3, fn x -> x + 3 end) |> Enum.take(10)
+# => [3, 6, 9, 12, 15, 18, 21, 24, 27, 30]
+```
+
+**3.**
+
+```elixir
+Stream.cycle([:on, :off]) |> Enum.take(6)
+# => [:on, :off, :on, :off, :on, :off]
+```
+
+**4.**
+
+```elixir
+1..1000
+|> Stream.filter(fn x -> rem(x, 2) == 0 end)  # só pares: 2, 4, 6, ...
+|> Stream.map(fn x -> x * 10 end)             # 20, 40, 60, ...
+|> Enum.take(3)
+# => [20, 40, 60]
+```
+
+Repare: graças à preguiça, o pipeline **não** percorre os 1000 números. Ele para assim que
+o `Enum.take(3)` junta 3 resultados — processa pouquíssimos elementos.
+
+**5.**
+
+```elixir
+a = Stream.map([1, 2, 3], fn x -> x + 1 end)
+# => #Stream<...>  -> uma RECEITA, ainda não executada
+
+b = Stream.map([1, 2, 3], fn x -> x + 1 end) |> Enum.to_list()
+# => [2, 3, 4]      -> o Enum.to_list PUXOU o stream e executou tudo
+
+c = Stream.iterate(0, &(&1 + 2)) |> Enum.take(4)
+# => [0, 2, 4, 6]   -> os 4 primeiros pares, sem materializar a sequência infinita
+```
+
+`a` e `b` diferem porque `a` é apenas a **descrição** do trabalho (um `#Stream<...>`),
+enquanto `b` adiciona `Enum.to_list`, que **força a avaliação** e produz a lista real.
+
+</details>
+
+## 📌 Resumo
+
+- `Enum` é **ansioso** (_eager_): processa a coleção inteira em cada etapa e cria **listas
+  intermediárias**. `Stream` é **preguiçoso** (_lazy_): só **anota a receita** e executa tudo
+  de uma vez no final.
+- Um `Stream` só roda quando uma função do `Enum` (ou `Stream.run/1`) o **puxa**. Sem isso,
+  você fica com um `#Stream<...>` e nada acontece.
+- Por avaliar sob demanda, o `Stream` lida bem com **sequências infinitas** (`Stream.iterate`,
+  `Stream.cycle` e, para estado mais rico, `Stream.unfold` — Fibonacci lazy), desde que você
+  **limite** com `Enum.take/2`.
+- Para **dados grandes** e **arquivos** (`File.stream!`), o `Stream` mantém o consumo de
+  memória praticamente **constante**, processando elemento a elemento.
+- Para coleções **pequenas**, prefira `Enum`: mais simples e geralmente mais rápido.
+
+## ➡️ Próximos passos
+
+Você reparou que tanto `Enum` quanto `Stream` brilham quando encadeados com `|>`? Esse
+operador é o que torna os pipelines de transformação tão legíveis. Na próxima lição vamos
+estudá-lo a fundo.
+
+👉 [O operador pipe](./pipe)

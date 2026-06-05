@@ -1,0 +1,390 @@
+---
+sidebar_position: 4
+title: "Autenticação"
+description: "Gerar o sistema de contas com phx.gen.auth e preparar o current_user para o resto do app."
+---
+
+# Autenticação
+
+Todo o TaskFlow gira em torno de **quem** está usando o app: um projeto pertence a um usuário,
+uma tarefa vive dentro de um projeto, um comentário tem um autor. Antes de modelarmos esse domínio,
+precisamos de uma coisa concreta e confiável: **um usuário logado**. Neste capítulo geramos o sistema
+de contas inteiro com um comando e preparamos o `current_user` para ficar disponível em **toda** a
+aplicação — controllers, LiveViews, API e, mais tarde, no contexto do GraphQL.
+
+Nada de reimplementar hash de senha, tokens de sessão ou confirmação por e-mail na mão. O gerador
+`mix phx.gen.auth` entrega tudo isso pronto e auditável. Se você quiser entender **por dentro** como
+plugs, sessões e tokens funcionam, esse é o tema do módulo de autenticação — aqui nós **usamos** o
+que aquele módulo ensinou para destravar o resto do TaskFlow.
+
+## 🎯 O que vamos construir
+
+- Gerar o contexto **`TaskFlow.Accounts`** com o schema **`TaskFlow.Accounts.User`** via `mix phx.gen.auth`.
+- Rodar a migration das tabelas de contas e tokens.
+- Entender o que foi gerado e **como o `current_user` chega** no `conn.assigns` (controllers) e no
+  `socket.assigns` (LiveViews).
+- Ajustar o **router**: pipelines e plugs que vão **proteger** as rotas de `/projects`, da API e do board.
+- Deixar o terreno pronto para o próximo capítulo modelar o domínio com `belongs_to :user`.
+
+## 📖 Gerando o sistema de contas
+
+O `phx.gen.auth` é o gerador de autenticação oficial do Phoenix. Ele cria o contexto, o schema, os
+plugs, os LiveViews de cadastro/login e a migration — tudo seguindo as convenções da versão atual do
+framework. Na raiz do projeto `task_flow`, rode:
+
+```bash
+mix phx.gen.auth Accounts User users
+```
+
+Lendo o comando, no mesmo formato do `phx.gen.context` que você já usou: `Accounts` é o **contexto**,
+`User` é o **schema/módulo**, e `users` é a **tabela**. O gerador vai perguntar se você quer
+autenticação baseada em **LiveView** (responda **sim** — o TaskFlow é fortemente LiveView) e, ao
+final, pede para você instalar dependências e rodar a migration.
+
+Entre muitos arquivos, os que mais importam para nós são:
+
+```bash
+* creating lib/task_flow/accounts.ex
+* creating lib/task_flow/accounts/user.ex
+* creating lib/task_flow/accounts/user_token.ex
+* creating lib/task_flow_web/user_auth.ex
+* creating lib/task_flow_web/controllers/user_session_controller.ex
+* creating lib/task_flow_web/live/user_live/registration.ex
+* creating lib/task_flow_web/live/user_live/login.ex
+* creating priv/repo/migrations/XXXXXX_create_users_auth_tables.exs
+* injecting lib/task_flow_web/router.ex
+```
+
+Repare na palavra **`injecting`** no `router.ex`: o gerador não só cria arquivos novos, ele **edita**
+o seu router para plugar os pipelines de autenticação. Vamos olhar essa parte com calma logo abaixo.
+
+Instale as dependências novas (o gerador adiciona `bcrypt_elixir` para o hash de senha) e aplique a
+migration:
+
+```bash
+mix deps.get
+mix ecto.migrate
+```
+
+A migration cria a tabela **`users`** (com `email`, `hashed_password`, `confirmed_at`) e a tabela
+**`users_tokens`** (sessões, confirmações e redefinição de senha). Suba o servidor e visite as rotas
+geradas para ver tudo funcionando:
+
+```bash
+mix phx.server
+# Acesse http://localhost:4000/users/register para cadastrar
+# e http://localhost:4000/users/log-in para entrar
+```
+
+A rota de login é **`/users/log-in`** (com hífen — o padrão do Phoenix 1.8). Se em algum momento
+você vir `/users/log_in` (com underline) em material mais antigo, confira sempre o seu `router.ex`:
+quem manda é o arquivo gerado.
+
+:::tip[Vindo de POO]
+Em um app **Spring**, você plugaria o Spring Security: configura um `UserDetailsService`, um
+`PasswordEncoder`, filtros, e talvez um banco de usuários separado. No **Rails**, instalaria a gem
+Devise e rodaria os generators dela. O `phx.gen.auth` joga no mesmo time desses, mas com uma
+diferença de filosofia que vale ouro: **ele não é uma biblioteca que você configura — é código que
+ele escreve no seu projeto.** O `TaskFlow.Accounts`, o `UserAuth`, os LiveViews de login: tudo fica
+em arquivos `.ex` seus, que você pode ler, versionar e editar. Não há caixa-preta para "destravar"
+por configuração. Se a regra de negócio mudar, você abre o arquivo e muda o Elixir.
+:::
+
+## 📖 O schema `User` e o contexto `Accounts`
+
+Abra `lib/task_flow/accounts/user.ex`. O schema gerado tem os campos que vamos usar no resto do app:
+
+```elixir
+# lib/task_flow/accounts/user.ex (trecho)
+defmodule TaskFlow.Accounts.User do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "users" do
+    field :email, :string
+    field :hashed_password, :string, redact: true
+    field :confirmed_at, :utc_datetime
+
+    # `password` é virtual: existe só para validar a entrada, nunca é gravado.
+    field :password, :string, virtual: true, redact: true
+
+    timestamps(type: :utc_datetime)
+  end
+
+  # changesets de registro, e-mail e senha gerados pelo phx.gen.auth...
+end
+```
+
+Três detalhes:
+
+- **`hashed_password`** guarda o hash (via `bcrypt`), nunca a senha em texto puro. O `redact: true`
+  evita que ele apareça em logs e no `inspect`.
+- **`password`** é um campo **virtual** (`virtual: true`): existe só no changeset, para validar o que
+  o usuário digitou. Ele nunca vai para o banco.
+- **`confirmed_at`** marca se o e-mail foi confirmado. No próximo capítulo, vamos adicionar a este
+  schema o `has_many :projects` que liga o usuário aos seus projetos — guarde esse gancho.
+
+O contexto `TaskFlow.Accounts` (em `lib/task_flow/accounts.ex`) expõe a API de contas: registrar,
+autenticar por e-mail/senha, gerar e validar tokens de sessão, confirmar e-mail. A função-chave que
+o login usa por baixo é a de autenticação:
+
+```elixir
+# lib/task_flow/accounts.ex (trecho gerado)
+@doc """
+Busca o usuário pelo e-mail e confere a senha.
+Devolve o `%User{}` se a senha bater, ou `nil` caso contrário.
+"""
+def get_user_by_email_and_password(email, password)
+    when is_binary(email) and is_binary(password) do
+  user = Repo.get_by(User, email: email)
+  if User.valid_password?(user, password), do: user
+end
+```
+
+Você não vai chamar essa função à mão no dia a dia — o `UserSessionController` gerado já cuida disso.
+O importante é saber que ela **existe** e que o contexto `Accounts` é a fronteira de tudo que envolve
+identidade, exatamente como o `Projects` vai ser a fronteira do domínio de projetos.
+
+## 📖 Como o `current_user` chega até você
+
+Aqui está o ponto que destrava o resto do curso. Depois do login, **como** o usuário logado fica
+disponível na sua aplicação? Por dois caminhos, dependendo de onde o código roda: um **plug** para
+o mundo HTTP clássico e um **hook** para o mundo LiveView. Ambos vivem no módulo gerado
+`lib/task_flow_web/user_auth.ex`.
+
+### No `conn.assigns` — para controllers e a API
+
+O gerador adiciona o plug `fetch_current_user` ao pipeline `:browser`. Ele lê o token da sessão,
+busca o usuário no banco e o coloca em `conn.assigns.current_user`:
+
+```elixir
+# lib/task_flow_web/user_auth.ex (trecho gerado)
+@doc """
+Lê o token da sessão e coloca o usuário atual em `conn.assigns.current_user`.
+"""
+def fetch_current_user(conn, _opts) do
+  {user_token, conn} = ensure_user_token(conn)
+  user = user_token && Accounts.get_user_by_session_token(user_token)
+  assign(conn, :current_user, user)
+end
+```
+
+A partir daí, **qualquer** controller ou template do pipeline `:browser` lê `@current_user` (ou
+`conn.assigns.current_user`). Quando ninguém está logado, ele é `nil` — é assim que você diferencia
+visitante de usuário autenticado.
+
+### No `socket.assigns` — para LiveViews
+
+LiveView não passa pela `conn` a cada interação (depois do primeiro render, é tudo WebSocket). Por
+isso o gerador entrega um **hook de `on_mount`** chamado `mount_current_user`, que coloca o usuário
+em `socket.assigns.current_user` quando o LiveView monta:
+
+```elixir
+# lib/task_flow_web/user_auth.ex (trecho gerado)
+@doc """
+Hook de on_mount que coloca o usuário atual em `socket.assigns.current_user`.
+"""
+def on_mount(:mount_current_user, _params, session, socket) do
+  {:cont, mount_current_user(socket, session)}
+end
+
+@doc """
+Variante que **exige** login: redireciona para /users/log-in se não houver usuário.
+"""
+def on_mount(:ensure_authenticated, _params, session, socket) do
+  socket = mount_current_user(socket, session)
+
+  if socket.assigns.current_user do
+    {:cont, socket}
+  else
+    {:halt, redirect_to_login(socket)}
+  end
+end
+```
+
+O resultado é uma simetria limpa: no controller você lê `conn.assigns.current_user`; no LiveView,
+`socket.assigns.current_user`. **Mesmo conceito, mesmo nome de assign**, dois mecanismos por baixo.
+É exatamente esse `current_user` que o board LiveView do TaskFlow vai usar para escopar projetos, e
+que o contexto do GraphQL vai colocar no `context` mais adiante.
+
+:::note
+Os nomes exatos dos hooks e plugs — `fetch_current_user`, `mount_current_user`, `:ensure_authenticated`,
+`require_authenticated_user` — **podem variar** entre versões do `phx.gen.auth`. Algumas versões
+recentes do Phoenix 1.8 geram hooks baseados em _scope_ (por exemplo `:mount_current_scope`) ou nomes
+como `:require_authenticated_user` no `on_mount`. Os trechos acima são ilustrativos: **quem manda é o
+seu `lib/task_flow_web/user_auth.ex` gerado**. Abra esse arquivo e use os nomes que estiverem lá; ao
+longo do TaskFlow padronizamos `:ensure_authenticated` para o `on_mount` protetor.
+:::
+
+:::tip[Vindo de POO]
+Se você usou Spring Security, isto é o equivalente ao `SecurityContextHolder.getContext().getAuthentication()`
+— o "usuário corrente do request". A diferença é que aqui **não há estado global escondido numa
+thread-local**. O `current_user` é um dado **explícito**: ele entra na `conn` (ou no `socket`) por um
+plug/hook que você consegue apontar com o dedo, e flui por funções dali em diante. Quando você precisa
+saber "de onde vem esse usuário?", a resposta está num plug nomeado no router — não numa mágica de
+framework. É a mesma ideia do pattern matching que você viu no [módulo de fundamentos](/docs/fundamentos-elixir):
+o dado tem uma forma conhecida, e você o casa onde precisa.
+:::
+
+## 📖 Protegendo as rotas no router
+
+Agora a parte que prepara o terreno para os próximos capítulos. Abra `lib/task_flow_web/router.ex`.
+O gerador já injetou o `import TaskFlowWeb.UserAuth`, plugou o `fetch_current_user` no `:browser` e
+criou _scopes_ de exemplo. O pipeline do browser fica assim:
+
+```elixir
+# lib/task_flow_web/router.ex (trecho)
+import TaskFlowWeb.UserAuth
+
+pipeline :browser do
+  plug :accepts, ["html"]
+  plug :fetch_session
+  plug :fetch_live_flash
+  plug :put_root_layout, html: {TaskFlowWeb.Layouts, :root}
+  plug :protect_from_forgery
+  plug :put_secure_browser_headers
+  plug :fetch_current_user
+end
+```
+
+O `plug :fetch_current_user` na **última linha** é o que garante o `@current_user` em toda rota de
+browser. Se você o removesse, o `current_user` nunca seria carregado e qualquer rota protegida acharia
+que ninguém está logado — então não mexa nele.
+
+### O scope protegido das páginas e do board
+
+Para as páginas de projetos e o board LiveView (que construímos nos próximos capítulos), criamos um
+scope que **exige** login. No browser, a lista de projetos e o board são **LiveViews**, então ambos
+entram num `live_session` com o hook `:ensure_authenticated`. O `require_authenticated_user` no
+`pipe_through` ainda protege o **primeiro** request HTTP de cada rota:
+
+```elixir
+# lib/task_flow_web/router.ex
+scope "/", TaskFlowWeb do
+  pipe_through [:browser, :require_authenticated_user]
+
+  # Lista de projetos e board em tempo real (LiveView) — exigem login via on_mount
+  live_session :require_authenticated_user,
+    on_mount: [{TaskFlowWeb.UserAuth, :ensure_authenticated}] do
+    live "/projects", ProjectLive.Index, :index
+    live "/projects/:id/board", BoardLive, :show
+  end
+end
+```
+
+O `ProjectController` (com `index`, `show`, `create`) **não** entra aqui: ele serve só à API REST,
+no scope `/api` que vemos logo abaixo. No browser, quem responde por `/projects` é o
+`ProjectLive.Index` — exatamente como o capítulo de [interface LiveView](./interface-liveview) o
+constrói.
+
+Duas formas de exigir login, uma para cada mundo:
+
+- **No browser**, a proteção combina o plug e o hook: o `pipe_through [:browser, :require_authenticated_user]`
+  barra o primeiro request HTTP, e o `live_session` com `on_mount: [{TaskFlowWeb.UserAuth, :ensure_authenticated}]`
+  protege o LiveView a cada `mount`. O plug `require_authenticated_user` (gerado no `UserAuth`)
+  redireciona para `/users/log-in` se `conn.assigns.current_user` for `nil`.
+- **O hook `:ensure_authenticated`** roda no mount e dá `:halt` (redirecionando) se não houver
+  usuário. Isso protege a lista e o board **antes** de eles renderizarem qualquer coisa.
+
+### A API: autenticação por token Bearer
+
+A API REST e o GraphQL não usam sessão de navegador — usam um **token Bearer** no cabeçalho
+`Authorization`. Por isso o pipeline `:api` é separado e ganha um plug próprio, que vamos detalhar
+no capítulo da API. Por enquanto, deixe o esqueleto pronto no router:
+
+```elixir
+# lib/task_flow_web/router.ex
+pipeline :api do
+  plug :accepts, ["json"]
+  plug :fetch_api_user  # lê "Authorization: Bearer <token>" e popula current_user
+end
+
+scope "/api", TaskFlowWeb.Api, as: :api do
+  pipe_through :api
+
+  resources "/projects", ProjectController, only: [:index, :show, :create]
+  # /api/projects/:id/tasks virá no capítulo da API
+end
+```
+
+O `fetch_api_user` é um plug que vamos escrever no capítulo da API REST: ele lê o token do header,
+valida com o `Accounts` e popula `conn.assigns.current_user` — a **mesma** assign do mundo browser,
+por uma porta diferente. Assim, todo o domínio enxerga apenas "tem um `current_user` ou não", sem se
+importar se ele veio de uma sessão ou de um Bearer.
+
+Confira que as rotas estão como você espera:
+
+```bash
+mix phx.routes
+```
+
+## ⚠️ Armadilhas
+
+:::warning
+**Esquecer o `fetch_current_user` antes do `require_authenticated_user`.** O
+`require_authenticated_user` só funciona se o `current_user` já foi carregado na `conn`. Como o
+gerador pluga o `fetch_current_user` no fim do pipeline `:browser` e o scope protegido faz
+`pipe_through [:browser, :require_authenticated_user]`, a ordem fica correta. Se você criar um
+pipeline novo do zero, garanta que o `fetch_current_user` rode **antes** — senão todo mundo é tratado
+como deslogado e cai no redirect, mesmo logado.
+:::
+
+Outros tropeços frequentes:
+
+- **Proteger LiveView só com `pipe_through`.** O `require_authenticated_user` é um plug HTTP: ele
+  cobre o **primeiro** request do LiveView, mas não a vida do socket. Para LiveView, a proteção certa
+  é o `on_mount: [{TaskFlowWeb.UserAuth, :ensure_authenticated}]` dentro do `live_session`. Use os
+  dois mecanismos para os dois mundos.
+- **Misturar sessão e token na mesma rota.** Páginas de browser usam sessão; API usa Bearer. Não
+  pluge `fetch_current_user` (que lê a sessão) no pipeline `:api` esperando que ele leia o header —
+  são plugs diferentes. A API tem o seu `fetch_api_user`.
+- **Usar `/users/log_in` (com underline).** No Phoenix 1.8 a rota é `/users/log-in` (com hífen).
+  Links e testes que apontam para o caminho antigo dão 404. Confirme sempre no `mix phx.routes`.
+- **Confiar que o `current_user` nunca é `nil`.** Em rotas públicas (a home, por exemplo), ele pode
+  ser `nil`. Faça pattern matching ou um `if @current_user` antes de acessar campos — não assuma que
+  há sempre alguém logado fora dos scopes protegidos.
+
+## 🧩 Desafios
+
+Estenda o sistema de contas do TaskFlow — são extensões que apps reais quase sempre acabam querendo:
+
+**1. 🟢 Mostre quem está logado no layout.** No `root.html.heex` (ou no layout `app`), exiba o e-mail
+do `@current_user` e um link de **sair** quando houver alguém logado, e um link de **entrar** quando
+for `nil`. Dica: `<%= if @current_user do %>` ... `<% end %>` resolve o caso. É o primeiro lugar onde
+você consome o `current_user` na interface.
+
+**2. 🟡 Force a confirmação de e-mail para criar projetos.** Crie um hook de `on_mount` (ou um plug)
+que só deixe seguir se `current_user.confirmed_at` não for `nil`, redirecionando os não confirmados
+com um flash explicativo. Pense em onde ele entra: no `live_session` do board e no scope dos
+controllers de projeto.
+
+**3. 🔴 Login social com Ueberauth.** Adicione `{:ueberauth, "~> 0.10"}` e um _strategy_ (por exemplo,
+`ueberauth_google`) para permitir "Entrar com Google". O fluxo OAuth/OIDC e como casá-lo com o
+`Accounts` (criar o usuário no primeiro login, reaproveitar nos seguintes) é exatamente o tema
+aprofundado no [módulo de autenticação e OIDC](/docs/autenticacao-oidc) — vale revisitá-lo aqui.
+
+## 📎 Resumo
+
+- Geramos o sistema de contas inteiro com **`mix phx.gen.auth Accounts User users`**: contexto
+  `TaskFlow.Accounts`, schema `TaskFlow.Accounts.User`, plugs em `TaskFlowWeb.UserAuth`, LiveViews de
+  cadastro/login e a migration das tabelas `users` e `users_tokens`.
+- O schema `User` traz `email`, `hashed_password` (hash via bcrypt, nunca a senha pura) e
+  `confirmed_at`; a senha em texto vive num campo **virtual** só para validação.
+- O **`current_user`** chega por dois caminhos simétricos: o plug `fetch_current_user` coloca-o em
+  `conn.assigns.current_user` (controllers e API), e o hook `mount_current_user`/`ensure_authenticated`
+  coloca-o em `socket.assigns.current_user` (LiveViews).
+- Protegemos as rotas no **router**: `require_authenticated_user` para controllers, `live_session`
+  com `on_mount: [{TaskFlowWeb.UserAuth, :ensure_authenticated}]` para o board LiveView, e o gancho do
+  `fetch_api_user` (token Bearer) para a API.
+- A rota de login é **`/users/log-in`** (com hífen, padrão do Phoenix 1.8).
+- Com identidade resolvida, o terreno está pronto para o domínio: o próximo passo é dar ao `User` um
+  `has_many :projects` e modelar projetos, tarefas e comentários escopados por usuário.
+
+## ➡️ Próximos passos
+
+Agora temos **quem**: um usuário autenticado, disponível em todo lugar como `current_user`. Falta o
+**quê**: os projetos, tarefas e comentários que esse usuário manipula. No próximo capítulo modelamos
+o coração do TaskFlow — o contexto `Projects` com os schemas `Project`, `Task` e `Comment`, todos
+escopados pelo usuário dono. É onde o `belongs_to :user` que mencionamos vai ganhar vida.
+
+👉 [Domínio e contextos](./dominio-e-contextos)

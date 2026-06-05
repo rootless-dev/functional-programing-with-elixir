@@ -1,0 +1,109 @@
+---
+sidebar_position: 1
+title: "Phoenix — fundamentos"
+description: "Visão geral: Plug, endpoint, router, controllers, REST, contextos, views HEEx, componentes e forms."
+---
+
+# Phoenix — fundamentos
+
+Até aqui você aprendeu a linguagem Elixir e o coração do OTP — processos, supervisão,
+tolerância a falhas. Agora vamos colocar tudo isso para trabalhar na **web**. O
+**Phoenix** é o framework web do ecossistema Elixir, e a melhor notícia é que ele **não
+joga fora** nada do que você já viu: ele é, no fundo, uma aplicação OTP que recebe
+requisições HTTP. Cada conexão é tratada por um processo leve, com a mesma concorrência e
+resiliência que você estudou nos módulos anteriores.
+
+Este é um módulo de **abertura**: aqui você ganha o mapa do território. Cada item do
+roteiro vira uma lição própria, com código e exercícios.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Phoenix** e por que ele é construído sobre o **Plug** e o **OTP**.
+- A diferença entre servir uma **API REST** (respostas em JSON) e servir **páginas HTML**
+  (templates HEEx) — e como o Phoenix faz as duas coisas com a mesma base.
+- O caminho que uma requisição percorre: **endpoint → router → pipeline → controller →
+  resposta**.
+- Como organizar a lógica de negócio em **contextos**, separando-a da camada web.
+- Como montar telas com **views HEEx**, **function components** e **forms**.
+
+## 📖 O que é o Phoenix
+
+O Phoenix é uma camada que transforma requisições HTTP em chamadas a funções Elixir e
+devolve respostas — JSON, HTML ou qualquer outro formato. Ele cuida do roteamento, da
+montagem da resposta, da renderização de templates e de tudo o que cerca uma aplicação web
+moderna, sempre apoiado na máquina virtual do Erlang (a BEAM).
+
+A peça mais fundamental embaixo do Phoenix é o **Plug**: uma especificação simples de como
+transformar uma conexão. Cada etapa do processamento de uma requisição — autenticar,
+medir o tempo, parsear o corpo, renderizar — é um plug, e o Phoenix encadeia esses plugs
+em **pipelines**. Entender o Plug é entender como o Phoenix "respira".
+
+:::tip[Vindo de POO]
+Se você vem de **Spring** (Java) ou **Rails** (Ruby), o Phoenix vai parecer familiar no
+formato — há rotas, controllers e templates — mas com uma diferença de fundo. Em vez de um
+servidor com um pool de threads compartilhando estado, cada requisição roda em um
+**processo isolado e barato** da BEAM. Uma requisição que trava ou falha **não derruba**
+as outras. O Plug, por sua vez, é primo do conceito de _middleware_ que você já conhece de
+Express, Rails ou ASP.NET: uma função que recebe a conexão, faz algo e passa adiante.
+:::
+
+## 📖 Dois caminhos: API REST e páginas HTML
+
+Neste módulo cobrimos as **duas** formas mais comuns de usar o Phoenix:
+
+- **APIs REST**: o servidor recebe e devolve **JSON**, sem renderizar HTML. É o que você
+  usaria como back-end de um app mobile ou de um front-end SPA (React, Vue, Angular). Aqui
+  o controller termina devolvendo dados serializados.
+- **Páginas HTML com HEEx**: o servidor renderiza o **HTML** no próprio Phoenix usando
+  templates **HEEx** (HTML + Elixir embutido), com componentes reutilizáveis e formulários.
+  É o caminho clássico de aplicações renderizadas no servidor.
+
+:::tip[Vindo de POO]
+Se a sua referência é uma **SPA** com React no front e uma API no back, o caminho "API
+REST" é exatamente o seu mundo: o Phoenix vira o back-end JSON. Já o caminho "HTML com
+HEEx" se parece mais com as _views_ do Rails ou os templates do Spring MVC — o HTML nasce
+no servidor. Os dois convivem no mesmo projeto, e mais adiante o **LiveView** vai unir o
+melhor dos dois mundos.
+:::
+
+## 📖 Roteiro do módulo
+
+Vamos seguir do mais básico (como uma requisição entra) ao mais aplicado (montar telas e um
+mini-projeto). Cada link abaixo é uma lição:
+
+- **[Introdução ao Phoenix](./introducao-phoenix)** — o que o framework oferece, como criar
+  e rodar um projeto, e o panorama geral.
+- **[Plug e endpoint](./plug-e-endpoint)** — a especificação Plug, pipelines e o endpoint,
+  a porta de entrada de toda requisição.
+- **[Router e rotas](./router-e-rotas)** — como mapear caminhos para controllers, pipelines
+  por escopo e as rotas verificadas com o sigil `~p`.
+- **[Controllers e REST](./controllers-e-rest)** — actions, o `conn`, status HTTP e a
+  construção de uma API REST em JSON.
+- **[Contextos](./contextos)** — onde mora a lógica de negócio, separada da camada web, e
+  por que essa fronteira importa.
+- **[Views HEEx](./views-heex)** — renderização de HTML com templates HEEx e o sigil `~H`.
+- **[Components e forms](./components-e-forms)** — function components, os `core_components`
+  (`<.input>`, `<.button>`, `<.form>`) e formulários com `to_form/1`.
+- **[Internacionalização com Gettext](./gettext-i18n)** — traduzir mensagens (inclusive os erros
+  de changeset) com `gettext`, `ngettext`, arquivos `.po` e locale por requisição.
+- **[Upload de arquivos](./upload-de-arquivos)** — receber arquivos via formulário multipart com
+  `Plug.Upload`, validar tipo/tamanho, armazenar e servir com segurança.
+- **[Mini-projeto](./mini-projeto)** — juntamos tudo construindo uma aplicação completa, da
+  rota ao formulário.
+
+## 📎 Resumo
+
+- O **Phoenix** é o framework web do Elixir, construído sobre o **Plug** e rodando como uma
+  aplicação **OTP** — você aproveita concorrência e tolerância a falhas de graça.
+- O **Plug** é a unidade que processa uma conexão; pipelines encadeiam plugs para tratar
+  cada requisição.
+- Cobriremos **APIs REST** (JSON) e **páginas HTML** (HEEx), que convivem no mesmo projeto.
+- O fluxo geral é **endpoint → router → pipeline → controller → resposta**, com a lógica de
+  negócio isolada em **contextos**.
+
+## ➡️ Próximos passos
+
+Com o mapa em mãos, vamos começar pelo começo: criar um projeto Phoenix, entender sua
+estrutura e ver o framework de pé.
+
+👉 [Introdução ao Phoenix](./introducao-phoenix)

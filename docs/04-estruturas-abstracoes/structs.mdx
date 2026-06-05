@@ -1,0 +1,380 @@
+---
+sidebar_position: 4
+title: "Structs"
+description: "Dados de domínio nomeados e com forma garantida, construídos sobre maps."
+---
+
+# Structs
+
+Você já sabe usar **maps** para agrupar dados. O problema é que um map é "livre demais":
+nada impede de escrever `%{nome: "Ana", idde: 30}` (com `idade` digitado errado) e o
+Elixir aceita numa boa. Quando os dados representam uma **entidade do seu domínio** — um
+usuário, um pedido, uma conta — você quer algo com **nome** e com **forma garantida**. É
+para isso que existem as **structs**.
+
+## 🎯 O que você vai aprender
+
+- Como definir uma struct com `defstruct` dentro de um **módulo**.
+- Como **criar**, **acessar** e **atualizar** structs (a mesma sintaxe de map que você já
+  conhece).
+- Por que toda struct é, "por baixo", um **map** — e o que isso muda na prática.
+- Como exigir campos obrigatórios com `@enforce_keys`.
+- Como fazer **pattern matching** sobre structs para escrever funções de domínio.
+
+## 📖 Definindo uma struct com `defstruct`
+
+Uma struct **vive dentro de um módulo** e leva o nome dele. Você a declara com
+`defstruct`, listando os campos e seus valores padrão:
+
+```elixir
+defmodule Usuario do
+  defstruct nome: nil, idade: 0, ativo: true
+end
+```
+
+Esse módulo `Usuario` agora define uma struct com três campos: `nome`, `idade` e `ativo`.
+Cada campo tem um **valor padrão** (`nil`, `0` e `true`).
+
+Para criar uma struct, use `%NomeDoModulo{}` — repare que é quase igual a um map, só que
+com o nome do módulo na frente da chave de abertura:
+
+```elixir
+usuario = %Usuario{nome: "Ana"}
+# => %Usuario{nome: "Ana", idade: 0, ativo: true}
+```
+
+Os campos que você **não** informou assumem o valor padrão. Por isso `idade` virou `0` e
+`ativo` virou `true`, mesmo sem você citá-los.
+
+Se preferir não dar valores padrão, pode passar uma **lista de átomos** — todos os campos
+começam como `nil`:
+
+```elixir
+defmodule Produto do
+  defstruct [:nome, :preco]
+end
+
+# %Produto{nome: "Caneta"} => %Produto{nome: "Caneta", preco: nil}
+```
+
+## 📖 Acessar e atualizar: igual a um map
+
+Como struct é um map "decorado", o acesso e a atualização usam exatamente a sintaxe que
+você já viu com maps.
+
+**Acesso** por ponto:
+
+```elixir
+usuario = %Usuario{nome: "Ana", idade: 30}
+
+usuario.nome  # => "Ana"
+usuario.idade # => 30
+```
+
+**Atualização** com a sintaxe `%{estrutura | campo: novo_valor}` — lembrando que, por
+imutabilidade, isso **não muda** a struct original: devolve uma **nova**:
+
+```elixir
+usuario = %Usuario{nome: "Ana", idade: 30}
+
+mais_velha = %Usuario{usuario | idade: 31}
+
+mais_velha.idade # => 31
+usuario.idade    # => 30  (a original continua intacta)
+```
+
+:::note
+A sintaxe de atualização só permite mexer em campos **que já existem** na struct. Tentar
+atualizar um campo inexistente dá erro na hora — outra forma de o Elixir proteger a forma
+dos seus dados.
+:::
+
+:::tip[Vindo de POO]
+Pense numa struct como um **"objeto de dados" sem comportamento**: ela só guarda campos,
+como um `record`/`DTO`/`POJO` de Java. A grande diferença é onde mora o comportamento. Em
+POO, `usuario.depositar(50)` chamaria um **método de dentro** do objeto. Em Elixir, o
+comportamento vai em **funções de módulo** que recebem a struct como argumento:
+`Conta.depositar(conta, 50)`. Dados de um lado (a struct), comportamento de outro (as
+funções). Sempre separados.
+:::
+
+## 📖 Structs são maps por baixo
+
+Toda struct é, internamente, um map com uma chave especial e escondida: `__struct__`, que
+guarda o **nome do módulo**. É essa chave que diferencia um `%Usuario{}` de um map comum.
+
+```elixir
+usuario = %Usuario{nome: "Ana"}
+
+is_map(usuario)              # => true
+usuario.__struct__          # => Usuario
+Map.from_struct(usuario)    # => %{nome: "Ana", idade: 0, ativo: true}
+```
+
+Por serem maps, você pode usar funções do módulo `Map` sobre structs:
+
+```elixir
+Map.put(usuario, :idade, 5) # => %Usuario{nome: "Ana", idade: 5, ativo: true}
+Map.keys(usuario)           # => [:__struct__, :nome, :idade, :ativo]
+```
+
+Mas há uma diferença importante: **structs não implementam o protocolo `Enumerable`**.
+Maps comuns funcionam com `Enum` (`Enum.count`, `Enum.map`...); structs **não**, a menos
+que você implemente isso explicitamente. Faz sentido: um `%Usuario{}` é uma **entidade**,
+não uma "coleção de pares chave/valor" que você sai iterando.
+
+```elixir
+Enum.count(usuario)
+# ** (Protocol.UndefinedError) protocol Enumerable not implemented for Usuario (a struct)
+```
+
+## 📖 Campos obrigatórios com `@enforce_keys`
+
+Os valores padrão são convenientes, mas às vezes um campo **não pode** ficar de fora —
+criar um `%Usuario{}` sem `nome` não faz sentido. Use o atributo `@enforce_keys` para
+listar os campos obrigatórios:
+
+```elixir
+defmodule Usuario do
+  @enforce_keys [:nome]
+  defstruct nome: nil, idade: 0, ativo: true
+end
+```
+
+Agora, criar a struct **sem** informar `nome` gera um erro:
+
+```elixir
+%Usuario{idade: 10}
+# ** (ArgumentError) the following keys must also be given
+#    when building struct Usuario: [:nome]
+
+%Usuario{nome: "Ana"} # => OK, devolve a struct normalmente
+```
+
+:::note
+`@enforce_keys` só é checado **na criação** da struct. Ele não impede que o campo vire
+`nil` depois, nem valida o **tipo** do valor. Para validações mais ricas (formato de
+e-mail, idade positiva...) você escreve funções de domínio que recebem a struct.
+:::
+
+## 📖 Pattern matching em structs
+
+Tudo que você aprendeu sobre pattern matching vale para structs — e fica ainda mais
+expressivo, porque o **nome** da struct também participa do padrão. Isso é a base para
+escrever funções de domínio claras.
+
+```elixir
+defmodule Conta do
+  defstruct titular: nil, saldo: 0
+
+  # O padrão `%Conta{} = conta` garante que só aceitamos uma Conta de verdade,
+  # e ainda liga a variável `conta` ao valor inteiro.
+  def depositar(%Conta{} = conta, valor) do
+    %Conta{conta | saldo: conta.saldo + valor}
+  end
+end
+```
+
+Aqui o pattern matching faz dois trabalhos de uma vez: **verifica** que o argumento é
+mesmo uma `%Conta{}` (qualquer outra coisa nem entra na função) e **liga** `conta` ao
+valor para você usar no corpo. Em uso:
+
+```elixir
+conta = %Conta{titular: "Bia", saldo: 100}
+
+nova = Conta.depositar(conta, 50)
+
+nova.saldo  # => 150
+conta.saldo # => 100  (a original continua intacta)
+```
+
+Você também pode **desestruturar** campos direto no padrão, como faria com um map:
+
+```elixir
+%Usuario{nome: nome} = %Usuario{nome: "Ana", idade: 30}
+nome # => "Ana"
+```
+
+E pode usar o nome da struct para **ramificar** funções por tipo de entidade, com várias
+cláusulas (uma técnica que veremos a fundo na próxima lição):
+
+```elixir
+defmodule Mensagem do
+  def saudacao(%Usuario{nome: nome}), do: "Olá, #{nome}!"
+  def saudacao(%Produto{nome: nome}), do: "Produto: #{nome}"
+end
+```
+
+## 🧪 Experimente no IEx
+
+Crie um arquivo `usuario.exs` com o módulo abaixo e carregue-o no IEx com
+`iex usuario.exs` (uma struct precisa estar definida em um contexto **já compilado** para
+ser usada — por isso não dá para colar o `defmodule` e usá-lo na mesma linha do IEx):
+
+```elixir
+# usuario.exs
+defmodule Usuario do
+  @enforce_keys [:nome]
+  defstruct nome: nil, idade: 0, ativo: true
+end
+```
+
+Agora, no IEx, digite linha por linha observando cada resultado:
+
+```elixir
+# 1. Criar com valores padrão
+iex> u = %Usuario{nome: "Ana"}
+%Usuario{nome: "Ana", idade: 0, ativo: true}
+
+# 2. Acessar um campo
+iex> u.nome
+"Ana"
+
+# 3. Atualizar devolve uma struct NOVA
+iex> u2 = %Usuario{u | idade: 30}
+%Usuario{nome: "Ana", idade: 30, ativo: true}
+iex> u.idade
+0
+
+# 4. É um map por baixo
+iex> is_map(u)
+true
+iex> u.__struct__
+Usuario
+iex> Map.from_struct(u)
+%{nome: "Ana", idade: 0, ativo: true}
+
+# 5. Campo obrigatório faltando
+iex> %Usuario{idade: 10}
+** (ArgumentError) the following keys must also be given when building struct Usuario: [:nome]
+
+# 6. Pattern matching extrai o campo
+iex> %Usuario{nome: nome} = u
+%Usuario{nome: "Ana", idade: 0, ativo: true}
+iex> nome
+"Ana"
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+
+- **`** (ArgumentError) the following keys must also be given when building struct ...`** —
+  você esqueceu um campo listado em `@enforce_keys`. Informe-o ao criar a struct.
+- **`** (KeyError) key :xpto not found`** ao **atualizar** — a sintaxe `%Struct{s | ...}`
+  só aceita campos que existem na struct. Verifique se o nome do campo está certo e foi
+  declarado no `defstruct`.
+- **`** (Protocol.UndefinedError) protocol Enumerable not implemented ...`** — você tentou
+  usar `Enum` direto numa struct. Structs não são "iteráveis" por padrão; se precisa do
+  conteúdo como map, converta com `Map.from_struct/1` antes.
+- **Tentar definir e usar a struct no mesmo arquivo/contexto.** Em scripts e no IEx, a
+  struct precisa estar em um módulo **já compilado**. Coloque o `defmodule` em um arquivo
+  e carregue-o (`iex meu_arquivo.exs`), ou use módulos diferentes para definir e usar.
+- **Esperar que `@enforce_keys` valide tipos.** Ele só checa **presença** dos campos na
+  criação, não o tipo nem o valor. Validações de regra de negócio são responsabilidade das
+  suas funções.
+
+:::
+
+## ✏️ Exercícios
+
+Tente cada um **antes** de abrir a solução. Lembre de colocar os `defmodule` em um arquivo
+e carregá-lo com `iex arquivo.exs`.
+
+**1. 🟢** Defina um módulo `Livro` com uma struct de três campos: `titulo` (obrigatório,
+via `@enforce_keys`), `autor` (padrão `"Desconhecido"`) e `paginas` (padrão `0`). Crie
+`%Livro{titulo: "Elixir"}` e confirme que `autor` e `paginas` assumiram os padrões.
+
+**2. 🟡** Defina um módulo `Carrinho` com struct de campos `itens` (padrão `[]`) e `total`
+(padrão `0`). Escreva uma função `adicionar/2` que recebe um `%Carrinho{}` e um preço, e
+devolve um **novo** carrinho com o preço somado ao `total`. Use pattern matching
+(`%Carrinho{} = carrinho`) na cabeça da função.
+
+**3. 🔴** Defina um módulo `Temperatura` com struct de campos `valor` e `unidade`. Escreva
+uma função `descrever/1` com **duas cláusulas** que casem pelo campo `unidade`: para
+`:celsius`, devolva `"<valor> graus Celsius"`; para `:fahrenheit`, devolva
+`"<valor> graus Fahrenheit"`. Teste com `:celsius` e `:fahrenheit`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Livro do
+  @enforce_keys [:titulo]
+  defstruct titulo: nil, autor: "Desconhecido", paginas: 0
+end
+
+# No IEx:
+l = %Livro{titulo: "Elixir"}
+l.autor   # => "Desconhecido"
+l.paginas # => 0
+```
+
+**2.**
+
+```elixir
+defmodule Carrinho do
+  defstruct itens: [], total: 0
+
+  def adicionar(%Carrinho{} = carrinho, preco) do
+    %Carrinho{carrinho | total: carrinho.total + preco}
+  end
+end
+
+# No IEx:
+c = %Carrinho{}
+c = Carrinho.adicionar(c, 50)
+c = Carrinho.adicionar(c, 30)
+c.total # => 80
+```
+
+**3.**
+
+```elixir
+defmodule Temperatura do
+  defstruct [:valor, :unidade]
+
+  def descrever(%Temperatura{unidade: :celsius, valor: v}) do
+    "#{v} graus Celsius"
+  end
+
+  def descrever(%Temperatura{unidade: :fahrenheit, valor: v}) do
+    "#{v} graus Fahrenheit"
+  end
+end
+
+# No IEx:
+Temperatura.descrever(%Temperatura{valor: 25, unidade: :celsius})
+# => "25 graus Celsius"
+Temperatura.descrever(%Temperatura{valor: 80, unidade: :fahrenheit})
+# => "80 graus Fahrenheit"
+```
+
+Cada cláusula casa por um valor diferente de `unidade`, e o Elixir escolhe a primeira que
+corresponder — pattern matching direto na cabeça da função, sem nenhum `if`.
+
+</details>
+
+## 📌 Resumo
+
+- Uma **struct** é definida com `defstruct` **dentro de um módulo** e leva o nome dele;
+  você a cria com `%NomeDoModulo{}`.
+- Campos têm **valores padrão**; os que você não informa assumem o padrão na criação.
+- **Acesso** (`s.campo`) e **atualização** (`%S{s | campo: v}`) usam a mesma sintaxe de
+  map — e, por imutabilidade, a atualização devolve uma **struct nova**.
+- Toda struct é um **map por baixo** (tem a chave `__struct__`), aceita funções de `Map`,
+  mas **não** implementa `Enumerable` por padrão.
+- **`@enforce_keys`** torna campos obrigatórios na criação.
+- **Pattern matching** sobre `%Struct{}` verifica o tipo e extrai campos de uma vez — a
+  base para escrever funções de domínio. O **comportamento** mora nas funções do módulo, não
+  na struct.
+
+## ➡️ Próximos passos
+
+Você viu que casar pela forma de uma struct deixa funções de domínio muito mais claras. Na
+próxima lição vamos aprofundar essa ideia com guardas, casamento aninhado e outras técnicas
+que tornam o pattern matching uma ferramenta ainda mais poderosa.
+
+👉 [Pattern matching avançado](./pattern-matching-avancado)

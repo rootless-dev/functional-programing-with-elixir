@@ -1,0 +1,324 @@
+---
+sidebar_position: 2
+title: "Listas e tuplas"
+description: "Duas estruturas, dois propósitos: listas ligadas vs tuplas de tamanho fixo e quando usar cada."
+---
+
+# Listas e tuplas
+
+À primeira vista, listas e tuplas parecem a mesma coisa: "coleções de valores entre
+colchetes ou chaves". Mas por baixo são estruturas **bem diferentes**, com custos
+diferentes. Entender essa diferença é o que separa um código Elixir idiomático de um código
+que vem de POO e "luta" contra a linguagem.
+
+## 🎯 O que você vai aprender
+
+- Como uma **lista** é, de verdade, uma **lista ligada** — e o que isso significa para o
+  custo de cada operação.
+- Por que **adicionar no início** (_prepend_) é barato e **acessar por índice** é caro.
+- Como uma **tupla** guarda elementos de tamanho fixo com **acesso por índice O(1)**.
+- As funções do dia a dia: `hd`, `tl`, `length`, `++`, `--`, `elem`, `put_elem`,
+  `tuple_size` e o módulo `List`.
+- **Quando** escolher cada estrutura.
+
+## 📖 Uma lista é uma lista ligada
+
+Em Elixir, `[1, 2, 3]` **não** é um array contíguo na memória. É uma **lista ligada**: uma
+corrente de "células", onde cada célula guarda **um valor** (a _cabeça_) e **um ponteiro
+para o resto** (a _cauda_). A lista `[1, 2, 3]` é, na verdade:
+
+```elixir
+[1 | [2 | [3 | []]]]
+# "1 ligado a (2 ligado a (3 ligado a uma lista vazia))"
+# [1, 2, 3] é só uma forma bonita de escrever isso.
+```
+
+Essa estrutura explica **todos** os custos das listas. Para chegar ao terceiro elemento, o
+Elixir precisa seguir os ponteiros: cabeça, depois cauda, depois cauda de novo. Não existe
+"pular direto para o índice 2".
+
+### O que é barato e o que é caro
+
+| Operação                          | Custo  | Por quê                                          |
+|-----------------------------------|--------|--------------------------------------------------|
+| Adicionar no **início** (`[x \| lista]`) | O(1)   | Cria uma célula nova que aponta para a lista atual |
+| Pegar a **cabeça** (`hd`)         | O(1)   | É só o primeiro elemento                         |
+| Pegar a **cauda** (`tl`)          | O(1)   | É só o ponteiro para o resto                     |
+| Acessar o **n-ésimo** elemento    | O(n)   | Precisa percorrer até lá                         |
+| Descobrir o **tamanho** (`length`)| O(n)   | Precisa percorrer a lista inteira contando       |
+| Concatenar (`lista1 ++ lista2`)   | O(n)   | n = tamanho da lista da **esquerda**             |
+
+Repare: adicionar no **início** é barato; quase tudo que envolve "ir até o final" ou "andar
+pela lista" custa O(n).
+
+```elixir
+lista = [2, 3, 4]
+nova = [1 | lista]   # prepend: barato, O(1)
+nova  # => [1, 2, 3, 4]
+# `lista` continua intacta — imutabilidade. A célula nova só aponta para ela.
+```
+
+:::tip[Vindo de POO]
+Você está acostumado com `ArrayList` (Java) ou `List<T>` (C#), que por baixo são **arrays**:
+acesso por índice é O(1) e adicionar no fim é barato. A lista do Elixir é o **oposto**:
+adicionar no **início** é o barato, e acesso por índice é O(n). Por isso, escrever
+`Enum.at(lista, i)` dentro de um laço — o reflexo natural de quem vem de POO — é quase
+sempre o jeito **errado** em Elixir. Quando bater a vontade de "andar pela lista por índice",
+o caminho idiomático é **recursão** sobre cabeça/cauda ou as funções de `Enum`, que você verá
+em breve.
+:::
+
+## 📖 As funções essenciais de listas
+
+```elixir
+hd([1, 2, 3])      # => 1        cabeça (head)
+tl([1, 2, 3])      # => [2, 3]   cauda (tail)
+length([:a, :b, :c, :d])  # => 4  (percorre a lista para contar)
+```
+
+O operador `++` **concatena** duas listas, e o `--` **remove** os elementos da direita que
+aparecem na esquerda (a primeira ocorrência de cada um):
+
+```elixir
+[1, 2] ++ [3, 4]        # => [1, 2, 3, 4]
+[1, 2, 3, 2, 1] -- [2, 1]  # => [3, 2, 1]
+# Remove o primeiro 2 e o primeiro 1 que encontrar.
+```
+
+## 📖 Uma tupla tem tamanho fixo e índice O(1)
+
+A **tupla** `{1, 2, 3}` é o oposto da lista: os elementos ficam **lado a lado** na memória.
+Isso dá **acesso por índice em O(1)** e permite saber o tamanho instantaneamente — mas o
+preço é que a tupla é **de tamanho fixo**: "mudar" uma tupla cria uma cópia inteira.
+
+```elixir
+ponto = {10, 20, 30}
+
+elem(ponto, 0)        # => 10   acesso por índice, O(1)
+tuple_size(ponto)     # => 3    instantâneo
+put_elem(ponto, 1, 99)  # => {10, 99, 30}  cria uma tupla NOVA
+```
+
+Por causa disso, tuplas **não** são feitas para guardar coleções que crescem. O uso clássico
+é **agrupar um número fixo e conhecido de valores relacionados** — em especial o padrão de
+retorno que você já viu:
+
+```elixir
+{:ok, "conteúdo do arquivo"}
+{:error, :enoent}
+```
+
+Aqui a tupla diz "duas posições: um rótulo e um valor". Isso casa lindamente com pattern
+matching: `{:ok, conteudo} = ...`.
+
+:::tip[Vindo de POO]
+Pense na tupla como um **struct anônimo e pequeno**, ou um `Tuple<A, B>` de tamanho fixo —
+não como um array que você vai ir enchendo. Se você se pegar querendo um `for` que percorre
+uma tupla por índice e a faz crescer, pare: o dado provavelmente deveria ser uma **lista**
+(coleção que cresce) ou um **map/struct** (campos nomeados). Tupla é para "este conjunto de
+N coisas que sempre andam juntas".
+:::
+
+## 📖 O módulo `List`
+
+Para tarefas comuns com listas, o módulo `List` já traz funções prontas:
+
+```elixir
+List.first([10, 20, 30])     # => 10
+List.last([10, 20, 30])      # => 30
+List.flatten([1, [2, [3, 4]]])  # => [1, 2, 3, 4]
+List.duplicate(:ok, 3)       # => [:ok, :ok, :ok]
+List.delete([1, 2, 3, 2], 2) # => [1, 3, 2]  (remove a 1ª ocorrência)
+List.insert_at([1, 2, 3], 1, 99)  # => [1, 99, 2, 3]
+```
+
+E para converter entre as duas estruturas:
+
+```elixir
+List.to_tuple([1, 2, 3])   # => {1, 2, 3}
+Tuple.to_list({1, 2, 3})   # => [1, 2, 3]
+```
+
+## 📖 Então, qual eu uso?
+
+Uma regra mental simples:
+
+- **Lista** quando a coleção **cresce, diminui ou tem tamanho variável**, e você vai
+  **percorrê-la** (mapear, filtrar, somar). É a estrutura de coleção padrão do Elixir.
+- **Tupla** quando você tem um **número fixo e pequeno de valores relacionados**, conhecido
+  na hora de escrever o código — como `{:ok, valor}`, um par `{latitude, longitude}` ou
+  uma data `{2026, 6, 4}`.
+
+Se a pergunta for "quantos elementos isso vai ter?" e a resposta for "depende", é **lista**.
+Se for "sempre exatamente N", é **tupla**.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite, linha por linha, observando cada resultado:
+
+```elixir
+# 1. Prepend é barato; a lista original não muda
+iex> lista = [2, 3, 4]
+[2, 3, 4]
+iex> nova = [1 | lista]
+[1, 2, 3, 4]
+iex> lista
+[2, 3, 4]
+
+# 2. Cabeça e cauda
+iex> hd([1, 2, 3])
+1
+iex> tl([1, 2, 3])
+[2, 3]
+
+# 3. Concatenar e remover
+iex> [1, 2] ++ [3, 4]
+[1, 2, 3, 4]
+iex> [1, 2, 3, 2, 1] -- [2, 1]
+[3, 2, 1]
+
+# 4. Tupla: índice O(1) e tamanho
+iex> ponto = {10, 20, 30}
+{10, 20, 30}
+iex> elem(ponto, 1)
+20
+iex> tuple_size(ponto)
+3
+
+# 5. "Mudar" uma tupla cria uma nova
+iex> put_elem(ponto, 0, 99)
+{99, 20, 30}
+iex> ponto
+{10, 20, 30}
+
+# 6. hd numa lista vazia explode (veja o erro de propósito)
+iex> hd([])
+** (ArgumentError) errors were found at the given arguments:
+
+  * 1st argument: not a nonempty list
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Tratar lista como array indexado.** Usar `Enum.at(lista, i)` ou `elem`/índices dentro de
+  um laço é O(n) **por acesso** — um loop assim vira O(n²). Em Elixir, percorra com recursão
+  sobre `[cabeca | cauda]` ou com `Enum`, não por índice.
+- **Acumular com `++` dentro de um loop.** `acc = acc ++ [x]` copia a lista `acc` **inteira**
+  a cada passo (O(n) cada vez → O(n²) no total). O idioma é fazer **prepend** (`acc = [x |
+  acc]`), que é O(1), e dar um `Enum.reverse/1` no final se a ordem importar.
+- **`hd([])` ou `tl([])`.** Lista vazia não tem cabeça nem cauda: ambos levantam
+  `ArgumentError`. Trate o caso da lista vazia (com pattern matching, por exemplo) antes.
+- **`elem(tupla, i)` fora do tamanho.** Índice inválido em uma tupla também levanta
+  `ArgumentError`. Tuplas têm tamanho fixo: respeite-o.
+- **Querer "adicionar um campo" a uma tupla.** Tupla é de tamanho fixo. Se a forma do dado
+  muda, provavelmente você queria um **map** ou uma **struct**, não uma tupla.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Dada `lista = [2, 3, 4]`, crie uma nova lista chamada `com_zero` adicionando o
+número `1` **no início** (use `[... | ...]`, não `++`). Confirme que `lista` continua
+`[2, 3, 4]`.
+
+**2. 🟢** Dada a tupla `coord = {-23, -46}`, use `elem` para ligar `lat` ao primeiro valor e
+`lng` ao segundo. Depois descubra o tamanho da tupla com `tuple_size`.
+
+**3. 🟡** Sem rodar, **preveja** o resultado de `[1, 2, 3, 4] -- [4, 2]` e o de
+`["a", "a", "b"] -- ["a"]`. Depois confira no IEx e explique, em uma frase, o que o `--` faz.
+
+**4. 🟡** Você tem `tupla = {:ok, 100}`. Produza uma **nova** tupla `{:ok, 200}` usando
+`put_elem` (sem digitar a tupla inteira de novo). Confirme que a `tupla` original não mudou.
+
+**5. 🔴** Explique, em uma ou duas frases, por que o código abaixo é ineficiente e
+reescreva-o usando **prepend + reverse** para ficar O(n) em vez de O(n²). (Não precisa
+conhecer recursão ainda — só raciocine sobre o custo de cada `++`.)
+
+```elixir
+# Versão ineficiente: junta os números 1..3 numa lista, em ordem.
+acc = []
+acc = acc ++ [1]
+acc = acc ++ [2]
+acc = acc ++ [3]
+acc  # => [1, 2, 3]
+```
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+lista = [2, 3, 4]
+com_zero = [1 | lista]
+com_zero  # => [1, 2, 3, 4]
+lista     # => [2, 3, 4]  (intacta — imutabilidade)
+```
+
+**2.**
+
+```elixir
+coord = {-23, -46}
+lat = elem(coord, 0)   # => -23
+lng = elem(coord, 1)   # => -46
+tuple_size(coord)      # => 2
+```
+
+(Mais idiomático ainda seria desestruturar com pattern matching: `{lat, lng} = coord`.)
+
+**3.**
+
+```elixir
+[1, 2, 3, 4] -- [4, 2]    # => [1, 3]
+["a", "a", "b"] -- ["a"]  # => ["a", "b"]
+```
+
+O `--` remove, da lista da esquerda, a **primeira ocorrência** de cada elemento listado à
+direita. Como há um só `"a"` à direita, apenas o primeiro `"a"` é removido.
+
+**4.**
+
+```elixir
+tupla = {:ok, 100}
+nova = put_elem(tupla, 1, 200)
+nova   # => {:ok, 200}
+tupla  # => {:ok, 100}  (não mudou — `put_elem` cria uma tupla nova)
+```
+
+**5.**
+
+A versão original é O(n²) porque **cada `++` copia a lista `acc` inteira** antes de anexar o
+elemento no fim; quanto maior `acc`, mais cara fica cada concatenação. O `[x | acc]`
+(_prepend_) é O(1), então fazemos prepend e invertemos no final:
+
+```elixir
+acc = []
+acc = [1 | acc]   # [1]
+acc = [2 | acc]   # [2, 1]
+acc = [3 | acc]   # [3, 2, 1]
+acc = Enum.reverse(acc)
+acc  # => [1, 2, 3]
+```
+
+</details>
+
+## 📌 Resumo
+
+- **Lista = lista ligada** (`[cabeca | cauda]`): _prepend_, `hd` e `tl` são **O(1)**; acesso
+  por índice, `length` e `++` percorrem a lista (**O(n)**).
+- **Tupla = tamanho fixo, lado a lado na memória**: `elem` e `tuple_size` são **O(1)**, mas
+  "alterar" (`put_elem`) cria uma cópia. Ideal para `{:ok, valor}` e grupos fixos de valores.
+- **Imutabilidade**: nenhuma operação muda a estrutura original — sempre nasce um valor novo.
+- **Não** trate lista como array indexado, nem acumule com `++` em loop: use **prepend** (e
+  `Enum.reverse` se a ordem importar).
+- Regra de bolso: tamanho **variável** → lista; número **fixo** de valores relacionados →
+  tupla.
+
+## ➡️ Próximos passos
+
+Listas e tuplas guardam valores **por posição**. Na próxima lição vamos guardar valores
+**por chave**, com as duas estruturas associativas do Elixir.
+
+👉 [Maps e keyword lists](./maps-e-keyword)

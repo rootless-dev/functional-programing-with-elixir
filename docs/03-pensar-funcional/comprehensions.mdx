@@ -1,0 +1,353 @@
+---
+sidebar_position: 9
+title: "Comprehensions (for)"
+description: "A construcao for do Elixir: geradores, filtros, multiplos geradores e :into."
+---
+
+# Comprehensions (for)
+
+Se você vem de C, Java ou JavaScript, a palavra `for` vai acionar um reflexo: "ah, um laço
+que repete um bloco e mexe numa variável contadora". **Esqueça isso aqui.** O `for` do
+Elixir não é um laço imperativo — ele é uma **expressão** que percorre coleções, filtra,
+combina e **devolve uma nova coleção**. Pense menos em "repetir comandos" e mais em
+"descrever a coleção que eu quero produzir".
+
+## 🎯 O que você vai aprender
+
+- O que é uma **comprehension** e por que o `for` daqui **retorna** um valor (não é um loop).
+- Como usar **geradores** (`x <- colecao`) para percorrer dados.
+- Como adicionar **filtros** (condições) para manter só o que interessa.
+- Como combinar **múltiplos geradores** para produzir um **produto cartesiano**.
+- Como o **pattern matching no gerador** descarta silenciosamente o que não casa.
+- Como mudar o formato do resultado com a opção **`:into`** (um map, uma string, um `MapSet`...).
+- Como remover repetidos do resultado com a opção **`:uniq`**.
+- Quando o `for` fica mais legível que uma sequência de funções do `Enum`.
+
+## 📖 O `for` é uma expressão que constrói uma coleção
+
+A forma mínima de uma comprehension tem um **gerador** e um corpo (`do:`). O gerador
+`x <- [1, 2, 3, 4]` lê "para cada `x` em `[1, 2, 3, 4]`", e o corpo diz o que fazer com cada
+`x`. O resultado é uma **lista nova** com cada valor calculado:
+
+```elixir
+for x <- [1, 2, 3, 4], do: x * x
+# => [1, 4, 9, 16]
+```
+
+Repare no detalhe que muda tudo: a expressão **tem um valor de retorno**. Você pode guardá-lo
+numa variável, passar adiante no pipe, devolver de uma função. Em C ou Java, um `for` não
+"vale" nada — ele só executa comandos por efeito colateral. Aqui, o `for` **é** o resultado.
+
+```elixir
+quadrados = for x <- 1..5, do: x * x
+quadrados # => [1, 4, 9, 16, 25]
+```
+
+:::tip[Vindo de POO]
+O `for` que você conhece de C/Java/JavaScript é um **comando**: ele controla um contador e
+roda um bloco que normalmente **muta** um acumulador externo (`total += ...`,
+`lista.add(...)`). O `for` do Elixir é uma **expressão**: nada é mutado, nada é "adicionado
+no lugar". Ele **calcula e devolve** uma coleção inteira de uma vez. Não procure a variável
+contadora nem o `i++` — eles não existem.
+:::
+
+## 📖 Filtros: mantenha só o que passa na condição
+
+Depois do gerador, você pode colocar uma ou mais **condições**. Cada elemento só entra no
+resultado se **todas** as condições derem `true`:
+
+```elixir
+for x <- 1..5, rem(x, 2) == 0, do: x
+# => [2, 4]
+# O filtro `rem(x, 2) == 0` mantém apenas os pares.
+```
+
+Você pode encadear quantos filtros quiser, separados por vírgula:
+
+```elixir
+for x <- 1..20, rem(x, 2) == 0, rem(x, 3) == 0, do: x
+# => [6, 12, 18]
+# Mantém só os múltiplos de 2 E de 3.
+```
+
+Compare com a versão usando `Enum`. Para um caso simples (filtrar **e** transformar), as
+duas formas são parecidas:
+
+```elixir
+# Com Enum: dois passos explícitos
+1..5
+|> Enum.filter(fn x -> rem(x, 2) == 0 end)
+|> Enum.map(fn x -> x * x end)
+# => [4, 16]
+
+# Com for: filtro e transformação na mesma linha
+for x <- 1..5, rem(x, 2) == 0, do: x * x
+# => [4, 16]
+```
+
+Quando há **filtro + transformação** juntos, o `for` costuma ler de forma mais direta. Quando
+você só transforma (sem filtrar), um `Enum.map` simples é mais idiomático — voltaremos a isso
+nos erros comuns.
+
+## 📖 Múltiplos geradores: o produto cartesiano
+
+Aqui o `for` mostra seu superpoder. Coloque **dois geradores** e o Elixir combina **cada**
+valor do primeiro com **cada** valor do segundo — um produto cartesiano:
+
+```elixir
+for x <- [1, 2], y <- [:a, :b], do: {x, y}
+# => [{1, :a}, {1, :b}, {2, :a}, {2, :b}]
+```
+
+Leia da esquerda para a direita como laços aninhados: "para cada `x`, e para cada `y`, produza
+`{x, y}`". O gerador da **direita** é o que "gira mais rápido" (o de dentro).
+
+Um exemplo concreto: uma tabuada só com os produtos onde `x <= y` (para não repetir
+`2 * 3` e `3 * 2`). Note como o filtro pode usar variáveis de **vários** geradores:
+
+```elixir
+for x <- 1..3, y <- 1..3, x <= y, do: {x, y, x * y}
+# => [{1, 1, 1}, {1, 2, 2}, {1, 3, 3}, {2, 2, 4}, {2, 3, 6}, {3, 3, 9}]
+```
+
+Fazer o mesmo com `Enum` exigiria `Enum.flat_map` aninhado com um `Enum.filter` dentro —
+bem menos legível. **Este é o caso onde o `for` claramente ganha.**
+
+## 📖 Pattern matching no gerador: filtra o que não casa
+
+Lembra que `<-` faz pattern matching? No gerador, isso ganha um comportamento especial e
+muito útil: **se um elemento não casa com o padrão, ele é simplesmente descartado** — sem
+erro, sem `MatchError`. O gerador "pula" o que não se encaixa.
+
+Imagine uma lista de resultados no estilo `{:ok, valor}` / `{:error, motivo}` e você só quer
+os valores que deram certo:
+
+```elixir
+entradas = [ok: 1, ok: 2, error: 3, ok: 4]
+# (lembre: `[ok: 1, ...]` é açúcar para `[{:ok, 1}, ...]`)
+
+for {:ok, v} <- entradas, do: v
+# => [1, 2, 4]
+# A tupla {:error, 3} não casa com {:ok, v} e é ignorada.
+```
+
+Isso é diferente de um match comum, onde `{:ok, v} = {:error, 3}` explodiria. No gerador, não
+casar significa **"esse elemento não me interessa"**. É um filtro embutido pela **forma** do
+dado.
+
+Você também pode combinar isso com filtros normais. Pegue só os nomes das frutas em estoque:
+
+```elixir
+frutas = [{"maçã", 3}, {"pera", 0}, {"uva", 5}]
+
+for {nome, qtd} <- frutas, qtd > 0, do: nome
+# => ["maçã", "uva"]
+# O padrão {nome, qtd} desestrutura cada tupla;
+# o filtro qtd > 0 descarta a pera (estoque zero).
+```
+
+## 📖 A opção `:into`: mudando o formato do resultado
+
+Por padrão, o `for` devolve uma **lista**. Mas e se você quer um **map** ou uma **string**?
+É para isso que serve a opção `:into`: você diz "despeje os resultados **dentro de** tal
+coleção".
+
+Para construir um **map**, o corpo deve produzir pares `{chave, valor}` e você passa
+`into: %{}`:
+
+```elixir
+for x <- 1..3, into: %{}, do: {x, x * x}
+# => %{1 => 1, 2 => 4, 3 => 9}
+# Cada {x, x * x} vira um par chave => valor no map.
+```
+
+Para construir uma **string**, o corpo deve produzir strings e você passa `into: ""`:
+
+```elixir
+for c <- ["a", "b", "c"], into: "", do: String.upcase(c)
+# => "ABC"
+# Cada pedaço é concatenado na string que começou vazia.
+```
+
+O `into:` aceita qualquer coleção que saiba "receber" elementos (qualquer coisa que implemente
+o protocolo `Collectable`) — listas, maps, strings e o `MapSet` (um **conjunto**: uma coleção
+sem elementos repetidos, que você verá em detalhe no próximo módulo). Despejar num `MapSet`
+remove duplicatas automaticamente:
+
+```elixir
+for x <- [1, 2, 2, 3, 3, 3], into: MapSet.new(), do: x
+# => MapSet.new([1, 2, 3])
+# o conjunto guarda cada valor uma única vez
+```
+
+O ponto mental: **o gerador decide o que entra; o `into:` decide o formato que sai.**
+
+## 📖 A opção `:uniq`: descarte repetidos no resultado
+
+Se você só quer **eliminar duplicatas** (sem trocar de coleção), há um atalho mais direto que
+o `MapSet`: a opção `uniq: true`. Ela faz o `for` ignorar valores que já apareceram no
+resultado, mantendo a **lista** como saída:
+
+```elixir
+for x <- [1, 2, 2, 3, 3, 3], uniq: true, do: x
+# => [1, 2, 3]
+
+# uniq combina com filtros e transformação normalmente:
+for x <- [1, 2, 3, 4, 5, 6], uniq: true, do: rem(x, 3)
+# => [1, 2, 0]
+# rem produz 1, 2, 0, 1, 2, 0 — uniq mantém só a primeira ocorrência de cada
+```
+
+Use `uniq: true` quando quiser uma **lista sem repetições**; use `into: MapSet.new()` quando
+quiser de fato um **conjunto** como estrutura final.
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite linha por linha, observando cada retorno:
+
+```elixir
+# 1. for básico: devolve uma lista
+iex> for x <- [1, 2, 3], do: x * 10
+[10, 20, 30]
+
+# 2. com filtro: só os pares
+iex> for x <- 1..6, rem(x, 2) == 0, do: x
+[2, 4, 6]
+
+# 3. dois geradores: produto cartesiano
+iex> for x <- [1, 2, 3], y <- [10, 20], do: x + y
+[11, 21, 12, 22, 13, 23]
+
+# 4. pattern matching no gerador descarta o que não casa
+iex> for {:ok, v} <- [ok: 1, error: 2, ok: 3], do: v
+[1, 3]
+
+# 5. into: %{} para montar um map
+iex> for x <- 1..3, into: %{}, do: {x, x * x}
+%{1 => 1, 2 => 4, 3 => 9}
+
+# 6. into: "" para montar uma string
+iex> for n <- ["Ana", "Bia", "Caio"], into: "", do: String.first(n)
+"ABC"
+
+# 7. o for É uma expressão: dá para guardar o resultado
+iex> dobros = for x <- [5, 10, 15], do: x * 2
+[10, 20, 30]
+iex> dobros
+[10, 20, 30]
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Achar que o `for` "roda" algo e pronto.** Ele **devolve** uma coleção. Se você escreve
+  `for x <- lista, do: IO.puts(x)` só pelo efeito de imprimir, saiba que o `for` ainda
+  monta uma lista de retorno (de `:ok`s) que você está jogando fora. Para puro efeito
+  colateral, prefira `Enum.each/2`.
+- **Esperar uma string ou map sem `:into`.** Sem a opção `:into`, o resultado é **sempre uma
+  lista**. `for c <- ["a", "b"], do: c` devolve `["a", "b"]`, não `"ab"`. Para a string, use
+  `into: ""`.
+- **Usar `for` onde um `Enum.map` bastaria.** Se você só transforma cada elemento, sem filtro
+  e sem múltiplos geradores, `Enum.map(lista, fun)` é mais direto e idiomático. Reserve o
+  `for` para quando ele agrega clareza: filtros, vários geradores ou `:into`.
+- **Confundir filtro com pattern matching no gerador.** Um padrão que não casa **descarta**
+  o elemento (sem erro). Já uma condição que dá `false` também descarta. São dois jeitos de
+  filtrar; saiba qual você está usando.
+- **Pôr `label:` direto num `for` dentro de `IO.inspect`.** `IO.inspect(for ..., do: ..., label: "x")` faz o Elixir achar que `label:` é uma opção do `for`. Envolva o `for` em
+  parênteses: `IO.inspect((for ..., do: ...), label: "x")`.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Use um `for` para gerar a lista dos **cubos** de 1 a 5, ou seja
+`[1, 8, 27, 64, 125]`.
+
+**2. 🟢** A partir de `1..15`, use um `for` com filtro para devolver apenas os **múltiplos de
+3**.
+
+**3. 🟡** Dada a lista `frutas = [{"maçã", 3}, {"pera", 0}, {"uva", 5}, {"kiwi", 0}]`, use um
+`for` com pattern matching no gerador **e** um filtro para devolver os **nomes** das frutas
+com estoque maior que zero.
+
+**4. 🟡** Use `into: %{}` para construir, a partir de `["elixir", "erlang", "beam"]`, um map
+que associa cada palavra ao seu **tamanho**, como
+`%{"beam" => 4, "elixir" => 6, "erlang" => 6}`.
+
+**5. 🔴** Use dois geradores e um filtro para listar todos os pares `{x, y}` com `x` e `y`
+entre 1 e 6 cuja **soma seja par**. Em seguida, explique em uma frase por que o `for` é mais
+legível aqui do que uma combinação de funções do `Enum`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+for x <- 1..5, do: x * x * x
+# => [1, 8, 27, 64, 125]
+```
+
+**2.**
+
+```elixir
+for x <- 1..15, rem(x, 3) == 0, do: x
+# => [3, 6, 9, 12, 15]
+```
+
+**3.**
+
+```elixir
+frutas = [{"maçã", 3}, {"pera", 0}, {"uva", 5}, {"kiwi", 0}]
+
+for {nome, qtd} <- frutas, qtd > 0, do: nome
+# => ["maçã", "uva"]
+# O padrão {nome, qtd} desestrutura cada tupla; o filtro qtd > 0 remove as zeradas.
+```
+
+**4.**
+
+```elixir
+for p <- ["elixir", "erlang", "beam"], into: %{}, do: {p, String.length(p)}
+# => %{"beam" => 4, "elixir" => 6, "erlang" => 6}
+```
+
+**5.**
+
+```elixir
+for x <- 1..6, y <- 1..6, rem(x + y, 2) == 0, do: {x, y}
+# => [{1, 1}, {1, 3}, {1, 5}, {2, 2}, {2, 4}, {2, 6},
+#     {3, 1}, {3, 3}, {3, 5}, {4, 2}, {4, 4}, {4, 6},
+#     {5, 1}, {5, 3}, {5, 5}, {6, 2}, {6, 4}, {6, 6}]
+```
+
+O `for` é mais legível porque expressa o produto cartesiano (`x` × `y`) e o filtro
+diretamente, em uma única linha. Com `Enum`, seria preciso aninhar um `Enum.flat_map`
+(para combinar cada `x` com todos os `y`) com um `Enum.filter` dentro — bem mais verboso e
+indireto.
+
+</details>
+
+## 📌 Resumo
+
+- O `for` do Elixir é uma **comprehension**: uma **expressão** que **retorna** uma coleção,
+  **não** um laço imperativo. Não há contador nem mutação.
+- Um **gerador** `x <- colecao` percorre os elementos; o corpo (`do:`) calcula cada item do
+  resultado.
+- **Filtros** (condições após o gerador) mantêm só os elementos que dão `true`.
+- **Múltiplos geradores** produzem o **produto cartesiano** — é onde o `for` mais ganha do
+  `Enum` em legibilidade.
+- **Pattern matching no gerador** (`<-`) **descarta** silenciosamente o que não casa: um
+  filtro pela forma do dado.
+- **`:into`** muda o formato do retorno (`into: %{}` para um map, `into: ""` para uma string,
+  `into: MapSet.new()` para um conjunto); sem ele, o resultado é sempre uma lista.
+- **`:uniq`** (`uniq: true`) descarta valores repetidos do resultado, mantendo a saída como lista.
+
+## ➡️ Próximos passos
+
+Agora que você sabe construir e transformar coleções de forma declarativa, vamos aprender a
+**encaixar funções umas nas outras** — pegando a saída de uma como entrada da próxima — para
+montar pipelines de transformação claros e reutilizáveis.
+
+👉 [Composição de funções](./composicao)

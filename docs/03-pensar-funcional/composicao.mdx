@@ -1,0 +1,375 @@
+---
+sidebar_position: 10
+title: "Composição de funções"
+description: "Montar comportamentos combinando funções pequenas: a essência do design funcional."
+---
+
+# Composição de funções
+
+No funcional, a gente quase nunca escreve uma função enorme que faz tudo. A gente escreve
+funções **pequenas** que fazem **uma coisa bem** e depois as **combina** para formar
+comportamentos maiores. Essa arte de combinar é a **composição** — e é o coração do design
+funcional.
+
+## 🎯 O que você vai aprender
+
+- O que significa **compor** funções e por que isso substitui muita "arquitetura".
+- Como criar funções rápidas com o **operador de captura** `&`.
+- Como **capturar funções nomeadas** com `&Modulo.funcao/1`.
+- A **composição clássica** `f(g(x))` (uma função `compor/2`) e por que Elixir não tem um
+  operador de composição embutido.
+- Como o **pipe** (`|>`) é a forma prática de compor no dia a dia.
+- A ideia de **pipelines reutilizáveis** e de **funções que retornam funções**.
+
+## 📖 Compor é encaixar peças
+
+Composição é, no fundo, uma ideia simples: **a saída de uma função vira a entrada de
+outra**. Se você tem `f` e `g`, compor é fazer `g(f(x))` — primeiro `f`, depois `g`.
+
+```elixir
+maiusculas = fn texto -> String.upcase(texto) end
+exclamar   = fn texto -> texto <> "!" end
+
+# Compondo na mão: primeiro maiusculas, depois exclamar.
+exclamar.(maiusculas.("oi")) # => "OI!"
+```
+
+Funciona, mas aninhar chamadas (`exclamar.(maiusculas.(...))`) fica ilegível quando há mais
+de duas etapas — você lê de **dentro para fora**. Daqui a pouco veremos como o **pipe**
+resolve isso. Antes, precisamos de um jeito mais enxuto de **criar** funções pequenas.
+
+## 📖 O operador de captura `&`: funções em uma linha
+
+Escrever `fn texto -> String.upcase(texto) end` para algo tão simples é verboso. O operador
+de **captura** `&` cria a mesma função de forma compacta. Dentro do `&(...)`, os
+argumentos viram `&1`, `&2`, `&3`...
+
+```elixir
+dobro = &(&1 * 2)
+dobro.(5) # => 10
+
+soma = &(&1 + &2)
+soma.(3, 4) # => 7
+```
+
+Leia `&(&1 * 2)` como "uma função de um argumento (`&1`) que devolve `&1 * 2`". É
+**exatamente** o mesmo que `fn x -> x * 2 end`, só que mais curto. Use a captura para
+funções pequenas e óbvias; quando a lógica cresce, volte ao `fn ... -> ... end`, que é mais
+legível.
+
+## 📖 Capturar funções nomeadas: `&Modulo.funcao/1`
+
+A captura tem um segundo superpoder: transformar uma função **que já existe** em um valor
+que você pode passar adiante. A sintaxe é `&Modulo.funcao/aridade` (a _aridade_ é o número
+de argumentos).
+
+```elixir
+maiusculas = &String.upcase/1
+maiusculas.("ola") # => "OLA"
+```
+
+Isso brilha junto com `Enum.map`, que espera receber uma função para aplicar a cada
+elemento:
+
+```elixir
+# Estas duas linhas fazem a mesma coisa:
+Enum.map(["a", "bc", "def"], fn s -> String.length(s) end)
+Enum.map(["a", "bc", "def"], &String.length/1)
+# => [1, 2, 3]
+```
+
+`&String.length/1` significa "a função `length` do módulo `String`, aquela que recebe **1**
+argumento". Você está passando a função em si — não chamando — para que o `Enum.map` a
+chame para cada item.
+
+:::tip[Vindo de POO]
+Em POO, "comportamento que vai e volta" costuma virar uma _interface_ com um único método
+(`Comparator`, `Runnable`, `Function<T,R>`) e uma classe que a implementa só para carregar
+uma linha de lógica. Em Elixir, a função **já é o valor**: você captura `&String.upcase/1`
+e passa adiante, sem cerimônia, sem hierarquia de classes. Onde você criaria uma _strategy_,
+aqui você só passa uma função.
+:::
+
+## 📖 O pipe `|>` é composição legível
+
+Lembra do problema de ler `exclamar.(maiusculas.("oi"))` de dentro para fora? O operador
+**pipe** `|>` pega o valor da esquerda e o entrega como **primeiro argumento** da função à
+direita. Com ele, a composição vira uma receita lida **de cima para baixo**:
+
+```elixir
+"  Olá Mundo  "
+|> String.trim()            # remove espaços das pontas
+|> String.downcase()        # tudo minúsculo
+|> String.replace(" ", "-") # troca espaços por hífens
+# => "olá-mundo"
+```
+
+Cada linha recebe o resultado da anterior. Não há variáveis temporárias, não há
+aninhamento: é uma **cadeia de transformações**. Esse é o jeito idiomático de compor em
+Elixir no dia a dia — você vai escrever pipes o tempo todo.
+
+E os dois mundos se encontram: dentro de um pipe, é comum passar funções **capturadas** para
+`Enum`:
+
+```elixir
+1..5
+|> Enum.map(&(&1 * &1)) # cada número ao quadrado
+|> Enum.sum()           # soma tudo
+# => 55
+```
+
+## 📖 A composição clássica: uma função `compor/2`
+
+Na matemática, **compor** `f` e `g` é escrever uma terceira função, normalmente notada
+`f ∘ g`, que faz `f(g(x))` — primeiro `g`, depois `f`. Em Elixir, como funções são valores,
+dá para escrever essa ideia diretamente: uma função que **recebe duas funções e devolve uma
+nova função**.
+
+```elixir
+# compor recebe f e g e DEVOLVE fn x -> f.(g.(x)) end
+compor = fn f, g -> fn x -> f.(g.(x)) end end
+
+dobro = &(&1 * 2)
+inc   = &(&1 + 1)
+
+dobro_do_inc = compor.(dobro, inc) # aplica inc, DEPOIS dobro
+dobro_do_inc.(10) # => 22  (10 + 1 = 11, depois 11 * 2 = 22)
+```
+
+Repare que `compor/2` é o nome formal daquilo que o **pipe** já faz na prática. Estas duas
+linhas produzem o mesmo resultado:
+
+```elixir
+compor.(dobro, inc).(10)   # composição clássica: f(g(x)), lida de DENTRO para fora
+10 |> inc.() |> dobro.()    # pipe: a mesma composição, lida de CIMA para baixo
+# ambas => 22
+```
+
+A diferença é só de leitura: a composição clássica `f(g(x))` se lê de dentro para fora
+(o `g` mais "interno" roda primeiro); o **pipe é essa mesma composição lida de cima para
+baixo**, na ordem em que as etapas acontecem. Por ser mais fácil de ler, o pipe é a forma
+**idiomática** em Elixir.
+
+:::note[Elixir não tem operador de composição embutido]
+Linguagens como Haskell (`.`) e F# (`>>`/`<<`) trazem um operador de composição na própria
+sintaxe. Elixir **não** tem isso de fábrica: no dia a dia, em vez de compor funções num novo
+valor com um operador, a gente simplesmente **encadeia com o pipe** os dados que entram. Por
+isso você verá pipes por toda parte e quase nunca uma `compor/2` escrita à mão — ela é ótima
+para **entender** a ideia, mas o pipe é o que se usa de verdade.
+:::
+
+:::tip[Vindo de POO/matemática]
+Se você lembra de `(f ∘ g)(x) = f(g(x))` da matemática, é exatamente isto. E em POO,
+"encadear chamadas" costuma virar _method chaining_ (`obj.a().b().c()`), que só funciona
+porque cada método devolve `this`/um objeto. O pipe entrega o mesmo encadeamento sem precisar
+que as funções "pertençam" a um objeto: ele liga **funções independentes** pela passagem do
+dado.
+:::
+
+## 📖 Pipelines reutilizáveis: dê um nome à composição
+
+Quando uma sequência de etapas se repete, **capture-a em uma função nomeada**. A função
+inteira passa a ser uma peça que você reutiliza:
+
+```elixir
+defmodule Slug do
+  # Uma "linha de montagem" com nome.
+  def gerar(texto) do
+    texto
+    |> String.trim()
+    |> String.downcase()
+    |> String.replace(" ", "-")
+  end
+end
+
+Slug.gerar("  Minha Primeira Lição  ") # => "minha-primeira-lição"
+```
+
+Agora `Slug.gerar/1` é só mais uma função pequena — que por sua vez pode entrar em **outros**
+pipes ou ser capturada com `&Slug.gerar/1`. Composição se acumula: peças viram peças
+maiores, que viram peças ainda maiores.
+
+## 📖 Funções que retornam funções (configuração)
+
+Às vezes você quer uma função **configurada**: a mesma lógica, mas com um parâmetro fixado
+de antemão. Em Elixir, basta uma função **devolver outra função**:
+
+```elixir
+# `multiplicador` recebe um fator e DEVOLVE uma função.
+multiplicador = fn fator -> fn n -> n * fator end end
+
+triplicar = multiplicador.(3) # uma função pronta, com fator 3 "embutido"
+triplicar.(10) # => 30
+```
+
+`triplicar` "lembra" do `fator` 3 — esse é o conceito de **closure**: a função interna
+captura o valor do escopo onde nasceu. É o jeito funcional de fazer o que em POO você faria
+com um objeto configurado no construtor. A função devolvida pode, claro, entrar num pipe ou
+ser passada para `Enum.map`.
+
+:::tip[Vindo de POO]
+A grande virada de mentalidade: em vez de montar comportamento por **herança** (uma
+hierarquia de classes onde a subclasse "ganha" métodos), você monta por **composição** de
+funções pequenas. Nada de `extends` nem de classes abstratas — você combina funções como
+quem encaixa blocos. Pequenas funções no lugar de grandes hierarquias: mais simples de ler,
+de testar e de reorganizar.
+:::
+
+## 🧪 Experimente no IEx
+
+Abra o IEx (`iex`) e digite linha por linha, observando cada resultado:
+
+```elixir
+# 1. Captura: criar uma função curta
+iex> dobro = &(&1 * 2)
+#Function<...>
+iex> dobro.(21)
+42
+
+# 2. Capturar uma função nomeada e usá-la no Enum
+iex> Enum.map(["a", "bc", "def"], &String.length/1)
+[1, 2, 3]
+
+# 3. Pipe: composição lida de cima para baixo
+iex> "  Olá Mundo  " |> String.trim() |> String.downcase()
+"olá mundo"
+
+# 4. Pipe + captura juntos
+iex> 1..5 |> Enum.map(&(&1 * &1)) |> Enum.sum()
+55
+
+# 5. Função que retorna função (closure)
+iex> multiplicador = fn fator -> fn n -> n * fator end end
+#Function<...>
+iex> triplicar = multiplicador.(3)
+#Function<...>
+iex> triplicar.(10)
+30
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer o ponto para chamar a função capturada.** `dobro = &(&1 * 2)` é um valor; para
+  chamá-lo você escreve `dobro.(5)`, **com** o ponto. `dobro(5)` procura uma função nomeada
+  `dobro` e dá erro.
+- **Errar a aridade na captura nomeada.** `&String.upcase/1` precisa do número certo de
+  argumentos. `&String.upcase/2` não existe e gera erro de compilação. Confira quantos
+  argumentos a função recebe.
+- **Confundir `&(&1 * 2)` com `&(&1).(* 2)`.** Dentro de `&(...)` você escreve a expressão
+  direto, usando `&1`, `&2` para os argumentos. Não há `fn` nem `->` ali dentro.
+- **Achar que o pipe passa para o último argumento.** O `|>` sempre entrega o valor como
+  **primeiro** argumento da função seguinte. Por isso `"abc" |> String.replace("a", "x")`
+  vira `String.replace("abc", "a", "x")`. As funções de `Enum`, `String` etc. foram
+  desenhadas com o dado principal em primeiro lugar justamente para funcionar bem com pipe.
+- **Tentar capturar uma expressão complexa demais.** Se a lógica tem mais de uma operação
+  ou precisa de nomes, volte ao `fn arg -> ... end` — fica mais legível que um `&(...)`
+  espremido.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um no IEx **antes** de abrir a solução.
+
+**1. 🟢** Use o operador de captura `&` para escrever, em uma única expressão, uma função que
+multiplica seu argumento por 10. Guarde em `vezes_dez` e chame com `vezes_dez.(4)`.
+
+**2. 🟢** A partir de `1..10`, use `Enum.filter/2` com uma função **capturada** para manter
+apenas os números pares. Dica: um número é par quando `rem(n, 2) == 0`.
+
+**3. 🟡** Escreva um **pipe** que receba a lista `["  ana ", "BIA", "  Carlos"]` e produza
+`["ANA", "BIA", "CARLOS"]` — ou seja, remova os espaços das pontas de cada item **e**
+coloque tudo em maiúsculas. Use `&String.trim/1` e `&String.upcase/1`.
+
+**4. 🟡** Escreva uma função `com_sufixo` que **receba um sufixo e devolva uma função**. A
+função devolvida deve concatenar esse sufixo ao texto recebido. Use-a para criar
+`com_real = com_sufixo.(" reais")` e confirme que `com_real.("100")` devolve `"100 reais"`.
+Dica: concatenação de strings é `<>`.
+
+**5. 🔴** Crie um módulo `Slug` com uma função `gerar/1` que transforme um texto em um
+"slug": remova espaços das pontas, deixe tudo minúsculo e troque espaços por hífens.
+Teste com `Slug.gerar("  Minha Primeira Lição  ")` e confira que devolve
+`"minha-primeira-lição"`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+vezes_dez = &(&1 * 10)
+vezes_dez.(4) # => 40
+```
+
+**2.**
+
+```elixir
+Enum.filter(1..10, &(rem(&1, 2) == 0))
+# => [2, 4, 6, 8, 10]
+```
+
+**3.**
+
+```elixir
+["  ana ", "BIA", "  Carlos"]
+|> Enum.map(&String.trim/1)
+|> Enum.map(&String.upcase/1)
+# => ["ANA", "BIA", "CARLOS"]
+```
+
+**4.**
+
+```elixir
+com_sufixo = fn sufixo -> fn texto -> texto <> sufixo end end
+
+com_real = com_sufixo.(" reais")
+com_real.("100") # => "100 reais"
+```
+
+A função externa recebe `sufixo` e devolve uma função interna que "lembra" desse sufixo
+(closure). Cada chamada de `com_sufixo` gera uma função especializada.
+
+**5.**
+
+```elixir
+defmodule Slug do
+  def gerar(texto) do
+    texto
+    |> String.trim()
+    |> String.downcase()
+    |> String.replace(" ", "-")
+  end
+end
+
+Slug.gerar("  Minha Primeira Lição  ") # => "minha-primeira-lição"
+```
+
+Repare que `gerar/1` é, ela mesma, uma composição (um pipe) com nome — pronta para ser
+reutilizada ou capturada com `&Slug.gerar/1`.
+
+</details>
+
+## 📌 Resumo
+
+- **Compor** é encaixar funções: a saída de uma vira a entrada da outra. É como o funcional
+  monta comportamentos grandes a partir de peças pequenas.
+- A composição clássica `f(g(x))` cabe numa função `compor/2`
+  (`fn f, g -> fn x -> f.(g.(x)) end end`). Elixir **não** traz um operador de composição
+  embutido (como Haskell/F#) — no lugar dele, usamos o **pipe**, que é essa mesma composição
+  lida de cima para baixo.
+- O operador de **captura** `&` cria funções curtas (`&(&1 * 2)`) e transforma funções
+  nomeadas em valores (`&String.upcase/1`), informando a **aridade**.
+- O **pipe** `|>` é a forma legível de compor no dia a dia: passa o valor como **primeiro
+  argumento** da função seguinte, lido de cima para baixo.
+- **Pipelines reutilizáveis** ganham um nome ao virar funções nomeadas; e **funções que
+  retornam funções** (closures) dão comportamento configurado.
+- Onde a POO usaria herança e hierarquias, o funcional usa **composição de funções
+  pequenas** — mais simples de ler, testar e reorganizar.
+
+## ➡️ Próximos passos
+
+Agora que você sabe combinar funções pequenas, vamos juntar tudo construindo algo de
+verdade: um fluxo completo que recebe dados, transforma etapa por etapa e produz um
+resultado — exatamente o terreno onde a composição brilha.
+
+👉 [Mini-projeto: pipeline de dados](./mini-projeto)

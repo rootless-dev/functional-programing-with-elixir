@@ -1,0 +1,473 @@
+---
+sidebar_position: 6
+title: "Protocols"
+description: "Polimorfismo funcional: comportamento diferente por tipo de dado, de forma extensível."
+---
+
+# Protocols
+
+Como fazer a **mesma** função se comportar de jeitos diferentes dependendo do **tipo** do
+dado que ela recebe? Em POO, a resposta é polimorfismo via herança ou interfaces. Em Elixir,
+a resposta são os **protocols**. E, como você vai ver, eles têm um superpoder que as
+interfaces clássicas não têm.
+
+## 🎯 O que você vai aprender
+
+- O que é um **protocol** e como ele resolve **polimorfismo** em Elixir.
+- Como **definir** um contrato com `defprotocol` e **implementá-lo** por tipo com `defimpl`.
+- Como o despacho (_dispatch_) escolhe a implementação certa a partir do **tipo do dado**.
+- Os protocols **built-in** mais importantes: `Enumerable`, `String.Chars` e `Inspect`.
+- Como gerar implementações automaticamente com `@derive`.
+- Como dar um comportamento padrão a qualquer tipo com `@fallback_to_any` e `for: Any`.
+
+## 📖 O problema: uma função, vários tipos
+
+Imagine que você quer uma função `resumo/1` que devolve uma string curta descrevendo
+**qualquer** dado: um artigo, um usuário, uma lista. Cada tipo precisa de uma lógica
+diferente. Você poderia escrever um `case` gigante verificando o tipo de cada dado, mas isso
+tem dois problemas: fica difícil de ler **e**, pior, toda vez que surgir um tipo novo você
+precisa **abrir e editar** essa função central.
+
+Um **protocol** resolve isso. Ele é um **contrato**: "todo tipo que quiser ser `Resumivel`
+precisa fornecer uma função `resumo/1`". Cada tipo traz a **sua** implementação, em
+**separado**, sem tocar no código dos outros.
+
+## 📖 `defprotocol`: definindo o contrato
+
+Primeiro, declaramos o protocol e **assinaturas** das funções que ele exige — sem corpo,
+só o contrato:
+
+```elixir
+defprotocol Resumivel do
+  @doc "Devolve um resumo curto (string) do dado."
+  def resumo(dado)
+end
+```
+
+Repare: não há implementação aqui. `resumo/1` está apenas **declarada**. O primeiro
+argumento (`dado`) é especial: é por ele que o Elixir vai decidir **qual** implementação
+chamar.
+
+## 📖 `defimpl`: implementando por tipo
+
+Agora damos uma implementação para cada tipo. Vamos criar duas structs e implementar
+`Resumivel` para cada uma:
+
+```elixir
+defmodule Artigo do
+  defstruct [:titulo, :corpo]
+end
+
+defmodule Usuario do
+  defstruct [:nome, :email]
+end
+
+defimpl Resumivel, for: Artigo do
+  def resumo(%Artigo{titulo: titulo, corpo: corpo}) do
+    "#{titulo} — #{String.slice(corpo, 0, 20)}..."
+  end
+end
+
+defimpl Resumivel, for: Usuario do
+  def resumo(%Usuario{nome: nome, email: email}) do
+    "#{nome} <#{email}>"
+  end
+end
+```
+
+Cada `defimpl ..., for: TIPO do` é um bloco independente. Dentro dele, escrevemos a função
+`resumo/1` como faríamos em qualquer módulo. O Elixir cuida de conectar o tipo à
+implementação certa.
+
+Agora a **mesma** chamada funciona para os dois tipos:
+
+```elixir
+artigo = %Artigo{titulo: "Elixir é incrível", corpo: "Hoje vamos falar de protocols."}
+usuario = %Usuario{nome: "Ana", email: "ana@exemplo.com"}
+
+Resumivel.resumo(artigo)  # => "Elixir é incrível — Hoje vamos falar de ..."
+Resumivel.resumo(usuario) # => "Ana <ana@exemplo.com>"
+```
+
+Quem chama `Resumivel.resumo(dado)` **não precisa saber** qual é o tipo. O protocol olha o
+tipo do `dado` em tempo de execução e despacha para a implementação correta. Isso é
+polimorfismo.
+
+## 📖 Implementando para tipos built-in
+
+Protocols não servem só para suas structs. Você pode implementá-los para **qualquer** tipo
+do Elixir: `List`, `BitString` (strings), `Integer`, `Map`, `Atom` e por aí vai.
+
+```elixir
+defimpl Resumivel, for: List do
+  def resumo(lista), do: "Lista com #{length(lista)} item(ns)"
+end
+
+defimpl Resumivel, for: BitString do
+  def resumo(texto), do: "Texto de #{String.length(texto)} caractere(s)"
+end
+```
+
+E pronto — agora listas e strings também são `Resumivel`:
+
+```elixir
+Resumivel.resumo([1, 2, 3])   # => "Lista com 3 item(ns)"
+Resumivel.resumo("olá mundo") # => "Texto de 9 caractere(s)"
+```
+
+:::tip[Vindo de POO]
+Aqui está a diferença que faz os protocols especiais. Uma **interface** em Java/C# só pode
+ser implementada por quem **declara a classe** — você não consegue fazer `String` (uma
+classe da biblioteca padrão, que você não controla) implementar uma interface sua depois do
+fato.
+
+Um **protocol** é **extensível por fora**: você pode escrever `defimpl SeuProtocol, for:
+Integer` para um tipo que **outra pessoa** definiu, sem alterar o código dela. Quer ensinar
+`Resumivel` a um tipo de uma biblioteca de terceiros? Basta um `defimpl` no **seu** projeto.
+Interfaces clássicas não permitem isso.
+:::
+
+## 📖 Protocols built-in que você já usa
+
+O Elixir é construído em cima de protocols. Vários comportamentos que parecem "mágica" são,
+na verdade, protocols que você pode estender. Os três mais importantes:
+
+### `String.Chars` — o que `to_string` e `#{}` usam
+
+Quando você interpola um valor numa string com `#{...}`, o Elixir chama o protocol
+`String.Chars`. Por isso `#{42}` vira `"42"`. Implemente-o para a sua struct e ela passa a
+ser interpolável:
+
+```elixir
+defmodule Moeda do
+  defstruct [:valor, :simbolo]
+end
+
+defimpl String.Chars, for: Moeda do
+  def to_string(%Moeda{valor: valor, simbolo: simbolo}) do
+    "#{simbolo} #{valor}"
+  end
+end
+
+moeda = %Moeda{valor: 49.90, simbolo: "R$"}
+"Preço: #{moeda}"     # => "Preço: R$ 49.9"
+to_string(moeda)      # => "R$ 49.9"
+```
+
+### `Enumerable` — o que o `Enum` e o `for` usam
+
+Listas, maps e ranges funcionam com `Enum.map`, `Enum.reduce` e companhia porque
+implementam o protocol `Enumerable`. Se você criar uma estrutura de coleção própria e
+implementar `Enumerable` para ela, **todo** o módulo `Enum` passa a funcionar de graça.
+Implementá-lo é mais avançado, mas o importante é entender: o `Enum` é genérico justamente
+porque conversa com um protocol, não com tipos fixos.
+
+Aqui está a conexão direta com o que você já viu na lição de [structs](./structs): uma
+struct **não** implementa `Enumerable`, então `Enum.count(%Usuario{...})` levanta justamente
+`Protocol.UndefinedError`. Faz sentido — uma struct é uma **entidade**, não uma coleção.
+Quando você só quer iterar pelos campos, a saída simples é converter com `Map.from_struct/1`
+e enumerar o map resultante:
+
+```elixir
+usuario = %Usuario{nome: "Ana", email: "ana@x.com"}
+
+Enum.count(usuario)
+# ** (Protocol.UndefinedError) protocol Enumerable not implemented for Usuario (a struct)
+
+usuario |> Map.from_struct() |> Enum.count()
+# => 2
+```
+
+Implementar `Enumerable` de verdade para a sua struct é opcional e avançado — só vale a pena
+quando ela representa, de fato, uma **coleção** (uma fila, uma árvore), não uma entidade.
+
+### `Inspect` — o que o IEx e `IO.inspect` usam
+
+Quando o IEx mostra um valor, ele usa o protocol `Inspect`. É por isso que uma struct
+aparece como `%Usuario{...}`. Você pode customizar essa representação — útil, por exemplo,
+para **esconder dados sensíveis**.
+
+## 📖 `@derive`: implementação automática
+
+Escrever `Inspect` na mão para cada struct seria chato. Por isso vários protocols permitem
+**derivar** uma implementação automática com o atributo `@derive`. Um caso comum: esconder
+um campo de senha na inspeção.
+
+```elixir
+defmodule Senha do
+  @derive {Inspect, only: [:usuario]}
+  defstruct [:usuario, :hash]
+end
+
+senha = %Senha{usuario: "ana", hash: "9f8e7d..."}
+senha
+# => #Senha<usuario: "ana", ...>
+```
+
+O `@derive {Inspect, only: [:usuario]}` pede ao Elixir para gerar uma implementação de
+`Inspect` que mostra **apenas** o campo `:usuario` — o `:hash` vira `...` e nunca vaza nos
+logs. Você ganhou a implementação sem escrever um `defimpl`.
+
+## 📖 `for: Any`: um padrão para qualquer tipo
+
+Por padrão, chamar um protocol num tipo que **não** tem implementação gera
+`Protocol.UndefinedError`. Às vezes você prefere um **comportamento genérico** para todo tipo
+não tratado. Para isso, marque o protocol com `@fallback_to_any true` e forneça uma
+implementação `for: Any`:
+
+```elixir
+defprotocol Resumivel do
+  @fallback_to_any true
+  def resumo(dado)
+end
+
+defimpl Resumivel, for: Any do
+  def resumo(dado), do: "Resumo genérico: #{inspect(dado)}"
+end
+```
+
+Agora qualquer tipo **sem** implementação específica cai no `for: Any`:
+
+```elixir
+Resumivel.resumo(42.0)       # => "Resumo genérico: 42.0"
+Resumivel.resumo({:a, :b})   # => "Resumo genérico: {:a, :b}"
+```
+
+As implementações específicas continuam tendo prioridade — o `for: Any` só entra quando
+**nenhuma** outra casa. Use-o com cautela: ele transforma o útil `Protocol.UndefinedError`
+(que avisa "faltou implementar para esse tipo") num comportamento silencioso. Para structs,
+existe ainda `@derive` do protocol, que gera a implementação `Any` campo a campo.
+
+## 🧪 Experimente no IEx
+
+Cole as definições abaixo no IEx (`iex`) e depois experimente as chamadas. Para colar várias
+linhas de uma vez, você pode salvar num arquivo e usar `iex nome.exs`.
+
+```elixir
+# Defina o protocol e algumas implementações
+iex> defprotocol Resumivel do
+...>   def resumo(dado)
+...> end
+{:module, Resumivel, ...}
+
+iex> defimpl Resumivel, for: Integer do
+...>   def resumo(n), do: "O número #{n}"
+...> end
+{:module, Resumivel.Integer, ...}
+
+iex> defimpl Resumivel, for: List do
+...>   def resumo(lista), do: "Lista com #{length(lista)} item(ns)"
+...> end
+{:module, Resumivel.List, ...}
+
+# Despacho por tipo: a mesma função, comportamentos diferentes
+iex> Resumivel.resumo(7)
+"O número 7"
+iex> Resumivel.resumo([:a, :b, :c])
+"Lista com 3 item(ns)"
+
+# Protocols built-in que você já usava sem perceber
+iex> to_string(42)
+"42"
+iex> "valor: #{:ok}"
+"valor: ok"
+iex> IO.inspect([1, 2, 3])
+[1, 2, 3]
+[1, 2, 3]
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+**Chamar um protocol em um tipo que não tem implementação** gera
+`Protocol.UndefinedError`. Se você definiu `Resumivel` só para `Integer` e `List` e tentar:
+
+```elixir
+Resumivel.resumo(42.0)
+# ** (Protocol.UndefinedError) protocol Resumivel not implemented for Float
+#
+# Got value:
+#
+#     42.0
+```
+
+A solução é **fornecer um `defimpl` para aquele tipo**. Se quiser um comportamento padrão
+para **qualquer** tipo não tratado, use `@fallback_to_any true` com `for: Any`, como mostramos
+na seção **`for: Any`** acima.
+:::
+
+Outros tropeços frequentes:
+
+- **Confundir o tipo do dado.** O despacho usa o **tipo real** do primeiro argumento. Um
+  `42` é `Integer`; um `42.0` é `Float` — são tipos diferentes e precisam de implementações
+  separadas (ou um fallback).
+- **Esquecer que structs são tipos próprios.** `%Usuario{}` não casa com a implementação de
+  `Map`. Para uma struct, você implementa `for: Usuario`, não `for: Map`.
+- **Achar que protocol é o mesmo que behaviour.** Protocol despacha pelo **tipo do dado** em
+  tempo de execução (polimorfismo). Behaviour é um contrato de **funções que um módulo deve
+  ter**. São coisas diferentes — veja os próximos passos.
+
+## ✏️ Exercícios
+
+Tente cada um no IEx ou em um arquivo `.exs` **antes** de abrir a solução.
+
+**1. 🟢** Defina um protocol `Saudacao` com a função `ola/1`. Implemente-o para `BitString`
+de modo que `Saudacao.ola("Ana")` devolva `"Olá, Ana!"`.
+
+**2. 🟢** Ainda no protocol `Saudacao` do exercício 1, adicione uma implementação para
+`Atom` que devolva `"Olá, :nome_aqui!"`. Teste com `Saudacao.ola(:bia)` e confira que
+retorna `"Olá, :bia!"`.
+
+**3. 🟡** Crie uma struct `Produto` com os campos `:nome` e `:preco`. Implemente o protocol
+**built-in** `String.Chars` para ela de forma que `to_string(produto)` devolva algo como
+`"Café (R$ 12.5)"`.
+
+**4. 🟡** Defina um protocol `Tamanho` com a função `tamanho/1` e implemente-o para `List`
+(devolve o `length`), `BitString` (devolve o número de caracteres) e `Map` (devolve a
+quantidade de chaves). Teste com uma lista, uma string e um mapa.
+
+**5. 🟡** Defina um protocol `Descricao` com `descrever/1` e implemente-o **apenas** para
+`Integer` (devolva `"número: <n>"`). Em seguida, adicione `@fallback_to_any true` e uma
+implementação `for: Any` que devolva `"valor: <inspect>"`. Teste com `7` (cai no `Integer`)
+e com `:ok` (cai no `Any`).
+
+**6. 🔴** Crie uma struct `Conta` com `:titular` e `:senha`. Use `@derive` para que, ao
+inspecionar a conta no IEx, **apenas** o campo `:titular` apareça (o `:senha` deve ficar
+oculto). Mostre a saída esperada de `%Conta{titular: "Ana", senha: "1234"}`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defprotocol Saudacao do
+  def ola(dado)
+end
+
+defimpl Saudacao, for: BitString do
+  def ola(nome), do: "Olá, #{nome}!"
+end
+
+Saudacao.ola("Ana") # => "Olá, Ana!"
+```
+
+**2.**
+
+```elixir
+defimpl Saudacao, for: Atom do
+  def ola(atomo), do: "Olá, #{inspect(atomo)}!"
+end
+
+Saudacao.ola(:bia) # => "Olá, :bia!"
+```
+
+Usamos `inspect/1` aqui porque ele mostra o átomo com os dois-pontos (`:bia`), enquanto
+`to_string(:bia)` devolveria apenas `"bia"`.
+
+**3.**
+
+```elixir
+defmodule Produto do
+  defstruct [:nome, :preco]
+end
+
+defimpl String.Chars, for: Produto do
+  def to_string(%Produto{nome: nome, preco: preco}) do
+    "#{nome} (R$ #{preco})"
+  end
+end
+
+produto = %Produto{nome: "Café", preco: 12.5}
+to_string(produto) # => "Café (R$ 12.5)"
+"#{produto}"       # => "Café (R$ 12.5)"
+```
+
+**4.**
+
+```elixir
+defprotocol Tamanho do
+  def tamanho(dado)
+end
+
+defimpl Tamanho, for: List do
+  def tamanho(lista), do: length(lista)
+end
+
+defimpl Tamanho, for: BitString do
+  def tamanho(texto), do: String.length(texto)
+end
+
+defimpl Tamanho, for: Map do
+  def tamanho(mapa), do: map_size(mapa)
+end
+
+Tamanho.tamanho([1, 2, 3])          # => 3
+Tamanho.tamanho("olá")              # => 3
+Tamanho.tamanho(%{a: 1, b: 2})      # => 2
+```
+
+**5.**
+
+```elixir
+defprotocol Descricao do
+  @fallback_to_any true
+  def descrever(dado)
+end
+
+defimpl Descricao, for: Integer do
+  def descrever(n), do: "número: #{n}"
+end
+
+defimpl Descricao, for: Any do
+  def descrever(dado), do: "valor: #{inspect(dado)}"
+end
+
+Descricao.descrever(7)   # => "número: 7"
+Descricao.descrever(:ok) # => "valor: :ok"
+```
+
+O `7` casa a implementação específica de `Integer`; o `:ok`, que não tem implementação
+própria, cai no `for: Any` graças ao `@fallback_to_any true`.
+
+**6.**
+
+```elixir
+defmodule Conta do
+  @derive {Inspect, only: [:titular]}
+  defstruct [:titular, :senha]
+end
+
+%Conta{titular: "Ana", senha: "1234"}
+# => #Conta<titular: "Ana", ...>
+```
+
+O campo `:senha` não aparece: o `@derive` gerou uma implementação de `Inspect` que mostra
+só `:titular`, e o resto vira `...`.
+
+</details>
+
+## 📌 Resumo
+
+- **Protocol** é o mecanismo de **polimorfismo** do Elixir: a mesma função se comporta de
+  formas diferentes conforme o **tipo do dado**.
+- `defprotocol` define o **contrato** (assinaturas sem corpo); `defimpl ..., for: Tipo` dá a
+  **implementação** para cada tipo.
+- O despacho escolhe a implementação olhando o **tipo do primeiro argumento** em tempo de
+  execução.
+- Protocols são **extensíveis por fora**: você pode implementá-los até para tipos que **não
+  controla** — algo que interfaces clássicas não permitem.
+- Vários comportamentos do Elixir são protocols: **`Enumerable`** (o `Enum`),
+  **`String.Chars`** (`to_string` e `#{}`) e **`Inspect`** (IEx e `IO.inspect`).
+- `@derive` gera implementações automáticas — ótimo, por exemplo, para esconder campos
+  sensíveis no `Inspect`.
+- Chamar um protocol em um tipo sem implementação gera **`Protocol.UndefinedError`**; para um
+  comportamento padrão em qualquer tipo, use **`@fallback_to_any true`** com **`for: Any`**.
+
+## ➡️ Próximos passos
+
+Vimos polimorfismo despachado pelo **tipo do dado**. O outro lado da moeda é definir um
+**contrato de funções que um módulo precisa implementar** — a peça que mais se parece com uma
+interface de POO. É disso que tratam os **behaviours**.
+
+👉 [Behaviours](./behaviours)

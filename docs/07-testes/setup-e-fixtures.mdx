@@ -1,0 +1,564 @@
+---
+sidebar_position: 3
+title: "Setup e fixtures"
+description: "Preparar dados para os testes com setup, setup_all, describe e o contexto de teste."
+---
+
+# Setup e fixtures
+
+Quase todo teste precisa de um "estado inicial": um usuário cadastrado, um carrinho vazio,
+uma conexão aberta. Repetir essa preparação dentro de cada `test` deixa o arquivo poluído e
+difícil de manter. O ExUnit resolve isso com **callbacks de setup** e o **contexto de
+teste** — o equivalente funcional das _fixtures_ que você talvez conheça de outras
+ferramentas. Vamos ver como preparar dados uma vez e entregá-los a cada teste de forma
+limpa.
+
+## 🎯 O que você vai aprender
+
+- A diferença entre `setup` (roda **antes de cada** teste) e `setup_all` (roda **uma vez**
+  por módulo).
+- Como um callback **devolve dados no contexto** (um map ou `{:ok, map}`) e como o teste os
+  **recebe** pelo parâmetro de contexto.
+- Como agrupar testes relacionados com `describe` — e dar a cada grupo o seu próprio
+  `setup`.
+- Como registrar **limpeza** com `on_exit`.
+- Como deixar o ExUnit gerenciar processos com **`start_supervised!`** (sem `on_exit` manual).
+- Como passar **metadados** a um teste com `@tag` e lê-los no contexto.
+
+## 📖 O problema: repetição na preparação
+
+Imagine testar um carrinho de compras. Sem ajuda, cada teste precisa montar o carrinho do
+zero:
+
+```elixir
+test "carrinho começa vazio" do
+  carrinho = %{itens: [], total: 0}
+  assert carrinho.itens == []
+end
+
+test "carrinho começa com total zero" do
+  carrinho = %{itens: [], total: 0}   # de novo a mesma linha...
+  assert carrinho.total == 0
+end
+```
+
+A linha que cria o carrinho se repete. Pior: se a forma do carrinho mudar, você terá que
+editar **todos** os testes. É exatamente esse tipo de preparação que um callback de `setup`
+centraliza.
+
+## 📖 `setup`: roda antes de cada teste
+
+O callback `setup` executa **antes de cada `test`** do módulo. O que ele **devolve** vira o
+**contexto** — um map que cada teste pode receber. A forma idiomática de devolver é uma
+tupla `{:ok, mapa}` ou simplesmente o `mapa`:
+
+```elixir
+defmodule CarrinhoTest do
+  use ExUnit.Case
+
+  setup do
+    carrinho = %{itens: [], total: 0}
+    {:ok, carrinho: carrinho}
+  end
+
+  test "carrinho começa vazio", %{carrinho: carrinho} do
+    assert carrinho.itens == []
+  end
+
+  test "carrinho começa com total zero", %{carrinho: carrinho} do
+    assert carrinho.total == 0
+  end
+end
+```
+
+Repare em dois pontos:
+
+1. O `setup` devolveu `{:ok, carrinho: carrinho}`. A lista de pares `carrinho: carrinho`
+   vira um map e é **mesclada** ao contexto. Devolver só `%{carrinho: carrinho}` (sem o
+   `:ok`) também funciona.
+2. Cada teste agora tem um **segundo argumento**: `%{carrinho: carrinho}`. Isso é
+   **pattern matching no contexto** — você extrai do map exatamente a chave que precisa,
+   exatamente como aprendeu na lição de pattern matching.
+
+Como o `setup` roda **antes de cada teste**, cada um recebe um carrinho **novinho e
+isolado**. Um teste nunca enxerga o estado deixado por outro.
+
+:::tip[Vindo de POO]
+Se você vem de JUnit (Java), NUnit/xUnit (C#) ou JUnit5, isso é o seu velho conhecido
+`@Before` / `@BeforeEach` / `setUp()` — o método que roda antes de cada caso de teste para
+preparar o cenário.
+
+A grande diferença é **como** o estado chega ao teste. Em POO, o `setUp` costuma gravar o
+cenário em **campos mutáveis do objeto de teste** (`this.carrinho = ...`) e cada método de
+teste lê esses campos. Em Elixir não há campos mutáveis: o `setup` **devolve um valor** (o
+contexto) e o ExUnit **passa esse valor** ao teste como argumento. Estado entra por
+parâmetro, não por mutação compartilhada — o que torna cada teste naturalmente isolado.
+:::
+
+## 📖 `setup_all`: roda uma vez por módulo
+
+Às vezes a preparação é **cara** e **imutável** — carregar um catálogo fixo, abrir uma
+conexão que será só lida. Rodar isso antes de cada teste seria desperdício. Para esses
+casos existe o `setup_all`, que roda **uma única vez** para o módulo inteiro:
+
+```elixir
+defmodule LojaTest do
+  use ExUnit.Case
+
+  setup_all do
+    # roda só uma vez, antes de todos os testes
+    {:ok, catalogo: %{"cafe" => 12, "pao" => 5}}
+  end
+
+  setup do
+    # roda antes de cada teste
+    {:ok, carrinho: %{itens: [], total: 0}}
+  end
+
+  test "catálogo tem café", %{catalogo: catalogo} do
+    assert catalogo["cafe"] == 12
+  end
+
+  test "carrinho começa vazio", %{carrinho: carrinho} do
+    assert carrinho.itens == []
+  end
+end
+```
+
+O contexto do `setup_all` é **mesclado** ao de cada teste, então `catalogo` fica disponível
+em todos eles. Você pode ter `setup_all` e `setup` no mesmo módulo: o primeiro prepara o que
+é compartilhado e imutável; o segundo prepara o que precisa ser fresco a cada teste.
+
+:::warning
+O valor do `setup_all` é compartilhado entre **todos** os testes. Justamente por isso ele
+deve guardar apenas dados **imutáveis** ou recursos que você só vai **ler**. Nunca coloque
+ali algo que um teste possa **modificar** esperando que o próximo veja "do zero" — em Elixir
+os dados são imutáveis, mas se você guardar, por exemplo, um processo (um `Agent`) cujo
+estado um teste altera, os demais herdam essa alteração. Para estado mutável por teste, use
+`setup`.
+:::
+
+## 📖 `describe`: agrupando testes relacionados
+
+Quando um módulo cresce, fica útil **agrupar** testes que compartilham um cenário ou se
+referem ao mesmo comportamento. O `describe` faz isso e ainda permite um `setup` **local**,
+que só se aplica aos testes daquele bloco:
+
+```elixir
+defmodule CarrinhoTest do
+  use ExUnit.Case
+
+  setup do
+    {:ok, carrinho: %{itens: [], total: 0}}
+  end
+
+  describe "carrinho vazio" do
+    test "não tem itens", %{carrinho: carrinho} do
+      assert carrinho.itens == []
+    end
+  end
+
+  describe "carrinho com itens" do
+    # este setup roda DEPOIS do setup de cima, só para os testes deste bloco
+    setup %{carrinho: carrinho} do
+      carrinho = %{carrinho | itens: ["cafe"], total: 12}
+      {:ok, carrinho: carrinho}
+    end
+
+    test "tem um item", %{carrinho: carrinho} do
+      assert length(carrinho.itens) == 1
+    end
+
+    test "total reflete o item", %{carrinho: carrinho} do
+      assert carrinho.total == 12
+    end
+  end
+end
+```
+
+Dois detalhes importantes:
+
+- O `setup` de dentro do `describe` recebe o contexto que **já veio** do `setup` de fora
+  (`%{carrinho: carrinho}`). Ele parte daquele carrinho vazio e o transforma. Os callbacks
+  se **encadeiam**: o de módulo roda primeiro, o de `describe` depois.
+- O nome do `describe` aparece na descrição do teste quando ele falha, deixando claro **qual
+  cenário** quebrou. Isso melhora muito a leitura da saída.
+
+## 📖 `on_exit`: limpeza depois do teste
+
+Se o seu setup **abre** algo que precisa ser **fechado** (um arquivo temporário, um
+processo, um registro de banco), registre a limpeza com `on_exit`. A função que você passa
+roda **depois** que o teste termina, mesmo se ele falhar:
+
+```elixir
+setup do
+  caminho = "/tmp/teste_#{System.unique_integer([:positive])}.txt"
+  File.write!(caminho, "conteúdo")
+
+  on_exit(fn -> File.rm(caminho) end)
+
+  {:ok, caminho: caminho}
+end
+```
+
+O `on_exit` é o par do `@After` / `@AfterEach` que você conhece de POO: o lugar para desfazer
+o que o setup montou. Como ele roda mesmo quando o teste falha, seus testes não deixam lixo
+para trás.
+
+## 📖 `start_supervised!`: deixe o ExUnit cuidar dos processos
+
+Quando o que você precisa "abrir" no setup é um **processo** — um `Agent`, um `GenServer`, um
+cache, uma conexão viva —, há um atalho melhor do que iniciar à mão e lembrar de parar no
+`on_exit`: a função **`start_supervised!/2`**.
+
+A ideia é a seguinte: em vez de você chamar `Agent.start_link/1` e depois registrar um
+`on_exit(fn -> Agent.stop(pid) end)`, você entrega a **especificação** do processo ao ExUnit, e
+ele inicia o processo **sob a própria árvore de supervisão dele** e o **desliga
+automaticamente** ao fim de cada teste. Menos código, e impossível esquecer de limpar.
+
+```elixir
+setup do
+  # Inicia um Agent sob a supervisão do ExUnit.
+  # Ao fim do teste, o ExUnit o desliga sozinho — sem on_exit, sem Agent.stop.
+  contador = start_supervised!({Agent, fn -> 0 end})
+  {:ok, contador: contador}
+end
+
+test "incrementa de 0 para 1", %{contador: contador} do
+  Agent.update(contador, &(&1 + 1))
+  assert Agent.get(contador, & &1) == 1
+end
+
+test "começa zerado de novo (isolado)", %{contador: contador} do
+  assert Agent.get(contador, & &1) == 0
+end
+```
+
+O argumento de `start_supervised!/2` é a **child spec** do processo — a mesma coisa que você
+colocaria na lista de filhos de um supervisor. Para a maioria dos casos basta a forma curta
+`{Modulo, argumento}` (como `{Agent, fn -> 0 end}`) ou só `Modulo`. Existe ainda
+`stop_supervised/1`, caso você queira **derrubar** o processo no meio do teste para simular uma
+falha.
+
+:::tip[O que significa "supervisionar" aqui]
+Em Elixir, processos vivem dentro de **árvores de supervisão**: um supervisor inicia processos
+filhos e sabe como reiniciá-los ou desligá-los. Você vai estudar isso a fundo mais adiante; por
+ora basta a intuição de que `start_supervised!` pendura o seu processo de teste **nessa árvore
+que o ExUnit já mantém para cada teste**. Quando o teste acaba, o ExUnit derruba a árvore — e o
+seu processo vai junto, limpinho. É o jeito recomendado de lidar com processos em testes,
+preferível a `start_link` + `on_exit`.
+:::
+
+## 📖 `@tag`: passando metadados ao contexto
+
+Você pode anexar **metadados** a um teste com o atributo `@tag` logo acima dele. Esses
+metadados entram no **contexto**, então o teste (ou um `setup`) pode lê-los:
+
+```elixir
+@tag desconto: 0.1
+test "aplica o desconto da tag", context do
+  assert context.desconto == 0.1
+end
+```
+
+Aqui o teste recebeu o contexto inteiro como `context` (sem desestruturar) e leu
+`context.desconto`. Tags são muito usadas para **configurar** o comportamento de um setup
+por teste e para **filtrar** quais testes rodam — por exemplo, `@tag :slow` para pular os
+lentos com `mix test --exclude slow`.
+
+## 🧪 Experimente no IEx
+
+Setup e contexto fazem mais sentido em um arquivo executável do que digitados linha a linha.
+Salve o conteúdo abaixo em `setup_demo.exs` e rode com `elixir setup_demo.exs`. Os `IO.puts`
+foram colocados de propósito para você **ver a ordem** em que os callbacks rodam.
+
+```elixir
+ExUnit.start()
+
+defmodule CarrinhoTest do
+  use ExUnit.Case
+
+  setup_all do
+    IO.puts(">> setup_all rodou uma vez")
+    {:ok, catalogo: %{"cafe" => 12, "pao" => 5}}
+  end
+
+  setup context do
+    IO.puts(">> setup antes de: #{context.test}")
+    {:ok, carrinho: %{itens: [], total: 0}}
+  end
+
+  test "carrinho começa vazio", %{carrinho: carrinho} do
+    assert carrinho.itens == []
+  end
+
+  test "catálogo veio do setup_all", %{catalogo: catalogo} do
+    assert catalogo["cafe"] == 12
+  end
+
+  test "on_exit roda no fim" do
+    on_exit(fn -> IO.puts(">> on_exit: limpando!") end)
+    assert 1 + 1 == 2
+  end
+end
+```
+
+Rodando, a saída mostra a sequência exata dos callbacks:
+
+```bash
+$ elixir setup_demo.exs
+Running ExUnit with seed: 930095, max_cases: 22
+
+>> setup_all rodou uma vez
+>> setup antes de: test carrinho começa vazio
+.>> setup antes de: test catálogo veio do setup_all
+.>> setup antes de: test on_exit roda no fim
+>> on_exit: limpando!
+.
+Finished in 0.07 seconds (0.07s on load, 0.00s async, 0.00s sync)
+3 tests, 0 failures
+```
+
+Leia a saída com calma: `setup_all` apareceu **uma única vez** no topo; o `setup` apareceu
+**antes de cada** teste; e o `on_exit` rodou **depois** do teste que o registrou. Os pontos
+(`.`) são cada teste passando.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esperar que um teste enxergue o estado deixado por outro.** Os testes do ExUnit são
+**isolados** e a ordem deles é **embaralhada** a cada execução (veja o `seed` na saída).
+Como o `setup` roda antes de cada um, cada teste recebe dados **frescos**. Se você criar um
+processo no `setup`, cada teste ganha o **seu**:
+
+```elixir
+setup do
+  {:ok, agente} = Agent.start_link(fn -> 0 end)
+  %{agente: agente}
+end
+
+test "incrementa de 0 para 1", %{agente: agente} do
+  Agent.update(agente, &(&1 + 1))
+  assert Agent.get(agente, & &1) == 1
+end
+
+test "começa em 0 de novo (isolado)", %{agente: agente} do
+  assert Agent.get(agente, & &1) == 0   # passa! é outro agente
+end
+```
+
+O segundo teste passa porque recebeu um **agente novo**, não o que o primeiro incrementou.
+Nunca dependa de "um teste preparar o estado para o próximo" — isso quebra assim que a ordem
+muda.
+:::
+
+Outros tropeços frequentes:
+
+- **Pedir no teste uma chave que o `setup` não devolveu.** O contexto é casado por pattern
+  matching. Se o setup devolveu `%{usuario: ...}` e o teste pede `%{produto: produto}`, o
+  match falha com um erro pouco óbvio:
+
+  ```bash
+  ** (FunctionClauseError) no function clause matching in ErroTest."test ..."/1
+  ```
+
+  Confira se a chave que você desestrutura no teste é **a mesma** que o callback colocou no
+  contexto.
+- **Devolver algo que não é map nem `{:ok, map}` no setup.** O retorno de um `setup` precisa
+  ser um map, uma lista de pares chave-valor ou `{:ok, ...}` com um deles. Devolver um
+  número ou uma string gera erro.
+- **Usar `setup_all` para estado que cada teste modifica.** Como ele roda uma vez só, o
+  recurso é compartilhado. Para algo fresco por teste, use `setup`.
+- **Esquecer o segundo parâmetro do teste.** Se você não precisa do contexto, escreva
+  `test "...", do: ...` sem argumento. Se precisa, **não** esqueça de declarar o
+  `%{...}` (ou `context`) — senão não há como acessar os dados.
+
+## ✏️ Exercícios
+
+Monte cada exercício em um arquivo `.exs` (começando com `ExUnit.start()`) e rode com
+`elixir arquivo.exs` **antes** de abrir a solução.
+
+**1. 🟢** Crie um módulo de teste `UsuarioTest` com um `setup` que devolva
+`{:ok, usuario: %{nome: "Ana", admin: false}}`. Escreva dois testes: um que verifica que o
+nome é `"Ana"` e outro que verifica que `admin` é `false`. Cada teste deve **receber o
+usuário pelo contexto**.
+
+**2. 🟢** Adicione ao módulo do exercício 1 um `setup_all` que devolva
+`{:ok, versao: "1.0"}`. Escreva um teste que verifique que `versao` vale `"1.0"`,
+recebendo-o pelo contexto. Confirme, com um `IO.puts` dentro do `setup_all`, que ele roda
+**uma vez só**.
+
+**3. 🟡** Crie um `ContaTest` com um `setup` que devolva uma conta com `saldo: 100`. Use um
+bloco `describe "após saque"` com um `setup` **local** que receba essa conta e devolva uma
+versão com `saldo: 70`. Dentro do `describe`, escreva um teste que afirme que o saldo é
+`70`. Fora dele, escreva um teste que afirme que o saldo é `100`.
+
+**4. 🟡** Escreva um teste com `@tag limite: 3` que leia `limite` do contexto e afirme que
+ele é igual a `3`. Em seguida, explique em uma frase por que a tag estava disponível no
+contexto.
+
+**5. 🔴** Crie um `setup` que use `start_supervised!({Agent, fn -> [] end})` para iniciar um
+agente de lista vazia, devolvendo-o no contexto como `:lista`. Escreva dois testes: o
+primeiro adiciona um item à lista e afirma que ela tem **1** elemento; o segundo afirma que
+a lista está **vazia**. Explique por que o segundo teste passa mesmo o primeiro tendo
+adicionado um item.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+ExUnit.start()
+
+defmodule UsuarioTest do
+  use ExUnit.Case
+
+  setup do
+    {:ok, usuario: %{nome: "Ana", admin: false}}
+  end
+
+  test "o nome é Ana", %{usuario: usuario} do
+    assert usuario.nome == "Ana"
+  end
+
+  test "não é admin", %{usuario: usuario} do
+    refute usuario.admin
+  end
+end
+```
+
+Usamos `refute` (o oposto de `assert`) para afirmar que `usuario.admin` é falso.
+
+**2.**
+
+```elixir
+ExUnit.start()
+
+defmodule UsuarioTest do
+  use ExUnit.Case
+
+  setup_all do
+    IO.puts(">> setup_all rodou")
+    {:ok, versao: "1.0"}
+  end
+
+  setup do
+    {:ok, usuario: %{nome: "Ana", admin: false}}
+  end
+
+  test "a versão é 1.0", %{versao: versao} do
+    assert versao == "1.0"
+  end
+end
+```
+
+Ao rodar, `>> setup_all rodou` aparece **uma única vez**, mesmo que haja vários testes — é
+essa a diferença para o `setup`, que apareceria antes de cada um.
+
+**3.**
+
+```elixir
+ExUnit.start()
+
+defmodule ContaTest do
+  use ExUnit.Case
+
+  setup do
+    {:ok, conta: %{saldo: 100}}
+  end
+
+  describe "após saque" do
+    setup %{conta: conta} do
+      {:ok, conta: %{conta | saldo: 70}}
+    end
+
+    test "saldo caiu para 70", %{conta: conta} do
+      assert conta.saldo == 70
+    end
+  end
+
+  test "fora do describe o saldo é 100", %{conta: conta} do
+    assert conta.saldo == 100
+  end
+end
+```
+
+O `setup` do `describe` recebe a conta de `saldo: 100` (vinda do `setup` de módulo) e devolve
+uma com `saldo: 70`. Esse encadeamento só vale **dentro** do bloco; o teste de fora vê os
+`100` originais.
+
+**4.**
+
+```elixir
+ExUnit.start()
+
+defmodule TagTest do
+  use ExUnit.Case
+
+  @tag limite: 3
+  test "lê o limite da tag", context do
+    assert context.limite == 3
+  end
+end
+```
+
+A tag ficou disponível porque o ExUnit **mescla os metadados de `@tag` no contexto** do
+teste — por isso `context.limite` existe sem nenhum `setup`.
+
+**5.**
+
+```elixir
+ExUnit.start()
+
+defmodule ListaTest do
+  use ExUnit.Case
+
+  setup do
+    lista = start_supervised!({Agent, fn -> [] end})
+    {:ok, lista: lista}
+  end
+
+  test "adiciona um item", %{lista: lista} do
+    Agent.update(lista, fn itens -> ["cafe" | itens] end)
+    assert length(Agent.get(lista, & &1)) == 1
+  end
+
+  test "começa vazia", %{lista: lista} do
+    assert Agent.get(lista, & &1) == []
+  end
+end
+```
+
+O segundo teste passa porque o `setup` roda **antes de cada teste** e inicia um **agente
+novo** a cada vez. O `start_supervised!` deixa o ExUnit cuidar do ciclo de vida do agente:
+ele é **desligado automaticamente** ao fim de cada teste, sem precisar de `on_exit` nem de
+`Agent.stop/1`. Assim, o item adicionado pelo primeiro teste vive num agente já encerrado; o
+segundo teste recebe outro agente, ainda vazio. É o isolamento entre testes em ação.
+
+</details>
+
+## 📎 Resumo
+
+- O callback **`setup`** roda **antes de cada teste**; o **`setup_all`** roda **uma vez** por
+  módulo. Use `setup` para estado fresco e isolado; `setup_all` para dados imutáveis e caros.
+- Um callback devolve dados no **contexto** como um map ou `{:ok, map}`; o teste os recebe
+  por **pattern matching** no segundo argumento (`test "...", %{chave: var} do`).
+- **`describe`** agrupa testes relacionados e pode ter um **`setup` local** que se encadeia
+  ao de módulo.
+- **`on_exit`** registra limpeza que roda **depois** do teste, mesmo em caso de falha — o
+  par do `@After` de POO.
+- **`start_supervised!/2`** inicia um processo (Agent, GenServer…) sob a árvore do ExUnit e o
+  **desliga sozinho** ao fim do teste, dispensando `on_exit` e `Agent.stop`.
+- **`@tag chave: valor`** injeta metadados no contexto, úteis para configurar setups e
+  filtrar execuções.
+- Testes são **isolados** e rodam em **ordem embaralhada**: nunca dependa de um teste deixar
+  estado para outro.
+
+## ➡️ Próximos passos
+
+Vimos como **preparar dados** para os testes. Mas há um tipo de teste que dispensa setup
+inteiro: aqueles que vivem dentro da própria documentação das suas funções. Na próxima lição
+veremos os **doctests** — exemplos no `@doc` que viram testes automaticamente.
+
+👉 [Doctests](./doctests)

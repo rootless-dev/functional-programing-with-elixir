@@ -1,0 +1,565 @@
+---
+sidebar_position: 2
+title: "ExUnit: o básico"
+description: "Escrever e rodar testes com o framework embutido: assert, refute e assert_raise."
+---
+
+# ExUnit: o básico
+
+Em Elixir você **não precisa instalar** uma biblioteca de testes: o framework já vem junto
+com a linguagem e se chama **ExUnit**. Nesta lição vamos escrever nossos primeiros testes,
+entender as três macros que você mais vai usar — `assert`, `refute` e `assert_raise` — e
+aprender a rodá-los. No fim, você vai conseguir testar qualquer código que escrever no curso.
+
+## 🎯 O que você vai aprender
+
+- Como o ExUnit se organiza: `test/test_helper.exs`, `ExUnit.start/0` e módulos com `use ExUnit.Case`.
+- Escrever testes com `test "descrição" do ... end`.
+- Verificar condições com **`assert`** e **`refute`**.
+- Usar `assert` junto com **pattern matching** para verificar a _forma_ de um resultado.
+- Esperar que um código **levante uma exceção** com **`assert_raise`**.
+- Ler uma **mensagem de falha** para descobrir o que deu errado.
+- Rodar testes com `mix test` — o arquivo inteiro, um arquivo só ou uma linha específica.
+
+## 📖 Anatomia de um teste
+
+Um teste em ExUnit vive dentro de um **módulo** que usa `ExUnit.Case`. Cada caso de teste é
+um bloco `test "descrição" do ... end`. Dentro dele, fazemos **afirmações** (_assertions_)
+sobre o comportamento do código: dizemos o que **esperamos** que seja verdade.
+
+```elixir
+defmodule CalculadoraTest do
+  use ExUnit.Case
+
+  test "soma de dois números" do
+    assert 2 + 3 == 5
+  end
+end
+```
+
+Três peças aparecem aqui:
+
+- **`use ExUnit.Case`** — injeta no módulo tudo que o ExUnit precisa (a macro `test`, as
+  macros `assert`/`refute`, e o registro automático dos testes).
+- **`test "soma de dois números" do`** — declara um caso de teste. A string é a descrição
+  que aparece quando o teste **falha**, então capriche nela: escreva o que o código _deveria_
+  fazer.
+- **`assert 2 + 3 == 5`** — a afirmação. Se a expressão for verdadeira (qualquer coisa que
+  não seja `false` nem `nil`), o teste passa; senão, falha.
+
+:::tip[Vindo de POO]
+Se você já usou **JUnit** (Java), **NUnit** ou **xUnit** (.NET), o ExUnit vai parecer
+familiar — ele é da mesma família "xUnit". O módulo de teste faz o papel da _test class_, e
+cada `test "..."` é um método anotado com `@Test` / `[Test]`. A diferença mais visível é que
+não existe `Assert.assertEquals(esperado, real)` com dois argumentos: em Elixir você escreve
+uma **expressão booleana normal** dentro de `assert`, e a macro é esperta o bastante para,
+quando falha, mostrar o lado esquerdo e o lado direito da comparação para você. Menos cerimônia,
+mais clareza.
+:::
+
+## 📖 Onde os testes ficam em um projeto
+
+Quando você cria um projeto com `mix new meu_app`, o Mix já monta a estrutura de testes:
+
+```bash
+meu_app/
+├── lib/
+│   └── meu_app.ex          # seu código
+└── test/
+    ├── meu_app_test.exs    # os testes (note a extensão .exs)
+    └── test_helper.exs     # configuração do ExUnit
+```
+
+Dois detalhes importantes:
+
+- Arquivos de teste terminam em **`.exs`** (script Elixir), não `.ex`. Eles não são
+  compilados para a aplicação final — só rodam durante os testes.
+- O **`test/test_helper.exs`** contém uma única linha que **liga** o ExUnit:
+
+```elixir
+# test/test_helper.exs
+ExUnit.start()
+```
+
+É o `ExUnit.start()` que inicia o "motor" que descobre e executa os testes. O `mix test`
+carrega esse arquivo **antes** de tudo.
+
+## 📖 Um arquivo `.exs` autocontido (para testar agora mesmo)
+
+Você ainda vai aprender a criar projetos com Mix. Enquanto isso, dá para escrever um arquivo
+**autocontido** que liga o ExUnit, define um módulo de teste e **roda sozinho** — basta
+executá-lo com `elixir`. Ótimo para experimentar.
+
+Crie um arquivo `calculadora_test.exs` com este conteúdo:
+
+```elixir
+# calculadora_test.exs
+ExUnit.start()
+
+defmodule CalculadoraTest do
+  use ExUnit.Case
+
+  test "soma de dois números" do
+    assert 2 + 3 == 5
+  end
+
+  test "lista vazia não tem nenhum elemento verdadeiro" do
+    refute Enum.any?([])
+  end
+
+  test "match no resultado" do
+    assert {:ok, valor} = {:ok, 42}
+    assert valor == 42
+  end
+end
+```
+
+E rode com:
+
+```bash
+elixir calculadora_test.exs
+```
+
+Saída:
+
+```bash
+Running ExUnit with seed: 475473, max_cases: 22
+
+...
+Finished in 0.04 seconds (0.04s on load, 0.00s async, 0.00s sync)
+3 tests, 0 failures
+```
+
+Cada **ponto** (`.`) é um teste que passou. No fim, o resumo: `3 tests, 0 failures`. Usaremos
+esse formato de arquivo único ao longo da lição para você poder colar e executar tudo.
+
+:::note[O que é esse `seed`?]
+Repare na primeira linha: `Running ExUnit with seed: 475473`. A cada execução o ExUnit
+**embaralha** a ordem dos testes, e o `seed` (semente) é o número que controla esse
+embaralhamento. Por que randomizar? Para **expor dependências de ordem**: se um teste só passa
+porque outro rodou antes dele, mais cedo ou mais tarde a ordem sorteada vai revelar o problema.
+Como o `seed` é impresso, você pode **reproduzir exatamente a mesma ordem** de uma execução que
+falhou rodando `mix test --seed 475473`. É o seu bilhete para investigar uma falha intermitente.
+Veremos isso em detalhe na lição de [testes assíncronos](./async-e-organizacao).
+:::
+
+:::note
+O `ExUnit.start()` precisa vir **antes** da definição dos módulos de teste, porque a macro
+`test` registra cada caso no motor que o `start` ligou. Em um projeto Mix de verdade, isso já
+está garantido pelo `test/test_helper.exs` — você não escreve `ExUnit.start()` em cada arquivo.
+:::
+
+## 📖 `assert`: o que deve ser verdade
+
+`assert` recebe uma expressão e exige que ela seja **verdadeira**. A mágica é que, quando a
+expressão é uma comparação como `a == b`, o ExUnit **decompõe** a falha e mostra os dois
+lados — você não precisa de uma função especial para isso.
+
+```elixir
+assert 2 + 3 == 5          # passa
+assert String.upcase("oi") == "OI"   # passa
+assert "ola" <> " mundo" == "ola mundo"  # passa
+```
+
+Quando falha, a mensagem é detalhada. Veja o que acontece com `assert 1 + 1 == 3`:
+
+```bash
+  1) test este vai falhar de propósito (CalculadoraTest)
+     calculadora_test.exs:23
+     Assertion with == failed
+     code:  assert 1 + 1 == 3
+     left:  2
+     right: 3
+     stacktrace:
+       calculadora_test.exs:24: (test)
+```
+
+Repare como o ExUnit mostra o **código** da afirmação, o valor do **`left`** (esquerda: 2) e
+do **`right`** (direita: 3). Em três linhas você já sabe exatamente o que estava errado, sem
+abrir um depurador.
+
+## 📖 `refute`: o que **não** deve ser verdade
+
+`refute` é o oposto de `assert`: ele exige que a expressão seja **falsa** (`false` ou `nil`).
+Use quando for mais natural afirmar uma negação.
+
+```elixir
+refute Enum.any?([])              # passa: lista vazia não tem nenhum elemento verdadeiro
+refute String.upcase("ola") == "ola"  # passa: "OLA" é diferente de "ola"
+refute 1 == 2                     # passa
+```
+
+Escolher entre `assert` e `refute` é questão de legibilidade. `refute condição` e
+`assert not condição` testam a mesma coisa, mas `refute` costuma ler melhor quando a intenção
+é "isto **não** deveria acontecer".
+
+## 📖 `assert` com pattern matching: verificando a _forma_
+
+Lembra do pattern matching? Você pode usá-lo dentro do `assert`. Em vez de só comparar com
+`==`, você afirma que o resultado **tem uma certa forma** — e, de quebra, liga variáveis que
+pode reusar nas afirmações seguintes.
+
+```elixir
+test "buscar usuário existente retorna {:ok, dado}" do
+  assert {:ok, usuario} = buscar_usuario(1)
+  assert usuario.nome == "Ana"
+end
+```
+
+A primeira linha faz duas coisas: garante que `buscar_usuario(1)` devolveu uma tupla
+`{:ok, _}` **e** liga `usuario` ao segundo elemento. Se a função tivesse devolvido
+`{:error, :not_found}`, o `assert` falharia ali mesmo, com uma mensagem de `match (=) failed`.
+
+:::tip[Vindo de POO]
+Em xUnit clássico, verificar "veio sucesso **e** o nome é Ana" normalmente exige duas
+asserções separadas e algum código para extrair o valor de dentro de um objeto `Result`. Em
+Elixir, `assert {:ok, usuario} = ...` faz a **verificação da forma** e a **extração do valor**
+de uma vez só — é o mesmo pattern matching que você usa no código de produção, agora a serviço
+do teste.
+:::
+
+## 📖 `assert_raise`: esperando uma exceção
+
+Às vezes o comportamento **correto** é levantar um erro. Para testar isso existe
+`assert_raise`: você passa o **tipo da exceção** esperada e uma **função** com o código que
+deveria explodir.
+
+```elixir
+test "divisão por zero levanta ArithmeticError" do
+  assert_raise ArithmeticError, fn -> 1 / 0 end
+end
+```
+
+O teste passa **somente se** a função levantar exatamente uma `ArithmeticError`. Se nada for
+levantado, ou se for levantada uma exceção de tipo diferente, o teste falha. Veja a mensagem
+quando esperamos um erro que **não** acontece (`assert_raise RuntimeError, fn -> 1 + 1 end`):
+
+```bash
+  1) test espera erro mas não acontece (RaiseTest)
+     raise_test.exs:6
+     Expected exception RuntimeError but nothing was raised
+     code: assert_raise RuntimeError, fn -> 1 + 1 end
+     stacktrace:
+       raise_test.exs:7: (test)
+```
+
+Há também uma versão com **três argumentos** que verifica a **mensagem** do erro (com uma
+string exata ou uma _regex_):
+
+```elixir
+assert_raise ArgumentError, "valor inválido", fn ->
+  raise ArgumentError, "valor inválido"
+end
+```
+
+## 📖 Mensagens de falha personalizadas
+
+Tanto `assert` quanto `refute` aceitam um **segundo argumento**: uma mensagem que aparece
+quando a afirmação falha. Use para deixar a falha mais clara em verificações que não são uma
+comparação óbvia.
+
+```elixir
+test "saldo precisa cobrir o saque" do
+  saldo = 100
+  assert saldo > 200, "saldo insuficiente: #{saldo}"
+end
+```
+
+Quando falha, sua mensagem substitui o relatório padrão:
+
+```bash
+  1) test saldo precisa cobrir o saque (MsgTest)
+     msg_test.exs:6
+     saldo insuficiente: 100
+     code: assert saldo > 200, "saldo insuficiente: #{saldo}"
+     stacktrace:
+       msg_test.exs:8: (test)
+```
+
+Na prática você raramente precisa disso para comparações com `==` (o relatório `left`/`right`
+já é ótimo), mas é útil para condições booleanas "puras" onde o ExUnit não tem o que decompor.
+
+## 📖 Rodando os testes com `mix test`
+
+Dentro de um projeto Mix, o comando é simplesmente:
+
+```bash
+mix test
+```
+
+Ele compila o projeto, carrega o `test_helper.exs` e roda **todos** os arquivos `*_test.exs`
+da pasta `test/`. Mas você nem sempre quer rodar tudo. Algumas variações muito úteis no dia a dia:
+
+```bash
+# Roda apenas um arquivo de teste
+mix test test/calculadora_test.exs
+
+# Roda apenas o teste que começa na linha 12 daquele arquivo
+mix test test/calculadora_test.exs:12
+
+# Mostra detalhes de cada teste, um por linha (modo verboso)
+mix test --trace
+
+# Repete os testes que falharam na última execução
+mix test --failed
+```
+
+Rodar **um arquivo** ou **uma linha** é o que mais acelera o desenvolvimento: você foca no
+teste que está escrevendo agora, sem esperar a suíte inteira. Guarde principalmente
+`mix test caminho:linha` — é o atalho que você mais vai usar.
+
+## 🧪 Experimente no IEx
+
+Diferente das outras lições, testes não são feitos para rodar linha a linha no IEx — eles
+vivem em arquivos. Então o "experimente" aqui é: salve o arquivo abaixo como `demo_test.exs`
+e rode com `elixir demo_test.exs`, observando a saída.
+
+```elixir
+# demo_test.exs
+ExUnit.start()
+
+defmodule DemoTest do
+  use ExUnit.Case
+
+  test "assert com comparação" do
+    assert 2 + 3 == 5
+  end
+
+  test "refute com negação" do
+    refute 1 == 2
+  end
+
+  test "assert com pattern matching" do
+    assert {:ok, v} = {:ok, 42}
+    assert v == 42
+  end
+
+  test "assert_raise pega a exceção" do
+    assert_raise ArithmeticError, fn -> 1 / 0 end
+  end
+
+  test "este falha de propósito" do
+    assert 1 + 1 == 3
+  end
+end
+```
+
+No terminal:
+
+```bash
+iex> # (na verdade, no shell normal, não no IEx)
+$ elixir demo_test.exs
+```
+
+Saída real (repare nos quatro pontos seguidos do relatório da falha):
+
+```bash
+Running ExUnit with seed: 501811, max_cases: 22
+
+....
+
+  1) test este falha de propósito (DemoTest)
+     demo_test.exs:23
+     Assertion with == failed
+     code:  assert 1 + 1 == 3
+     left:  2
+     right: 3
+     stacktrace:
+       demo_test.exs:24: (test)
+
+
+Finished in 0.04 seconds (0.04s on load, 0.00s async, 0.00s sync)
+5 tests, 1 failure
+```
+
+Experimente: troque `assert 1 + 1 == 3` por `assert 1 + 1 == 2` e rode de novo. O resultado
+vira `5 tests, 0 failures` e o relatório de falha desaparece.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer o `ExUnit.start()`** em um arquivo `.exs` autocontido. Sem ele, o motor nunca
+liga e **nenhum** teste roda — o arquivo simplesmente termina sem nada acontecer, o que
+engana muito. Em arquivo solto, sempre comece com `ExUnit.start()` antes dos módulos.
+:::
+
+Outros tropeços frequentes:
+
+- **Nomear o arquivo errado.** O `mix test` só descobre arquivos que terminam em
+  **`_test.exs`** dentro de `test/`. Um arquivo chamado `calculadora.exs` (sem o `_test`) é
+  ignorado pela suíte.
+- **Passar o código direto para `assert_raise`, sem função.** É `assert_raise Tipo, fn -> codigo end`.
+  Se você escrever `assert_raise ArithmeticError, 1 / 0`, o `1 / 0` é avaliado **antes** de
+  chegar ao `assert_raise` e a exceção escapa sem ser capturada. O código precisa estar
+  **dentro** da função anônima para ser executado pelo `assert_raise`.
+- **Confundir `=` com `==` dentro de `assert`.** `assert x == 1` **compara**; `assert x = 1`
+  faz **pattern matching** (e liga `x`). Ambos são válidos e úteis, mas significam coisas
+  diferentes — escolha conscientemente.
+- **Esperar que `refute` aceite "qualquer coisa diferente de true".** `refute` passa quando a
+  expressão é `false` **ou** `nil`. Qualquer outro valor (inclusive `0`, `""` ou `[]`, que são
+  _truthy_ em Elixir) **falha** o `refute`.
+
+## ✏️ Exercícios
+
+Para cada exercício, escreva um arquivo `.exs` autocontido (começando com `ExUnit.start()`) e
+rode com `elixir arquivo.exs`. Tente **antes** de abrir a solução.
+
+**1. 🟢** Escreva um módulo `CalcTest` com um teste chamado `"soma de inteiros"` que afirme,
+com `assert`, que `2 + 3` é igual a `5`. Rode e confirme que aparece `1 test, 0 failures`.
+
+**2. 🟢** No mesmo arquivo, adicione um teste usando **`refute`** que afirme que `1 + 1` **não**
+é menor que zero (`refute 1 + 1 < 0`).
+
+**3. 🟡** Crie um módulo `Conta` com a função `sacar/2` que devolve `{:ok, novo_saldo}` quando
+o valor cabe no saldo e `{:error, :saldo_insuficiente}` caso contrário. Escreva dois testes:
+um que use **`assert` com pattern matching** para checar que `sacar(100, 30)` devolve
+`{:ok, 70}`, e outro que use `assert ... ==` para checar que `sacar(100, 150)` devolve
+`{:error, :saldo_insuficiente}`.
+
+**4. 🟡** Escreva uma função `media/1` que calcule a média de uma lista de números. Adicione um
+teste com **`assert_raise`** garantindo que `media([])` (lista vazia) levanta `ArithmeticError`.
+
+**5. 🔴** Escreva um teste que **falhe de propósito** comparando `String.upcase("ola")` com
+`"ola"` usando `assert`. Rode, **leia** o relatório de falha e explique, em uma frase, o que
+os campos `left` e `right` mostraram.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1 e 2.** (no mesmo arquivo)
+
+```elixir
+# calc_test.exs
+ExUnit.start()
+
+defmodule CalcTest do
+  use ExUnit.Case
+
+  test "soma de inteiros" do
+    assert 2 + 3 == 5
+  end
+
+  test "soma não é negativa para entradas positivas" do
+    refute 1 + 1 < 0
+  end
+end
+```
+
+```bash
+$ elixir calc_test.exs
+Running ExUnit with seed: 0, max_cases: 22
+
+..
+Finished in 0.0 seconds (0.0s on load, 0.0s async, 0.0s sync)
+2 tests, 0 failures
+```
+
+**3.**
+
+```elixir
+# conta_test.exs
+defmodule Conta do
+  def sacar(saldo, valor) when valor <= saldo, do: {:ok, saldo - valor}
+  def sacar(_saldo, _valor), do: {:error, :saldo_insuficiente}
+end
+
+ExUnit.start()
+
+defmodule ContaTest do
+  use ExUnit.Case
+
+  test "sacar com saldo suficiente devolve {:ok, novo_saldo}" do
+    assert {:ok, 70} = Conta.sacar(100, 30)
+  end
+
+  test "sacar além do saldo devolve erro" do
+    assert Conta.sacar(100, 150) == {:error, :saldo_insuficiente}
+  end
+end
+```
+
+Os dois testes passam: `2 tests, 0 failures`. Note que no primeiro usamos `=` (pattern
+matching, que também checa a forma `{:ok, _}`) e no segundo usamos `==` (comparação direta).
+
+**4.**
+
+```elixir
+# media_test.exs
+defmodule Estatistica do
+  def media(lista), do: Enum.sum(lista) / length(lista)
+end
+
+ExUnit.start()
+
+defmodule EstatisticaTest do
+  use ExUnit.Case
+
+  test "média de uma lista comum" do
+    assert Estatistica.media([2, 4, 6]) == 4.0
+  end
+
+  test "média de lista vazia levanta ArithmeticError" do
+    assert_raise ArithmeticError, fn -> Estatistica.media([]) end
+  end
+end
+```
+
+`media([])` faz `0 / 0`, que levanta `ArithmeticError` — exatamente o que o `assert_raise`
+espera. Resultado: `2 tests, 0 failures`.
+
+**5.**
+
+```elixir
+# falha_test.exs
+ExUnit.start()
+
+defmodule FalhaTest do
+  use ExUnit.Case
+
+  test "upcase deveria mudar a string (falha de propósito)" do
+    assert String.upcase("ola") == "ola"
+  end
+end
+```
+
+Relatório da falha:
+
+```bash
+  1) test upcase deveria mudar a string (falha de propósito) (FalhaTest)
+     falha_test.exs:6
+     Assertion with == failed
+     code:  assert String.upcase("ola") == "ola"
+     left:  "OLA"
+     right: "ola"
+     stacktrace:
+       falha_test.exs:7: (test)
+```
+
+O `left` mostrou `"OLA"` (o resultado real de `String.upcase("ola")`) e o `right` mostrou
+`"ola"` (o valor com que comparamos) — eram diferentes, então a afirmação falhou.
+
+</details>
+
+## 📎 Resumo
+
+- O **ExUnit** já vem com o Elixir: testes ficam em arquivos `*_test.exs` na pasta `test/`,
+  e o `ExUnit.start()` (em `test/test_helper.exs`) liga o motor.
+- Um módulo de teste usa **`use ExUnit.Case`**; cada caso é um bloco `test "descrição" do ... end`.
+- **`assert`** exige que a expressão seja verdadeira; **`refute`** exige que seja falsa
+  (`false` ou `nil`). Em falhas com `==`, o ExUnit mostra **`left`** e **`right`**.
+- `assert` aceita **pattern matching** (`assert {:ok, v} = ...`): verifica a forma **e** liga
+  variáveis de uma vez.
+- **`assert_raise Tipo, fn -> ... end`** testa que um código levanta uma exceção; o código
+  precisa estar **dentro** da função anônima.
+- Rode com **`mix test`** — e use **`mix test arquivo:linha`** para focar em um teste só.
+- Para experimentar fora de um projeto, escreva um `.exs` autocontido começando com
+  `ExUnit.start()` e rode com `elixir arquivo.exs`.
+
+## ➡️ Próximos passos
+
+Você já sabe afirmar coisas sobre o seu código. Mas muitos testes precisam de **preparação**:
+criar dados, abrir conexões, montar um estado inicial repetido. Na próxima lição vamos ver
+como o ExUnit ajuda com isso através de `setup`, `setup_all` e o contexto compartilhado —
+o equivalente às _fixtures_ que você talvez conheça de outras linguagens.
+
+👉 [Setup e fixtures](./setup-e-fixtures)
