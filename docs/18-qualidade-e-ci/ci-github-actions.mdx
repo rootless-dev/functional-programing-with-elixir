@@ -1,0 +1,685 @@
+---
+sidebar_position: 3
+title: "CI/CD com GitHub Actions"
+description: "Um pipeline de Integração Contínua completo para Elixir/Phoenix no GitHub Actions: setup-beam, cache de deps e PLT em 2 níveis, format, Credo, Dialyzer, Sobelow, mix deps.audit, testes com Postgres e cobertura com piso."
+---
+
+# CI/CD com GitHub Actions
+
+Você já tem as ferramentas de qualidade separadas: `mix format`, `mix credo`, `mix dialyzer`,
+`mix test`. Rodar cada uma na sua máquina é ótimo, mas depende de você **lembrar** de rodar — e
+de rodar com o mesmo ambiente que todo mundo. **Integração Contínua (CI)** resolve isso: um robô
+roda **todas** essas verificações a cada `push` e a cada Pull Request, em um ambiente limpo e
+reprodutível. Se algo quebra, o PR fica vermelho e ninguém faz merge. Nesta lição montamos esse
+robô passo a passo no **GitHub Actions**.
+
+## 🎯 O que você vai aprender
+
+- O que é um **workflow** do GitHub Actions e como o arquivo `.github/workflows/ci.yml` é estruturado.
+- Como instalar Elixir/OTP no runner com a action oficial **`erlef/setup-beam`**.
+- Como **cachear** `deps`, `_build` e o **PLT do Dialyzer** (em **dois níveis**: core e local)
+  para deixar o CI rápido.
+- Como subir um **service container de Postgres** para rodar os testes com banco de verdade.
+- A ordem certa dos passos: `deps.get`, `format --check`, `credo --strict`, `dialyzer`,
+  **segurança** (`sobelow` + `deps.audit`) e `coveralls` (cobertura **com piso**).
+- **Matriz de versões**, **`fail-fast`**, **separação de jobs** com `needs:`, **Dependabot** e o
+  caminho que liga o CI ao **deploy**.
+
+## 📖 O modelo mental: workflow, job, step
+
+Antes do YAML, três palavras. Um **workflow** é um arquivo `.yml` dentro de `.github/workflows/`
+que descreve _quando_ rodar e _o que_ rodar. Cada workflow tem um ou mais **jobs**, que rodam em
+máquinas isoladas (os _runners_). Cada job tem uma sequência de **steps** (passos) — comandos de
+shell ou _actions_ reutilizáveis. Se qualquer step falhar (código de saída diferente de zero), o
+job inteiro fica vermelho.
+
+O gatilho mais comum: rodar em todo `push` e em todo `pull_request`. A peça central de um job
+Elixir é a action **`erlef/setup-beam`**, mantida pela _Erlang Ecosystem Foundation_, que instala
+as versões exatas de Erlang/OTP e Elixir que você pedir — assim o CI usa **as mesmas versões** que
+você tem localmente (no nosso caso, Elixir 1.19 / OTP 28).
+
+:::note Por que um ambiente limpo importa
+Na sua máquina, `deps` já está baixado, `_build` já está compilado e talvez você tenha uma versão
+de OTP diferente da do colega. O CI começa do zero todas as vezes: clona o repositório, instala a
+BEAM, baixa dependências e compila. Se o build passa lá, passa em qualquer lugar — é a definição de
+"reprodutível".
+:::
+
+## 📖 O arquivo `ci.yml` completo
+
+Aqui está um pipeline de CI completo para um projeto **Phoenix** (com Ecto/Postgres). Leia os
+comentários: cada bloco é explicado logo abaixo do arquivo. Como YAML é **sensível à indentação**
+(dois espaços por nível, nunca tabs), o arquivo inteiro vai num único bloco para você copiar tal e qual.
+
+```yaml
+# .github/workflows/ci.yml
+name: CI
+
+# Quando rodar: a cada push na main e a cada Pull Request que aponte para a main.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Permissões do token do GitHub (princípio do menor privilégio).
+# `mix dialyzer --format github` e os reports do CI escrevem ANNOTATIONS no PR,
+# o que exige permissão de escrita em checks e pull-requests.
+permissions:
+  contents: read
+  checks: write
+  pull-requests: write
+
+# Cancela execuções antigas do mesmo branch/PR quando um novo push chega.
+# Economiza minutos de runner e dá feedback só do commit mais recente.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build e Test (OTP ${{ matrix.otp }} / Elixir ${{ matrix.elixir }})
+    runs-on: ubuntu-latest
+
+    # MIX_ENV=test vale para todos os steps deste job.
+    env:
+      MIX_ENV: test
+      # A app de teste lê DATABASE_URL em config/test.exs (veja explicacao abaixo).
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/meu_app_test
+
+    # Matriz de versoes: roda o job uma vez para cada combinacao.
+    strategy:
+      # fail-fast: false faz TODAS as combinacoes rodarem ate o fim,
+      # mesmo que uma falhe — voce ve todos os problemas de uma vez.
+      fail-fast: false
+      matrix:
+        include:
+          - otp: "28.0"
+            elixir: "1.19"
+
+    # Service container: um Postgres efemero que sobe junto com o job.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: meu_app_test
+        ports:
+          - 5432:5432
+        # Healthcheck: o job so segue quando o Postgres responde.
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      # 1. Clona o repositorio no runner.
+      - name: Checkout do codigo
+        uses: actions/checkout@v4
+
+      # 2. Instala Erlang/OTP e Elixir nas versoes da matriz.
+      - name: Instalar BEAM (Erlang + Elixir)
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ matrix.otp }}
+          elixir-version: ${{ matrix.elixir }}
+
+      # 3. Cache de deps e _build. A chave inclui o hash do mix.lock:
+      #    se as dependencias nao mudaram, restaura tudo em segundos.
+      - name: Cache de deps e _build
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-mix-${{ matrix.otp }}-${{ matrix.elixir }}-${{ hashFiles('**/mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mix-${{ matrix.otp }}-${{ matrix.elixir }}-
+
+      # 4. Baixa as dependencias declaradas no mix.exs/mix.lock.
+      - name: Baixar dependencias
+        run: mix deps.get
+
+      # 5. Compila com warnings tratados como erros: um warning quebra o build.
+      - name: Compilar (warnings como erros)
+        run: mix compile --warnings-as-errors
+
+      # 6. Verifica formatacao SEM reformatar: falha se algo esta fora do padrao.
+      - name: Checar formatacao
+        run: mix format --check-formatted
+
+      # 7. Analise estatica de estilo/consistencia. --strict eleva o rigor.
+      - name: Credo (analise estatica)
+        run: mix credo --strict
+
+      # 8a. Cache do PLT *core* (stdlib do Erlang/Elixir). Muda so quando a
+      #     VERSAO de OTP/Elixir muda — por isso a chave NAO inclui o mix.lock.
+      - name: Cache do PLT core (OTP/Elixir)
+        uses: actions/cache@v4
+        with:
+          path: priv/plts/core
+          key: ${{ runner.os }}-plt-core-${{ matrix.otp }}-${{ matrix.elixir }}
+
+      # 8b. Cache do PLT *local* (suas dependencias). Muda quando o mix.lock
+      #     muda — por isso a chave inclui hashFiles('**/mix.lock').
+      - name: Cache do PLT local (deps)
+        uses: actions/cache@v4
+        with:
+          path: priv/plts/local
+          key: ${{ runner.os }}-plt-local-${{ matrix.otp }}-${{ matrix.elixir }}-${{ hashFiles('**/mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-plt-local-${{ matrix.otp }}-${{ matrix.elixir }}-
+
+      # 9. Constroi o PLT (so se o cache nao trouxe). Separar este passo
+      #    deixa o log claro: voce ve "quanto" custou montar o PLT.
+      - name: Construir PLT do Dialyzer
+        run: mix dialyzer --plt
+
+      # 10. Roda o Dialyzer de fato (analise de tipos/erros sutis).
+      #     --format github emite annotations no PR (precisa de checks: write).
+      - name: Dialyzer (analise de tipos)
+        run: mix dialyzer --format github
+
+      # 11. Seguranca: scanner estatico do Phoenix. --exit low falha em
+      #     QUALQUER achado (limiar de CONFIANCA low ou acima).
+      - name: Sobelow (seguranca Phoenix)
+        run: mix sobelow --exit low
+
+      # 12. Seguranca: CVEs conhecidos nas dependencias (le o mix.lock).
+      - name: Auditoria de dependencias
+        run: mix deps.audit
+
+      # 13. Prepara o banco de teste (cria + migra).
+      - name: Preparar banco de teste
+        run: mix ecto.create && mix ecto.migrate
+
+      # 14. Roda a suite COM COBERTURA via excoveralls. mix coveralls aplica
+      #     o piso `minimum_coverage` do coveralls.json (o que `mix test --cover`
+      #     NAO faz). --warnings-as-errors tambem aqui.
+      - name: Rodar testes com cobertura
+        run: mix coveralls --warnings-as-errors
+```
+
+### Lendo o arquivo de cima para baixo
+
+- **`on:`** define os gatilhos. Aqui: `push` na `main` e `pull_request` que mira a `main`. Em PRs, o
+  CI roda **antes** do merge, que é o ponto.
+- **`concurrency:`** com `cancel-in-progress: true` mata builds antigos do mesmo branch quando você
+  faz um novo `push`. Sem isso, três commits seguidos gastariam três runners em paralelo para o
+  mesmo branch.
+- **`env:`** no nível do job define variáveis para **todos** os steps. `MIX_ENV: test` garante que
+  tudo roda no ambiente de teste, e `DATABASE_URL` aponta para o Postgres do _service container_.
+- **`services:`** sobe o Postgres efêmero (mais sobre isso adiante). O `--health-cmd` faz o job
+  **esperar** o banco aceitar conexões antes de prosseguir — sem ele, `mix ecto.create` poderia
+  rodar antes de o Postgres estar pronto e falhar de forma intermitente (_flaky_).
+- **Steps 1–2** preparam a máquina: `checkout` traz o código e `setup-beam` instala a BEAM.
+- **Steps 3–5** resolvem dependências e compilam. `--warnings-as-errors` é um pequeno ato de
+  disciplina enorme: um aviso de função não usada ou variável esquecida **falha o CI**, então a
+  base de código não acumula avisos.
+- **Steps 6–7** são as travas de estilo: formatação e Credo (a lição anterior do módulo).
+- **Steps 8a–10** são o Dialyzer, com cache de PLT em **dois níveis** (core e local — explicado
+  já já).
+- **Steps 11–12** são as travas de **segurança**: `mix sobelow --exit low` (scanner do Phoenix)
+  e `mix deps.audit` (CVEs nas dependências). Assim o CI executa o portão **inteiro**, incluindo
+  segurança — e não só o que a lição anterior rodava localmente.
+- **Steps 13–14** criam o banco, migram e rodam os testes **com cobertura** via
+  `mix coveralls`, que aplica o piso de cobertura (`mix test --cover` sozinho **não** aplica).
+
+## 📖 O `mix.exs` precisa colaborar
+
+O `ci.yml` chama `mix dialyzer` e `mix credo`, mas essas tasks só existem se as **dependências**
+estiverem declaradas. No projeto, garanta:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    # ... suas deps de runtime ...
+    {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+    # :test também, porque o CI roda `mix dialyzer` com MIX_ENV=test.
+    {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+    # Travas de segurança que o ci.yml executa (Sobelow e mix deps.audit):
+    {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false},
+    {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
+    # Cobertura com piso configurável (mix coveralls):
+    {:excoveralls, "~> 0.18", only: :test}
+  ]
+end
+
+def project do
+  [
+    # ...
+    test_coverage: [tool: ExCoveralls],
+    dialyzer: [
+      # PLT em DOIS diretórios separados, para o cache de 2 níveis do ci.yml:
+      #   core  -> stdlib OTP/Elixir (muda só com a versão da BEAM)
+      #   local -> suas dependências (muda com o mix.lock)
+      plt_core_path: "priv/plts/core",
+      plt_local_path: "priv/plts/local"
+    ]
+  ]
+end
+```
+
+O segredo do cache do PLT está em **onde** o PLT é gravado: separamos `priv/plts/core` (estável)
+de `priv/plts/local` (volátil) no `mix.exs` e cacheamos **cada um** com sua própria chave no
+`ci.yml`. Se os caminhos não combinarem, o cache nunca acerta e o Dialyzer reconstrói o PLT do
+zero toda vez (3–5 minutos jogados fora a cada build).
+
+## 📖 O service container de Postgres
+
+`mix test` numa app Phoenix precisa de um banco real. O bloco `services:` faz o GitHub subir um
+contêiner Docker de Postgres **só para a duração do job** e o derruba ao final. Repare em três
+pontos que ligam o contêiner ao seu código:
+
+1. **As credenciais batem.** `POSTGRES_USER`, `POSTGRES_PASSWORD` e `POSTGRES_DB` no contêiner são
+   os mesmos que aparecem na `DATABASE_URL` do job.
+2. **A porta é exposta** (`5432:5432`), então a app conecta em `localhost:5432`.
+3. **`config/test.exs` lê a URL.** Sua app precisa honrar `DATABASE_URL` no ambiente de teste:
+
+```elixir
+# config/test.exs
+config :meu_app, MeuApp.Repo,
+  # Em CI, DATABASE_URL existe; localmente, cai no fallback.
+  url:
+    System.get_env("DATABASE_URL") ||
+      "postgres://postgres:postgres@localhost/meu_app_test",
+  pool: Ecto.Adapters.SQL.Sandbox,
+  pool_size: System.schedulers_online() * 2
+```
+
+O `Ecto.Adapters.SQL.Sandbox` é o que permite testes `async: true` com isolamento por transação —
+cada teste roda numa transação que dá `rollback` no fim, então um teste nunca vê os dados de outro.
+
+:::tip[Vindo de POO]
+Se você vem de **Jenkins**, **GitLab CI** ou **Azure Pipelines**, o conceito é o mesmo, só muda o
+vocabulário e a sintaxe:
+
+| Conceito | GitHub Actions | GitLab CI | Jenkins (Declarative) |
+|---|---|---|---|
+| Arquivo | `.github/workflows/ci.yml` | `.gitlab-ci.yml` | `Jenkinsfile` |
+| Unidade de execução | _job_ | _job_ | _stage_/`steps` |
+| Passo reutilizável | _action_ (`uses:`) | `include:`/template | _plugin_/`shared library` |
+| Banco efêmero p/ teste | `services:` | `services:` | `docker.image().withRun` |
+| Cache entre execuções | `actions/cache` | `cache:` | _plugin_ / workspace |
+| Matriz de versões | `strategy.matrix` | `parallel.matrix` | `matrix {}` |
+
+A grande diferença vinda do mundo Java/.NET é o que você **roda**: em vez de `mvn verify` ou
+`dotnet test` cobrindo tudo, no Elixir você encadeia tasks pequenas e explícitas
+(`format --check`, `credo`, `dialyzer`, `test`), cada uma com um propósito claro. É a mesma filosofia
+de "funções pequenas e compostas" do Elixir, aplicada ao pipeline. E `setup-beam` é o equivalente
+direto ao `actions/setup-java` ou `setup-dotnet`: garante a runtime certa antes de tudo.
+:::
+
+## 📖 PLT do Dialyzer: por que cachear é obrigatório
+
+O Dialyzer não analisa só o **seu** código: ele constrói uma **PLT** (_Persistent Lookup Table_) com
+informações de tipo de toda a biblioteca padrão do Erlang/Elixir **e** das suas dependências. Montar
+essa tabela do zero leva **minutos**.
+
+**Por que dois níveis de cache?** A PLT tem duas partes que mudam em ritmos **diferentes**:
+
+- **PLT core** (`priv/plts/core`): os tipos da _stdlib_ do Erlang/OTP e do Elixir. Só mudam quando
+  você troca a **versão** da BEAM — uma vez a cada muitos meses. A chave de cache, portanto, inclui
+  só `matrix.otp` e `matrix.elixir`, **sem** o `mix.lock`. É um cache muito estável: quase sempre
+  acerta.
+- **PLT local** (`priv/plts/local`): os tipos das **suas dependências**. Mudam sempre que você
+  adiciona ou atualiza uma dep — ou seja, quando o `mix.lock` muda. Por isso a chave **inclui**
+  `hashFiles('**/mix.lock')`.
+
+Separar os dois é o que dá a vantagem: trocar uma dependência invalida só o PLT local (rápido de
+reconstruir), enquanto o PLT core — a parte mais pesada — continua vindo do cache intacto. Se os
+dois compartilhassem o **mesmo** diretório e a **mesma** chave, qualquer mudança no `mix.lock`
+jogaria fora a parte estável também, anulando o ganho.
+
+O fluxo no CI fica assim:
+
+- Cache **acertou** (deps não mudaram): `mix dialyzer --plt` vê que o PLT já existe e termina na
+  hora; `mix dialyzer` roda a análise em segundos.
+- Cache **errou** só no `mix.lock`: o **core** vem do cache; só o **local** é reconstruído e
+  regravado.
+- Cache **errou** na versão da BEAM: ambos são reconstruídos e regravados para o próximo build.
+
+:::info Separar `--plt` da análise
+Note que rodamos `mix dialyzer --plt` (passo 9) **antes** de `mix dialyzer` (passo 10). Isso é só
+clareza de log: você vê exatamente quanto custou montar o PLT separado de quanto custou a análise.
+Funciona em um passo só também, mas separar ajuda a diagnosticar lentidão.
+:::
+
+## 📖 Matriz de versões e `fail-fast`
+
+A `strategy.matrix` roda o **mesmo** job para cada combinação de versões. No exemplo deixamos só uma
+(`OTP 28.0` / `Elixir 1.19`), mas testar contra mais de uma versão é trivial — útil para libraries
+que precisam suportar várias releases:
+
+```yaml
+strategy:
+  fail-fast: false
+  matrix:
+    include:
+      - otp: "27.0"
+        elixir: "1.18"
+      - otp: "28.0"
+        elixir: "1.19"
+```
+
+`fail-fast` controla o que acontece quando **uma** combinação falha:
+
+- `fail-fast: true` (padrão) → assim que uma combinação falha, o GitHub **cancela** as outras.
+  Mais rápido e barato, mas você vê só o primeiro problema.
+- `fail-fast: false` → **todas** as combinações rodam até o fim. Você descobre, num build só, que
+  "falha no OTP 27 mas passa no 28" — informação valiosa que `true` esconderia.
+
+Para uma app de produto (uma versão alvo), `true` é ok. Para uma _library_ multi-versão, prefira
+`false`.
+
+## 📖 Um job ou vários? Separando com `needs:`
+
+O `ci.yml` acima coloca **tudo num job só** (`test`), de cima a baixo. É o jeito mais simples e
+funciona muito bem para um projeto pequeno ou médio. Mas, conforme o pipeline cresce, você pode
+querer **quebrar em jobs separados** — por exemplo, `lint` (format + Credo), `dialyzer` e `test`
+— e encadeá-los com a chave `needs:`:
+
+```yaml
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      # ... setup-beam, cache, deps.get ...
+      - run: mix format --check-formatted
+      - run: mix credo --strict
+
+  dialyzer:
+    runs-on: ubuntu-latest
+    steps:
+      # ... setup-beam, cache do PLT, deps.get ...
+      - run: mix dialyzer --format github
+
+  test:
+    # `needs:` faz este job esperar lint e dialyzer passarem antes de comecar.
+    needs: [lint, dialyzer]
+    runs-on: ubuntu-latest
+    steps:
+      # ... Postgres, deps.get, ecto.create, coveralls ...
+      - run: mix coveralls
+```
+
+O **trade-off**: jobs separados rodam em **paralelo** (lint, dialyzer e test ao mesmo tempo, se
+você não usar `needs:`), dão um feedback visual mais granular ("o que falhou foi o Credo, não o
+Dialyzer") e permitem dar `needs:` só onde faz sentido. O **custo** é que cada job começa do zero
+numa máquina nova: precisa repetir `checkout`, `setup-beam`, restaurar cache e às vezes
+**recompilar** — o que pode ficar mais lento e gastar mais minutos de runner do que um job único.
+Comece com um job só; separe quando o tempo total e a granularidade do feedback justificarem.
+
+## 📖 Dependabot: atualizações automáticas de dependências
+
+O `mix deps.audit` **avisa** sobre vulnerabilidades, mas não as **corrige**. Quem automatiza a
+correção é o **Dependabot**, embutido no GitHub: você versiona um `.github/dependabot.yml` e ele
+abre _pull requests_ atualizando dependências desatualizadas ou com CVE — cada PR já dispara o seu
+CI, então você só faz merge se ficar verde.
+
+```yaml
+# .github/dependabot.yml
+version: 2
+updates:
+  - package-ecosystem: "mix"        # ecossistema Elixir/Hex
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "github-actions"  # mantém as actions (checkout, cache...) atuais
+    directory: "/"
+    schedule:
+      interval: "weekly"
+```
+
+São dois ecossistemas que valem a pena: `mix` (suas deps) e `github-actions` (as próprias actions
+do workflow, para não ficarem presas em majors antigos).
+
+## 🧪 Experimente no IEx
+
+CI roda no shell, não no IEx — mas todas as tasks que o pipeline executa são as mesmas que você roda
+na sua máquina. Rode **localmente** o que o CI vai cobrar e você nunca será pego de surpresa por um
+build vermelho:
+
+```elixir
+# No terminal, na raiz do projeto:
+
+# 1. A formatacao esta no padrao? (o mesmo que o CI checa)
+$ mix format --check-formatted
+# => (sem saida e codigo 0 = ok; se houver desvio, lista os arquivos)
+
+# 2. O Credo aprova, no modo estrito?
+$ mix credo --strict
+# => Checking 42 files ...
+# =>   ... (lista de issues, se houver)
+# => Analysis took 0.4 seconds
+
+# 3. O Dialyzer encontra inconsistencias de tipo?
+$ mix dialyzer
+# => Total errors: 0, Skipped: 0, Unnecessary Skips: 0
+# => done (passed successfully)
+
+# 4. Os testes passam, com cobertura acima do piso? (mix coveralls aplica o
+#    minimum_coverage do coveralls.json; mix test --cover NAO aplica)
+$ MIX_ENV=test mix coveralls
+# => Finished in 1.2 seconds
+# => 47 tests, 0 failures
+# =>
+# => ----------------
+# => COV    FILE                        LINES RELEVANT   MISSED
+# => 100.0% lib/meu_app/contas.ex          80       22        0
+# =>  92.3% lib/meu_app/catalogo.ex        85       26        2
+# => [TOTAL]  96.1%
+# => ----------------
+```
+
+Dica de ouro: crie um _alias_ no `mix.exs` que roda **toda** a checagem de uma vez, espelhando o CI:
+
+```elixir
+# mix.exs, dentro de project() -> aliases:
+defp aliases do
+  [
+    # `mix ci` localmente faz o que o pipeline faz, na mesma ordem (fail fast).
+    ci: [
+      "format --check-formatted",
+      "credo --strict",
+      "dialyzer",
+      "sobelow --exit low",
+      "deps.audit",
+      "coveralls"
+    ]
+  ]
+end
+```
+
+Agora `mix ci` no seu terminal reproduz o pipeline. Se passar localmente, passa no GitHub.
+
+:::note `--warnings-as-errors` é política do CI
+Repare que o alias local **não** usa `--warnings-as-errors`: no CI, `mix compile
+--warnings-as-errors` e `mix coveralls --warnings-as-errors` transformam **qualquer** aviso em
+falha — ótimo para a nuvem, irritante para iterar na máquina. A regra é única em todo o módulo:
+a flag mora no **`ci.yml`**; o `mix ci` local **pode** espelhá-la (basta acrescentar
+`--warnings-as-errors` à etapa `coveralls`) se o time quiser rigor máximo, mas o CI é a fonte da
+verdade.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer o `--check-formatted`.** Rodar `mix format` no CI **reformata** os arquivos e sai com
+  código 0 — sempre verde, sempre inútil. O que valida é `mix format --check-formatted`, que **não**
+  altera nada e falha com:
+  `** (Mix) mix format failed due to --check-formatted.` seguido da lista de arquivos fora do padrão.
+  Leia a mensagem: ela diz exatamente quais arquivos rodar `mix format` corrige.
+
+- **Service container sem healthcheck.** Sem o `--health-cmd`, `mix ecto.create` pode rodar antes
+  de o Postgres aceitar conexões e estourar:
+  `** (DBConnection.ConnectionError) connection refused - :econnrefused`.
+  É um erro **intermitente** (passa às vezes), o pior tipo. O `--health-retries` resolve.
+
+- **Cache de PLT em caminho diferente do `mix.exs`.** Se o `ci.yml` cacheia `priv/plts/core` e
+  `priv/plts/local` mas o `mix.exs` não configurou `plt_core_path`/`plt_local_path` para esses
+  mesmos diretórios, o Dialyzer grava o PLT no diretório padrão e o cache **nunca acerta** — o
+  build fica eternamente lento sem erro aparente. Os caminhos precisam ser idênticos dos dois lados.
+
+- **Confiar no cache para correção, não só velocidade.** O cache de `deps`/`_build` é otimização.
+  Se você vir erros bizarros ("módulo não existe" depois de mudar deps), um cache velho pode estar
+  no meio. A chave com `hashFiles('**/mix.lock')` invalida o cache quando o `mix.lock` muda — por
+  isso **sempre** comite o `mix.lock`.
+
+- **`mix deps.get` falhando por `mix.lock` desatualizado.** Em CI, se o `mix.exs` pede uma versão
+  que o `mix.lock` não tem, aparece:
+  `Unchecked dependencies for environment test` ou um aviso de lock desatualizado. Rode
+  `mix deps.get` localmente e **comite o `mix.lock` atualizado**.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Você pode validar a sintaxe do YAML com qualquer linter
+(`yamllint`) ou simplesmente abrindo um PR de teste.
+
+**1. 🟢** Escreva o cabeçalho de um workflow chamado `CI` que rode em todo `push` para o branch
+`main` **e** em todo `pull_request` para `main`. (Só o `name:` e o `on:`.)
+
+**2. 🟡** Adicione um step de cache para `deps` e `_build` cuja chave invalide quando o `mix.lock`
+mudar, e que use `restore-keys` para reaproveitar um cache parcial quando a chave exata não existir.
+
+**3. 🟡** Escreva o bloco `services:` de um Postgres 16 com usuário `postgres`, senha `postgres`,
+banco `loja_test`, porta `5432` exposta e um healthcheck com `pg_isready`. Depois escreva a linha
+`DATABASE_URL` que combina com ele.
+
+**4. 🔴** Defina uma `strategy.matrix` que teste **duas** combinações
+(`OTP 27.0`/`Elixir 1.18` e `OTP 28.0`/`Elixir 1.19`) e configure o pipeline para que, se uma falhar,
+a outra **continue** rodando. Explique em uma frase por que você escolheu esse valor de `fail-fast`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+```
+
+`on:` aceita uma lista de eventos. Aqui usamos a forma de mapa para filtrar por branch: o workflow
+só dispara em `push`/`pull_request` que envolvam a `main`.
+
+**2.**
+
+```yaml
+- name: Cache de deps e _build
+  uses: actions/cache@v4
+  with:
+    path: |
+      deps
+      _build
+    key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
+    restore-keys: |
+      ${{ runner.os }}-mix-
+```
+
+A `key` muda sempre que o `mix.lock` muda (graças ao `hashFiles`), forçando um cache novo. Quando a
+`key` exata não existe, o `restore-keys` casa pelo prefixo `${{ runner.os }}-mix-` e restaura o
+cache mais recente que bate — assim você aproveita as deps já baixadas mesmo após uma pequena
+mudança no lock.
+
+**3.**
+
+```yaml
+services:
+  postgres:
+    image: postgres:16-alpine
+    env:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: loja_test
+    ports:
+      - 5432:5432
+    options: >-
+      --health-cmd "pg_isready -U postgres"
+      --health-interval 10s
+      --health-timeout 5s
+      --health-retries 5
+```
+
+E a URL correspondente (no `env:` do job):
+
+```yaml
+env:
+  DATABASE_URL: postgres://postgres:postgres@localhost:5432/loja_test
+```
+
+O usuário, a senha e o nome do banco na URL precisam ser **exatamente** os do contêiner; o host é
+`localhost` porque a porta `5432` foi exposta para o runner.
+
+**4.**
+
+```yaml
+strategy:
+  fail-fast: false
+  matrix:
+    include:
+      - otp: "27.0"
+        elixir: "1.18"
+      - otp: "28.0"
+        elixir: "1.19"
+```
+
+Escolhi `fail-fast: false` porque, testando **múltiplas versões**, quero saber se a falha é em
+**todas** ou só em uma combinação específica — com `true`, o GitHub cancelaria as outras assim que a
+primeira falhasse e eu perderia essa informação.
+
+</details>
+
+## 📌 Resumo
+
+| Peça | Para que serve |
+|---|---|
+| `.github/workflows/ci.yml` | Arquivo do pipeline; roda em `push`/`pull_request`. |
+| `permissions:` | Mínimo necessário; `checks/pull-requests: write` p/ as annotations do `--format github`. |
+| `erlef/setup-beam` | Instala Erlang/OTP + Elixir nas versões exatas. |
+| `actions/cache` (deps/_build) | Acelera o build; chave com `hashFiles('**/mix.lock')`. |
+| `actions/cache` (PLT core/local) | Cache em **2 níveis**: core (estável, por versão) e local (por `mix.lock`). |
+| `services: postgres` | Banco efêmero para os testes; precisa de healthcheck. |
+| `mix format --check-formatted` | **Verifica** formatação sem alterar arquivos. |
+| `mix credo --strict` | Análise estática de estilo/consistência, modo rigoroso. |
+| `mix dialyzer --format github` | Análise de tipos a partir do PLT; emite annotations no PR. |
+| `mix sobelow --exit low` + `mix deps.audit` | Segurança: scanner Phoenix (por **confiança**) + CVEs nas deps. |
+| `mix coveralls` | Suíte de testes com cobertura **e piso** (`minimum_coverage`). |
+| `strategy.matrix` + `fail-fast` | Testa várias versões; `false` mostra todas as falhas. |
+| `needs:` | Encadeia jobs separados (lint/dialyzer/test) quando o pipeline cresce. |
+| `.github/dependabot.yml` | PRs automáticos atualizando deps e actions. |
+
+- O CI roda **as mesmas tasks** que você roda localmente — crie um alias `mix ci` para reproduzir o
+  pipeline na sua máquina (mesmo Sobelow, `deps.audit` e `coveralls` incluídos).
+- O CI executa o **portão inteiro, incluindo segurança** (Sobelow + `mix deps.audit`) e a cobertura
+  **com piso** via `mix coveralls` — `mix test --cover` sozinho mede mas **não** aplica o mínimo.
+- Cache do PLT em **dois níveis** (core estável + local por `mix.lock`) é o que mantém o Dialyzer
+  rápido sem jogar fora a parte pesada a cada mudança de dependência.
+- Sempre **comite o `mix.lock`**: é o que torna o cache e o build determinísticos.
+- `--warnings-as-errors` é **política do CI** (mantém a base limpa de avisos); o `mix ci` local pode
+  espelhá-la, mas o CI é a fonte da verdade.
+
+## ➡️ Próximos passos
+
+Com o pipeline verde, você tem confiança de que cada commit que entra na `main` está formatado,
+passa no Credo, no Dialyzer e nos testes. O passo natural seguinte é **automatizar o deploy** a
+partir desse mesmo pipeline: quando o CI passa na `main`, um job adicional constrói o _release_ e
+publica em produção (Continuous **Deployment**). Esse caminho — do build à entrega — é exatamente o
+que cobrimos no módulo de deploy, onde montamos `mix release`, Docker e migrations em produção, e
+fechamos o ciclo CI → CD.
+
+Veja o módulo completo de entrega em produção em [Deploy & produção](/docs/deploy-producao).
+
+Mas antes, hora de juntar tudo o que vimos neste módulo — Credo, formatação, Sobelow, Dialyzer e o
+GitHub Actions — num pipeline de ponta a ponta.
+
+👉 [Mini-projeto: pipeline de CI completo](./mini-projeto)

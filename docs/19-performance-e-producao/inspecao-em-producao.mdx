@@ -1,0 +1,669 @@
+---
+sidebar_position: 3
+title: "Inspeção de sistemas em produção"
+description: "Observar um nó vivo da BEAM: :observer, :observer_cli, LiveDashboard e recon (proc_count, proc_window, bin_leak, recon_trace) para caçar process leaks, memory leaks, mailboxes crescendo e binários retidos — sem parar o sistema."
+---
+
+# Inspeção de sistemas em produção
+
+Nas lições anteriores você aprendeu a **medir** o código antes de subir (benchee, eprof,
+fprof). Mas e quando o problema só aparece **com o sistema rodando de verdade**, sob carga
+real, com usuários conectados? Aí você precisa de outra família de ferramentas: as que
+**observam um nó vivo** sem derrubá-lo. Essa é uma das vantagens mais surpreendentes da BEAM
+para quem vem de POO — dá para abrir o "capô" de um sistema em produção, olhar cada processo,
+cada tabela ETS, cada byte de memória, e o sistema continua atendendo. Nesta lição você vai
+montar esse kit de campo.
+
+## 🎯 O que você vai aprender
+
+- Como abrir o **`:observer`** (interface gráfica) e ler suas abas: processos, memória, ETS,
+  aplicações e gráficos de carga.
+- O **`:observer_cli`**, a versão de terminal — essencial quando você só tem SSH no servidor — e
+  o **`Phoenix.LiveDashboard`**, o painel pelo navegador.
+- A biblioteca **`recon`**: a ferramenta de campo para produção, com `:recon.proc_count/2`,
+  `:recon.proc_window/3`, `:recon.bin_leak/1`, `:recon_trace` (tracing seguro) e `:recon_alloc`.
+- Como **detectar problemas reais**: process leak, memory leak, mailbox (`message_queue_len`)
+  crescendo e binários retidos.
+- As funções de introspecção cruas: `Process.info/2`, `:erlang.memory/0` e
+  `:erlang.system_info/1`.
+- Como conectar tudo isso ao **remote shell de um release** para inspecionar produção com
+  segurança — e quais chamadas **nunca** rodar num nó cheio.
+
+## 📖 O `:observer`: o painel gráfico da BEAM
+
+O `:observer` é uma aplicação que já vem com o Erlang/OTP. Ele abre uma janela gráfica que
+mostra **tudo** o que está acontecendo no nó. Abra um IEx e chame:
+
+```elixir
+# No IEx local (precisa de ambiente gráfico instalado: wx/gtk)
+iex> :observer.start()
+:ok
+```
+
+Isso abre uma janela com várias abas. As que mais importam no dia a dia:
+
+- **System** — visão geral: versão da BEAM, número de schedulers, uso de CPU, contagem total
+  de processos, ETS, memória. É o "raio-x" inicial.
+- **Load Charts** — gráficos de carga ao vivo: utilização de schedulers, memória e número de
+  processos ao longo do tempo. Uma linha de memória que **só sobe** é o sinal visual de um
+  memory leak.
+- **Memory Allocators** — detalha onde a memória está alocada (processos, binários, ETS,
+  código, átomos).
+- **Applications** — a árvore de supervisão de cada aplicação OTP. Você vê os supervisores e
+  os processos filhos, e pode clicar para inspecionar cada um.
+- **Processes** — a lista de **todos** os processos, com colunas que você pode ordenar:
+  memória, reductions (uma medida de quanto trabalho o processo já fez) e
+  **MsgQ** (o tamanho da mailbox). Clicar duas vezes num processo abre seus detalhes:
+  estado, stacktrace, mailbox.
+- **Table Viewer** — todas as tabelas ETS, com tamanho e número de linhas. Útil para caçar uma
+  ETS que cresce sem parar (um cache sem expiração, por exemplo).
+
+A aba **Processes** é o coração da caça a gargalos. Ordene por **MsgQ** e, se algum processo
+tiver milhares de mensagens acumuladas, você achou um gargalo — esse processo está recebendo
+mais do que consegue processar. Ordene por **Memory** e o processo no topo é candidato a
+process leak.
+
+:::warning Não use o `:observer` gráfico em produção
+O `:observer.start()` abre uma **janela wx/GTK** — algo que servidores de produção
+normalmente nem têm instalado. Em produção, a regra é: use `:observer_cli` (terminal) ou
+`recon` (funções programáticas). O `:observer` gráfico é ótimo para o **seu ambiente de
+desenvolvimento** e para reproduzir o problema localmente.
+:::
+
+## 📖 O `:observer_cli`: o mesmo poder no terminal
+
+Quando você só tem um terminal SSH, o `:observer_cli` é o substituto. É uma dependência Hex
+(não vem com a OTP), então adicione no `mix.exs`:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:observer_cli, "~> 1.7"}
+    # ... outras deps
+  ]
+end
+```
+
+Depois de `mix deps.get`, abra um IEx e inicie:
+
+```elixir
+iex> :observer_cli.start()
+```
+
+Você ganha um painel de terminal interativo, parecido com o `htop`, que se atualiza sozinho.
+A tela inicial lista os processos ordenados por **reductions** (quem mais trabalha). Teclas
+úteis dentro dele:
+
+- `r` — ordenar por **reductions**.
+- `m` — ordenar por **memória**.
+- `b` — ordenar por **binary memory** (memória de binários do processo).
+- `mq` (no modo home) — ver o tamanho das mailboxes.
+- Digitar o número de uma linha — abre os detalhes daquele processo (estado, mailbox, links).
+- `q` — sair.
+
+O `:observer_cli` é a primeira coisa que você abre quando recebe um alerta de "a memória do
+nó está subindo": em segundos você vê **qual** processo está crescendo.
+
+## 📖 O `Phoenix.LiveDashboard`: o painel pelo navegador
+
+Se a sua aplicação já é **Phoenix**, há um meio-termo entre o `:observer` gráfico (precisa de
+wx/GTK) e o `:observer_cli` (terminal): o **`Phoenix.LiveDashboard`**. É um painel web, escrito
+em LiveView, que expõe pelo **navegador** praticamente as mesmas informações — processos, tabelas
+ETS, memória, _schedulers_, e ainda métricas de requisição e eventos de `:telemetry`.
+
+Ele já vem nos projetos Phoenix novos; basta montar a rota (normalmente protegida só para
+`:dev`, ou atrás de autenticação em produção):
+
+```elixir
+# lib/meu_app_web/router.ex
+import Phoenix.LiveDashboard.Router
+
+scope "/" do
+  pipe_through [:browser, :admin]   # proteja o acesso!
+  live_dashboard "/dashboard", metrics: MeuAppWeb.Telemetry
+end
+```
+
+A vantagem em produção é não precisar de SSH nem de ambiente gráfico: você abre
+`https://seu-app/dashboard` e tem o "raio-x" do nó vivo no navegador. A aba **Processes**, como
+no `:observer`, ordena por memória ou mailbox — o mesmo diagnóstico, outra interface.
+
+:::warning Proteja o LiveDashboard em produção
+O LiveDashboard **expõe o estado interno do nó** (processos, ETS, memória). Nunca o deixe aberto
+sem autenticação em produção: coloque-o atrás de um `plug` de autenticação/autorização (a
+`pipe_through [:admin]` acima é um lembrete disso), ou habilite-o só em `:dev`.
+:::
+
+## 📖 `recon`: a ferramenta de campo
+
+O `:observer_cli` é ótimo para olhar com os olhos. Mas e quando você quer uma **resposta
+programática** — "me devolva os 5 processos que mais consomem memória", para logar ou alertar?
+Aí entra o **`recon`**, a biblioteca de produção mais respeitada do ecossistema BEAM, escrita
+por Fred Hébert (autor do "Erlang in Anguish", o guia de incêndios da BEAM). O recon foi feito
+para ser **seguro de rodar num nó sob carga**: ele evita as chamadas caras que poderiam travar
+o sistema.
+
+Adicione ao `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:recon, "~> 2.5"}
+  ]
+end
+```
+
+### Top processos por memória ou mailbox
+
+:::note Notação: `:recon.proc_count` (Elixir) x `recon:proc_count` (Erlang)
+Em **Elixir**, um módulo Erlang vira um átomo: `recon:proc_count(memory, 5)` (Erlang) se escreve
+`:recon.proc_count(:memory, 5)`. É a mesma função — só a sintaxe muda. Vamos usar sempre a forma
+Elixir (`:recon.algo(...)`) nesta lição.
+:::
+
+A função mais usada é `:recon.proc_count/2`. Ela devolve os **N** processos que mais consomem um
+determinado atributo, já **ordenados**. Não se engane: ela **percorre todos** os processos do nó
+— o que a torna segura é que lê de cada um apenas **um atributo barato** (como `:memory` ou
+`:message_queue_len`), sem copiar mailbox nem estado. É o oposto de `Enum.map(Process.list(),
+&Process.info/1)`, que copiaria o conteúdo inteiro de cada processo:
+
+```elixir
+# Top 5 processos por uso de memória (em bytes)
+iex> :recon.proc_count(:memory, 5)
+# => [
+#   {#PID<0.1234.0>, 5_242_880, [MeuApp.CacheServer, {:current_function, ...}]},
+#   {#PID<0.567.0>, 1_048_576, [...]},
+#   ...
+# ]
+
+# Top 5 processos por tamanho da mailbox (mensagens acumuladas)
+iex> :recon.proc_count(:message_queue_len, 5)
+# => [{#PID<0.890.0>, 14_233, [MeuApp.FilaServer, ...]}, ...]
+```
+
+Cada tupla traz o `PID`, o **valor** do atributo e uma lista de "info" para você identificar
+**quem** é aquele processo (nome registrado, função atual). O segundo exemplo é o clássico:
+se um processo tem `message_queue_len` na casa dos milhares, ele é um **gargalo** — está
+recebendo mensagens mais rápido do que consegue tratar (veremos isso em detalhe adiante).
+
+Outros atributos úteis para o primeiro argumento: `:reductions` (trabalho acumulado),
+`:binary_memory` (memória de binários referenciados) e `:total_heap_size`.
+
+### Caçando binary leaks: `:recon.bin_leak/1`
+
+Binários grandes (acima de 64 bytes) vivem numa área **compartilhada** e contam por
+referência. Um processo pode segurar uma referência a um binário gigante muito depois de
+"terminar" de usá-lo, atrasando a coleta de lixo. O resultado é memória que **parece**
+vazada. A função `:recon.bin_leak/1` força um GC em **todos** os processos, conta quantas
+referências de binário cada um tinha **antes e depois**, e devolve os **N** processos
+**ordenados pela maior redução** nessa contagem — ou seja, quem estava segurando mais binários
+à toa aparece no topo:
+
+```elixir
+# Força GC em todos os processos e devolve os 3 com a maior queda na contagem de binários
+iex> :recon.bin_leak(3)
+# => [
+#   {#PID<0.999.0>, -2_400, [MeuApp.LogServer, ...]},  # 2400 referências a menos após o GC
+#   ...
+# ]
+```
+
+O número negativo é a **variação** na contagem de referências de binário após o GC: quanto
+mais negativo, mais aquele processo estava retendo. Se um processo aparece sempre no topo,
+ele é o suspeito do seu leak de binários. Cuidado: `bin_leak/1` **gera carga** (força GC global),
+então rode com parcimônia num nó cheio.
+
+### `recon_alloc`: para onde foi a memória do sistema
+
+Quando o problema não é um processo específico, mas a **memória do nó inteiro** subindo, o
+módulo `:recon_alloc` mostra como os alocadores da BEAM estão se comportando:
+
+```elixir
+# Razão (0 a 1) entre memória de fato EM USO e a RESERVADA pelos alocadores.
+# Perto de 1.0 = saudável (usa quase tudo que reservou). Baixa = fragmentação.
+iex> :recon_alloc.memory(:usage)
+# => 0.84
+
+# Memória de fato EM USO pela aplicação, em bytes (o numerador da razão acima).
+iex> :recon_alloc.memory(:used)
+# => 41_943_040
+
+# Memória total RESERVADA pelos alocadores junto ao SO, em bytes.
+iex> :recon_alloc.memory(:allocated)
+# => 50_000_000
+
+# Quanto cada tipo de uso consome (processos, binários, ETS, código...)
+iex> :recon_alloc.memory(:allocated_types)
+# => [binary_alloc: 12_582_912, eheap_alloc: 8_388_608, ...]
+```
+
+Uma `:usage` baixa (ex.: 0.4) significa que a BEAM reservou muito mais memória do SO do que
+realmente usa — sinal de **fragmentação** dos alocadores, não de leak da sua aplicação. O truque
+de diagnóstico: acompanhe `:recon_alloc.memory(:used)` ao longo do tempo. Se **ela** sobe sem
+parar, é leak de verdade; se só a `:allocated` sobe (e a `:usage` cai), é fragmentação. Saber
+distinguir os dois evita horas perseguindo o bug errado.
+
+### `:recon.proc_window/3`: quem está ativo **agora**
+
+`:recon.proc_count/2` ordena por um valor **acumulado** (memória total, reduções desde o início).
+Mas às vezes a pergunta certa é "quem está consumindo **neste exato instante**?" — um processo
+pode ter poucas reduções no acumulado e, mesmo assim, ser o que mais trabalha **agora**. Para
+isso existe `:recon.proc_window/3`: ele tira **duas amostras** separadas por uma janela de tempo
+(em milissegundos) e ordena pela **variação** no intervalo:
+
+```elixir
+# Top 3 processos por reduções consumidas NUMA JANELA de 1000 ms.
+iex> :recon.proc_window(:reductions, 3, 1000)
+# => [{#PID<0.890.0>, 1_204_553, [MeuApp.Worker, ...]}, ...]
+```
+
+É a ferramenta ideal para flagrar uma **mailbox crescendo agora** ou um processo que acabou de
+entrar num laço quente — o "ativo no momento", que o `proc_count` acumulado pode esconder.
+
+### `:recon_trace`: tracing seguro em produção
+
+E quando você precisa ver **quais argumentos** uma função está recebendo num nó vivo? Tracing
+manual com as BIFs do Erlang é perigoso: se a função é chamada milhares de vezes por segundo,
+você inunda o shell e pode derrubar o nó. O módulo `:recon_trace` resolve isso com um limite de
+taxa (_rate limit_): ele para de rastrear sozinho ao atingir o teto que você definir.
+
+```elixir
+# Rastreia chamadas a Repo.all (qualquer aridade, daí o :_), no MÁXIMO 10
+# mensagens no TOTAL; ao atingir o limite, para de rastrear sozinho.
+iex> :recon_trace.calls({MeuApp.Repo, :all, :_}, 10)
+
+# Rate contínuo: até 100 mensagens A CADA 1000 ms (a tupla {N, ms} é taxa por janela).
+iex> :recon_trace.calls({MeuApp.Repo, :all, :_}, {100, 1000})
+
+# Para todo o tracing manualmente a qualquer momento.
+iex> :recon_trace.clear()
+```
+
+É a forma **segura** de "espiar" o que uma função recebe em produção — algo que com tracing cru
+seria pedir um incidente.
+
+### Mitigações rápidas: forçar GC e aliviar a mailbox
+
+Encontrado o suspeito, às vezes você quer **agir** sem reiniciar nada. Duas ferramentas cruas
+ajudam:
+
+```elixir
+# Forçar um GC só naquele processo suspeito (ótimo para confirmar binário retido:
+# se a memória cai muito depois disso, ele estava segurando lixo).
+iex> :erlang.garbage_collect(pid)
+# => true
+
+# Para um processo cuja MAILBOX cresceu muito, mover a fila para fora do heap dele
+# reduz a pressão de GC — a coleta deixa de varrer milhares de mensagens a cada ciclo.
+iex> Process.flag(:message_queue_data, :off_heap)   # no próprio processo
+# => :on_heap   (devolve o valor anterior)
+```
+
+O `:off_heap` é um ajuste útil para processos que **legitimamente** recebem rajadas grandes de
+mensagens (um logger, um coletor de métricas): com a mailbox fora do heap, o GC do processo não
+precisa mais percorrê-la, o que evita pausas longas. Não é cura para um funil — só alívio para a
+pressão de memória enquanto você corrige a causa.
+
+## 📖 Introspecção crua: `Process.info`, `:erlang.memory`, `:erlang.system_info`
+
+Por baixo do `recon` e do `:observer`, existem três funções "cruas" que você pode chamar a
+qualquer momento. Vale conhecê-las porque às vezes você quer inspecionar **um processo
+específico** que já tem o PID.
+
+```elixir
+# Informações de UM processo (passe o PID e a lista de chaves que você quer)
+iex> pid = Process.whereis(MeuApp.CacheServer)
+iex> Process.info(pid, [:message_queue_len, :memory, :status])
+# => [message_queue_len: 0, memory: 2808, status: :waiting]
+
+# Sem o segundo argumento, devolve TUDO sobre o processo (lista grande)
+iex> Process.info(pid)
+# => [registered_name: MeuApp.CacheServer, current_function: ..., ...]
+```
+
+Para a memória do **nó inteiro**, use `:erlang.memory/0`, que devolve uma keyword list em
+bytes por categoria:
+
+```elixir
+iex> :erlang.memory()
+# => [
+#   total: 35_651_584,
+#   processes: 12_582_912,
+#   binary: 4_194_304,
+#   ets: 2_097_152,
+#   atom: 524_288,
+#   code: 8_388_608,
+#   ...
+# ]
+
+# Só uma categoria:
+iex> :erlang.memory(:binary)
+# => 4_194_304
+```
+
+E para características do sistema (quantos schedulers, limite de processos, versão da OTP),
+use `:erlang.system_info/1`:
+
+```elixir
+iex> :erlang.system_info(:process_count)
+# => 312            # quantos processos vivos agora
+
+iex> :erlang.system_info(:process_limit)
+# => 1_048_576      # teto de processos (default da OTP 28; ajustável com a flag +P)
+
+iex> :erlang.system_info(:schedulers_online)
+# => 8
+```
+
+:::note O default de `process_limit` mudou ao longo das versões
+Na OTP 28, o teto padrão é **1.048.576** processos. Em versões mais antigas (antes da OTP 24) o
+default era menor (~262.144). Você pode ajustá-lo na inicialização da VM com a flag **`+P`** (ex.:
+`+P 5000000` para cinco milhões) — útil em sistemas que abrem milhões de conexões. Nunca trate o
+número como fixo: confirme rodando `:erlang.system_info(:process_limit)` no seu nó.
+:::
+
+Comparar `process_count` com `process_limit` ao longo do tempo é a forma mais simples de
+detectar um **process leak**: se a contagem só cresce e nunca cai, há processos sendo criados
+e nunca terminados.
+
+:::tip[Vindo de POO]
+No mundo Java/.NET você usa **VisualVM**, **JProfiler**, **YourKit** ou **dotnet-trace** para
+inspecionar uma JVM/CLR. A grande diferença não é a existência dessas ferramentas — é que na
+BEAM você **inspeciona o sistema rodando, em produção, sem pará-lo nem reiniciá-lo**.
+Anexar um profiler de produção em Java muitas vezes exige flags de inicialização, gera
+overhead pesado e às vezes derruba a JVM. Aqui, o nó **já expõe** todo o seu estado: cada
+processo é observável, cada mailbox é mensurável, a árvore de supervisão é navegável — porque
+a observabilidade foi desenhada na plataforma desde o início (a BEAM nasceu para telecom, onde
+"derrubar para investigar" não era opção). O `:recon.proc_count/2` é o seu "profiler de
+produção" que você roda num `remote` shell e que **não** trava o sistema. Pense nele como um
+VisualVM que você abre num servidor de produção sem medo.
+:::
+
+## 📖 Os quatro problemas clássicos e como vê-los
+
+Junte as ferramentas e você consegue diagnosticar os incêndios mais comuns:
+
+| Problema | Sintoma | Como ver |
+|---|---|---|
+| **Process leak** | nº de processos só cresce | `:erlang.system_info(:process_count)` subindo; `:observer` aba Processes |
+| **Memory leak** | memória total só sobe | `:erlang.memory(:total)` subindo; `:recon.proc_count(:memory, 10)` |
+| **Mailbox crescendo** | latência aumenta, um GenServer "engasga" | `:recon.proc_count(:message_queue_len, 10)` |
+| **Binário retido** | memória `binary` alta sem processo óbvio | `:recon.bin_leak(10)` |
+
+### O mais importante: mailbox crescendo
+
+De todos, o **mailbox crescendo** é o que mais aparece. Lembre que um `GenServer` processa
+**uma mensagem por vez**, em ordem. Se chegam mensagens mais rápido do que o `handle_call`/
+`handle_cast` consegue tratar, a fila (`message_queue_len`) cresce. Os sintomas: latência
+aumentando, respostas que demoram cada vez mais e, no limite, o processo estourando a memória
+porque a mailbox virou um buraco negro de mensagens.
+
+```elixir
+# Um GenServer com handler lento que vai acumulando mailbox sob carga
+iex> for _ <- 1..10_000, do: GenServer.cast(MeuApp.FilaServer, :trabalho)
+iex> :recon.proc_count(:message_queue_len, 3)
+# => [{#PID<0.890.0>, 9_842, [MeuApp.FilaServer, ...]}, ...]
+#    9_842 mensagens esperando = gargalo claro
+```
+
+A correção depende do caso: paralelizar o trabalho (um pool de workers), usar
+`handle_continue`, aplicar backpressure (com `GenStage`/`Broadway`, vistos no módulo de
+mensageria) ou simplesmente tornar o handler mais rápido. Como **alívio imediato** enquanto a
+causa não é corrigida, `:erlang.process_flag(:message_queue_data, :off_heap)` (definido no
+próprio processo, no `init/1`) move a fila para fora do heap e reduz a pressão de GC de uma
+mailbox grande. Mas o **diagnóstico** é sempre o mesmo: ordenar por `message_queue_len`.
+
+## 📖 Conectando ao remote shell de um release
+
+Tudo isso fica realmente útil quando você roda **contra o nó de produção que já está no ar**.
+No módulo de deploy você viu que um release expõe o comando `remote`, que abre um IEx
+**dentro** do nó vivo, sem reiniciá-lo:
+
+```bash
+# No servidor de produção, conecta ao nó que já está servindo requisições
+bin/minha_app remote
+```
+
+Dentro desse shell, você roda exatamente as funções desta lição:
+
+```elixir
+# Já dentro do nó de produção (via `remote`):
+iex(minha_app@host)1> :recon.proc_count(:message_queue_len, 5)
+iex(minha_app@host)2> :erlang.memory(:total)
+iex(minha_app@host)3> :recon.bin_leak(10)
+```
+
+Se você quer **só uma resposta** sem entrar no shell interativo, use `rpc` — ele executa a
+expressão dentro do nó vivo e devolve o resultado:
+
+```bash
+bin/minha_app rpc ":recon.proc_count(:message_queue_len, 5) |> IO.inspect()"
+```
+
+:::info Lembre da distinção `remote` x `eval`
+Como vimos no módulo de deploy, `remote` e `rpc` falam com o **nó que já está rodando** —
+é isso que você quer para inspecionar produção. Já o `eval` cria um nó **novo e descartável**,
+que **não enxerga** o estado do nó em produção (mailboxes, ETS, processos vivos). Para
+inspeção, é sempre `remote` ou `rpc`.
+:::
+
+:::danger Cuidado para não travar o nó
+Algumas chamadas são **caras** e podem congelar um nó cheio de processos por segundos —
+catastrófico em produção:
+
+- **`:recon.proc_count(atributo, N)`** é seguro e otimizado — prefira sempre ele a percorrer
+  `Process.list()` manualmente.
+- **`Process.info(pid)` sem o segundo argumento** copia **toda** a mailbox e o estado de um
+  processo. Se a mailbox tiver milhões de mensagens, você acabou de copiar tudo isso. Sempre
+  passe a lista de chaves: `Process.info(pid, [:message_queue_len, :memory])`.
+- **`:observer.start()` em produção** não — abre janela gráfica, raramente disponível.
+- **`Enum.map(Process.list(), &Process.info/1)`** — nunca. Isso copia o estado de **todos**
+  os processos de uma vez. É exatamente o tipo de chamada que o `recon` foi feito para evitar.
+
+A regra de ouro: prefira `recon`, e quando usar funções cruas, **sempre** restrinja as chaves
+e os PIDs que você inspeciona.
+:::
+
+## 🧪 Experimente no IEx
+
+Você não precisa de produção para praticar. Abra um IEx local e explore o **próprio** nó do
+IEx, que já tem dezenas de processos rodando:
+
+```elixir
+# 1. Quantos processos existem agora neste nó?
+iex> :erlang.system_info(:process_count)
+# => 58   (varia)
+
+# 2. Top 5 processos por memória
+iex> :recon.proc_count(:memory, 5)
+# (precisa do recon nas deps; num projeto Mix com {:recon, "~> 2.5"})
+
+# 3. Memória do nó por categoria (sem deps, vem da OTP)
+iex> :erlang.memory()
+# => [total: 35_651_584, processes: ..., binary: ..., ets: ..., ...]
+
+# 4. Inspecionar um processo específico com segurança (chaves restritas!)
+iex> pid = self()
+iex> Process.info(pid, [:message_queue_len, :memory, :status])
+# => [message_queue_len: 0, memory: 10_984, status: :running]
+
+# 5. Crie um processo "vazado" de propósito e veja a contagem subir
+iex> antes = :erlang.system_info(:process_count)
+iex> for _ <- 1..1000, do: spawn(fn -> Process.sleep(:infinity) end)
+iex> depois = :erlang.system_info(:process_count)
+iex> depois - antes
+# => 1000   # mil processos dormindo para sempre = process leak simulado
+```
+
+O passo 5 reproduz, em miniatura, um process leak: mil processos que nunca terminam. Num
+sistema real, esses seriam conexões nunca fechadas, tarefas órfãs ou `GenServer`s que ninguém
+encerra. Ver `process_count` subir e nunca descer é o diagnóstico.
+
+Se quiser usar o `:observer` gráfico (em ambiente com interface), rode `:observer.start()`,
+vá à aba **Processes** e ordene por **Memory** — você vai ver os mesmos processos que o
+`recon` listou, só que com cliques.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **`** (UndefinedFunctionError) function :recon.proc_count/2 is undefined (module :recon is not available)`** —
+  você esqueceu de adicionar `{:recon, "~> 2.5"}` no `mix.exs` e rodar `mix deps.get`. O
+  `recon` **não** vem com a OTP; só `:observer`, `Process` e `:erlang` vêm.
+- **`:observer.start()` falha com `{:error, {:load_failed, ...}}` ou erro de `wx`.** O nó não
+  tem suporte gráfico (wx/GTK) instalado — comum em containers e servidores. Use
+  `:observer_cli` ou `recon` em vez disso. Para desenvolvimento local no macOS/Linux, instale
+  o Erlang com suporte a wx.
+- **Chamar `Process.info(pid)` sem restringir as chaves num processo com mailbox enorme.** Você
+  copia milhões de mensagens para o seu shell e pode travar o nó. **Sempre** passe a lista de
+  chaves: `Process.info(pid, [:message_queue_len])`.
+- **Confundir memória "reservada" com "vazada".** Uma `:recon_alloc.memory(:usage)` baixa
+  indica **fragmentação** dos alocadores, não leak da sua aplicação. Antes de gritar "memory
+  leak!", confira se a memória de fato em uso (`:recon_alloc.memory(:used)`) está crescendo,
+  não só a reservada.
+- **Ler um número isolado e tirar conclusão.** Um `message_queue_len` de 50 pode ser normal num
+  pico. O que importa é a **tendência**: medir duas ou três vezes com alguns segundos de
+  intervalo e ver se cresce sem parar. Um snapshot único engana.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Para os que usam `recon`, crie um projeto com
+`mix new diag` e adicione `{:recon, "~> 2.5"}` ao `mix.exs`.
+
+**1. 🟢** Sem nenhuma dependência, escreva uma função `Diag.snapshot/0` que devolva um map com
+três chaves: `:processos` (a contagem atual de processos), `:memoria_total` (memória total em
+bytes) e `:memoria_binarios` (memória de binários em bytes). Use `:erlang.system_info/1` e
+`:erlang.memory/1`.
+
+**2. 🟡** Escreva `Diag.top_mailbox/1` que receba um `n` e devolva os `n` processos com as
+maiores mailboxes, usando `:recon.proc_count/2`. Em seguida, simule um gargalo: faça
+`spawn` de um processo que entra num `receive` que **nunca** casa nenhuma mensagem, mande
+1000 mensagens para ele e confirme que ele aparece no topo de `Diag.top_mailbox/1`.
+
+**3. 🔴** Escreva `Diag.monitorar_processos/2` que receba um intervalo em milissegundos e um
+número de amostras, colete a contagem de processos a cada intervalo (use `Process.sleep/1`) e
+devolva a lista de contagens. Depois, escreva `Diag.crescendo?/1` que receba essa lista e
+devolva `true` se cada amostra for **maior ou igual** à anterior (indício de process leak).
+Dica: `Enum.chunk_every(lista, 2, 1, :discard)` ajuda a comparar pares consecutivos.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Diag do
+  def snapshot do
+    %{
+      processos: :erlang.system_info(:process_count),
+      memoria_total: :erlang.memory(:total),
+      memoria_binarios: :erlang.memory(:binary)
+    }
+  end
+end
+
+Diag.snapshot()
+# => %{processos: 58, memoria_total: 35_651_584, memoria_binarios: 4_194_304}
+```
+
+Tudo isso vem da própria OTP — nenhuma dependência necessária.
+
+**2.**
+
+```elixir
+defmodule Diag do
+  def top_mailbox(n) do
+    :recon.proc_count(:message_queue_len, n)
+  end
+end
+
+# Cria um processo "surdo": recebe mensagens mas nunca as consome,
+# porque o receive só casa o átomo :nunca, que jamais será enviado.
+surdo = spawn(fn ->
+  receive do
+    :nunca -> :ok
+  end
+end)
+
+# Enche a mailbox dele com 1000 mensagens que ele nunca vai tratar
+for _ <- 1..1000, do: send(surdo, :trabalho)
+
+Diag.top_mailbox(3)
+# => [{#PID<0.123.0>, 1000, [{:current_function, {:erlang, :receive, 0}}, ...]}, ...]
+#    o processo surdo aparece no topo, com 1000 mensagens presas
+```
+
+Esse "processo surdo" é exatamente o que acontece quando um `GenServer` recebe mensagens que
+seus `handle_*` não tratam, ou quando o handler é lento demais: as mensagens se acumulam.
+
+**3.**
+
+```elixir
+defmodule Diag do
+  # Coleta `amostras` contagens de processos, esperando `intervalo` ms entre cada.
+  def monitorar_processos(intervalo, amostras) do
+    Enum.map(1..amostras, fn _ ->
+      contagem = :erlang.system_info(:process_count)
+      Process.sleep(intervalo)
+      contagem
+    end)
+  end
+
+  # true se a série é monotonicamente não-decrescente (cada uma >= a anterior).
+  def crescendo?(lista) do
+    lista
+    |> Enum.chunk_every(2, 1, :discard)
+    |> Enum.all?(fn [anterior, atual] -> atual >= anterior end)
+  end
+end
+
+amostras = Diag.monitorar_processos(500, 4)
+# => [58, 58, 59, 59]   (exemplo)
+
+Diag.crescendo?([58, 58, 59, 59])
+# => true    # nunca diminuiu = padrão suspeito de leak
+
+Diag.crescendo?([58, 60, 57, 59])
+# => false   # subiu e desceu = oscilação normal, sem leak
+```
+
+Note que `crescendo?/1` usa `maior ou igual` (não estritamente maior): uma série que fica
+**estável** também passa, porque o sinal de alerta é a contagem **nunca cair**, não
+necessariamente subir a cada passo. Em produção você combinaria isso com um limiar e várias
+amostras para evitar falsos positivos de um pico momentâneo.
+
+</details>
+
+## 📌 Resumo
+
+- A BEAM permite **inspecionar um nó vivo sem pará-lo** — diferente de anexar um profiler à
+  JVM/CLR.
+- **`:observer.start()`** abre o painel gráfico (System, Load Charts, Processes, Memory, ETS,
+  Applications). Ótimo para **desenvolvimento**, não para produção (precisa de wx/GTK).
+- **`:observer_cli.start()`** é a versão de terminal, ideal para SSH em produção; o
+  **`Phoenix.LiveDashboard`** dá o mesmo painel pelo **navegador** (proteja o acesso!).
+- **`recon`** é a ferramenta de campo, segura sob carga (notação Elixir: `:recon.algo(...)`):
+  - `:recon.proc_count(:memory, N)` — top processos por memória (acumulado).
+  - `:recon.proc_count(:message_queue_len, N)` — top mailboxes (caça a gargalos).
+  - `:recon.proc_window(:reductions, N, ms)` — quem está **ativo agora**, numa janela de tempo.
+  - `:recon.bin_leak(N)` — ordena pela maior queda na contagem de binários após GC global.
+  - `:recon_trace.calls(mfa, limite)` — tracing **rate-limited**, seguro em produção.
+  - `:recon_alloc.memory(:usage | :used | :allocated)` — distingue fragmentação de leak.
+- Funções cruas da OTP: `Process.info(pid, chaves)` (sempre restrinja as chaves!),
+  `:erlang.memory/0..1`, `:erlang.system_info(:process_count | :process_limit | ...)`,
+  `:erlang.garbage_collect(pid)` (forçar GC) e `process_flag(:message_queue_data, :off_heap)`
+  (aliviar mailbox grande).
+- Os quatro problemas clássicos: **process leak** (process_count sobe), **memory leak**
+  (memory total sobe), **mailbox crescendo** (`message_queue_len` alto = gargalo) e
+  **binário retido** (`bin_leak`).
+- Em produção, rode tudo num **`bin/app remote`** (ou `rpc`) — nunca rode chamadas caras que
+  copiem todo o estado de todos os processos.
+
+## ➡️ Próximos passos
+
+Você já sabe **medir** o código antes (benchee/eprof) e **observar** o sistema vivo
+(`:observer`, `recon`). Está na hora de juntar as duas coisas num caso real: pegar um sistema
+com um gargalo escondido, usar essas ferramentas para encontrá-lo e corrigi-lo.
+
+👉 [Mini-projeto: caça ao gargalo](./mini-projeto)

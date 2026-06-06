@@ -1,0 +1,636 @@
+---
+sidebar_position: 6
+title: "Typespecs e Dialyzer"
+description: "Tipagem estática opcional em Elixir: @type, @spec, @opaque e o Dialyzer com success typing para achar código comprovadamente errado."
+---
+
+# Typespecs e Dialyzer
+
+Vindo de Java ou C#, você está acostumado a declarar o tipo de **tudo**: `int idade`,
+`String nome`, `List<Pedido> pedidos`. O compilador recusa rodar até os tipos baterem. Em
+Elixir é o oposto: você **não precisa** anotar nada — e ainda assim existe uma camada de
+tipos **opcional** que você pode adotar quando quiser. Ela serve para **documentar** intenções
+e para alimentar uma ferramenta chamada **Dialyzer**, que encontra bugs sem te obrigar a
+anotar o código inteiro. Nesta lição você vai aprender a escrever essas anotações (as
+_typespecs_) e a ler os avisos do Dialyzer.
+
+## 🎯 O que você vai aprender
+
+- O que é **tipagem estática opcional** e por que ela não impede seu código de compilar.
+- Como declarar tipos com `@type`, `@typep` e `@opaque`.
+- Como anotar assinaturas de funções com `@spec`.
+- Como descrever o tipo de uma **struct** com `@type t :: %__MODULE__{...}`.
+- Os **tipos mais comuns**: `integer()`, `String.t()`, `boolean()`, _unions_, `{:ok, t} | {:error, term()}`.
+- Tipos **paramétricos** (`@type resultado(t)`) e specs **polimórficos** (`when a: var`).
+- Como typespecs se ligam a **behaviours** via `@callback`.
+- O que é **success typing** e por que o Dialyzer só aponta o que está **comprovadamente** errado.
+- Como instalar o `dialyxir`, entender o **PLT** e **ler** os avisos clássicos.
+
+## 📖 Por que tipos *opcionais*?
+
+Elixir é uma linguagem de **tipagem dinâmica**: o tipo de um valor é verificado em tempo de
+execução, não de compilação. Isso te dá flexibilidade, mas tira aquela rede de proteção do
+compilador estático que você conhece do mundo POO.
+
+As **typespecs** são a resposta do Elixir: anotações de tipo que você adiciona **por cima** do
+código, sem mudar como ele roda. Elas têm três usos:
+
+1. **Documentação executável** — quem lê a assinatura entende o contrato sem ler o corpo.
+2. **Análise estática** — o Dialyzer usa as specs para encontrar inconsistências.
+3. **Ferramentas** — `ExDoc` exibe as specs na documentação gerada (vimos o ExDoc em
+   [Documentação com ExDoc](/docs/mix-ecossistema/documentacao-exdoc)); o ElixirLS mostra
+   tipos no editor.
+
+O ponto central: **typespecs nunca afetam a execução**. Um `@spec` errado não impede a função
+de rodar. Ele é uma _afirmação sobre_ o código, não uma _restrição_ sobre ele.
+
+## 📖 Declarando tipos: `@type`, `@typep`, `@opaque`
+
+Você define um **apelido de tipo** (um nome para uma forma de dado) com `@type`. Isso é como
+um `typedef` em C ou um _type alias_ em TypeScript.
+
+```elixir
+defmodule Geometria do
+  # Um tipo público: pode ser referenciado por outros módulos como Geometria.ponto()
+  @type ponto :: {number(), number()}
+
+  # Um tipo com union: ou um átomo de forma, ou uma tupla nomeada
+  @type forma :: :circulo | {:retangulo, number(), number()}
+end
+```
+
+Existem três variações, com **visibilidade** diferente:
+
+| Atributo   | Visibilidade | Para quê |
+|------------|--------------|----------|
+| `@type`    | público      | tipo exposto, usado por outros módulos |
+| `@typep`   | privado      | detalhe interno do módulo, não aparece na doc |
+| `@opaque`  | público mas **opaco** | o nome é público, mas a **estrutura interna** fica escondida |
+
+O `@opaque` é especialmente útil: ele diz "outros módulos podem _falar_ deste tipo, mas não
+devem depender de como ele é feito por dentro". Pense num tipo `Senha.t()` que por dentro é só
+uma string — você não quer que o resto do sistema trate como string e a manipule à vontade.
+
+```elixir
+defmodule Senha do
+  @opaque t :: %__MODULE__{hash: binary()}
+  defstruct [:hash]
+
+  @spec nova(String.t()) :: t()
+  def nova(texto), do: %__MODULE__{hash: :crypto.hash(:sha256, texto)}
+end
+```
+
+Quem usa `Senha` enxerga `Senha.t()`, mas o Dialyzer **reclama** se algum código de fora tentar
+abrir a struct e mexer no campo `hash` diretamente — encapsulamento garantido por análise, não
+por palavra-chave `private`.
+
+## 📖 Anotando funções: `@spec`
+
+O `@spec` descreve a **assinatura de tipo** de uma função: os tipos dos argumentos e o tipo de
+retorno. Ele vai **logo acima** da definição da função.
+
+```elixir
+defmodule Calculadora do
+  # nome_da_funcao(tipo_arg1, tipo_arg2) :: tipo_de_retorno
+  @spec somar(integer(), integer()) :: integer()
+  def somar(a, b), do: a + b
+
+  # O retorno é uma união: ou {:ok, número} ou {:error, motivo}
+  @spec dividir(number(), number()) :: {:ok, float()} | {:error, :divisao_por_zero}
+  def dividir(_a, 0), do: {:error, :divisao_por_zero}
+  def dividir(a, b), do: {:ok, a / b}
+end
+```
+
+A seta `::` separa os argumentos do retorno. A aridade do `@spec` precisa **bater** com a da
+função (`somar/2` tem dois argumentos, então o spec tem dois tipos antes do `::`).
+
+:::tip[Vindo de POO]
+Em Java, a assinatura `int somar(int a, int b)` é **obrigatória** e **verificada na compilação**:
+se você passar uma `String`, o código nem compila. O `@spec` do Elixir parece igual, mas tem uma
+diferença de mentalidade fundamental: ele é **opcional** e **não impede a compilação**. Você pode
+escrever um `@spec` totalmente errado e o módulo compila e roda normalmente. A verificação é
+**externa e oferecida** — quem checa é o Dialyzer, uma ferramenta separada que você roda quando
+quiser, não o compilador. Em vez de "tipos como portão de entrada", pense em "tipos como auditoria
+posterior".
+:::
+
+## 📖 O tipo de uma struct: `@type t :: %__MODULE__{...}`
+
+Há uma **convenção** muito forte em Elixir: todo módulo que define uma struct também define um
+tipo chamado `t` (de "type") descrevendo essa struct. É por isso que você vê `String.t()`,
+`Date.t()`, `DateTime.t()` por toda parte — é sempre "o tipo principal daquele módulo".
+
+```elixir
+defmodule Usuario do
+  @type t :: %__MODULE__{
+          nome: String.t(),
+          idade: non_neg_integer(),
+          email: String.t() | nil
+        }
+
+  defstruct [:nome, :idade, :email]
+
+  @spec maior_de_idade?(t()) :: boolean()
+  def maior_de_idade?(%__MODULE__{idade: idade}), do: idade >= 18
+end
+```
+
+`%__MODULE__{...}` se refere à struct do próprio módulo (`%Usuario{...}`). Repare como cada
+campo recebe seu tipo. O campo `email` aceita `String.t()` **ou** `nil` — daí o union com `nil`,
+muito comum para campos que podem estar vazios.
+
+Com `t()` definido, suas specs ficam limpas: `maior_de_idade?(t())` se lê como "recebe um
+`Usuario` e devolve um booleano".
+
+## 📖 Os tipos mais comuns
+
+Você não precisa decorar todos, mas estes aparecem o tempo todo:
+
+```elixir
+# --- Tipos básicos (note os parênteses: são "tipos", não valores) ---
+integer()          # 1, -42, 0
+float()            # 3.14
+number()           # integer() ou float()
+boolean()          # true ou false
+atom()             # :ok, :error, qualquer átomo
+nil                # o próprio nil (sem parênteses)
+binary()           # uma sequência de bytes
+String.t()         # uma string UTF-8 (binário, por convenção)
+
+# --- Inteiros refinados ---
+non_neg_integer()  # 0, 1, 2, ... (não-negativo)
+pos_integer()      # 1, 2, 3, ... (positivo)
+1..10              # um range literal: inteiros de 1 a 10
+
+# --- Coleções ---
+list()             # uma lista de qualquer coisa
+[integer()]        # lista de inteiros (mesmo que list(integer()))
+{atom(), integer()} # uma tupla de 2 elementos com tipos fixos
+map()              # qualquer map
+%{atom() => term()} # map de átomos para qualquer valor
+keyword()          # keyword list: [chave: valor, ...]
+
+# --- O "qualquer coisa" ---
+term()             # qualquer termo (sinônimo de any())
+any()              # idem
+```
+
+E os **unions**, que são o pão de cada dia em Elixir, com `|`:
+
+```elixir
+# O resultado idiomático "ok ou erro":
+@type resultado :: {:ok, term()} | {:error, term()}
+
+# Vários átomos possíveis:
+@type status :: :ativo | :inativo | :banido
+```
+
+:::note Tipo vs. valor: os parênteses
+Repare que escrevemos `integer()` com parênteses, mesmo sem argumentos. Isso é proposital: em
+contexto de typespec, `integer()` é o **tipo** (o conjunto de todos os inteiros), enquanto `42`
+seria um **valor**. Já `nil`, `true` e `false` e ranges como `1..10` aparecem sem parênteses
+porque são valores literais usados como tipos singleton. Não se prenda à regra — siga os exemplos.
+:::
+
+## 📖 Tipos paramétricos e specs polimórficos
+
+Às vezes um tipo é igual **a menos de um detalhe** que varia. Em vez de repetir, você define um
+`@type` **paramétrico** — um tipo que recebe outro tipo como argumento, como `List<T>` no Java:
+
+```elixir
+# `t` é um parâmetro de tipo. resultado(integer()) vira {:ok, integer()} | {:error, term()}
+@type resultado(t) :: {:ok, t} | {:error, term()}
+
+@spec dividir(number(), number()) :: resultado(float())
+def dividir(_a, 0), do: {:error, :divisao_por_zero}
+def dividir(a, b), do: {:ok, a / b}
+```
+
+E quando o **retorno depende do tipo do argumento** — o mesmo tipo entra e sai — você quer um
+`@spec` **polimórfico**. A sintaxe é `when var: tipo` no fim do spec, ligando uma variável de
+tipo:
+
+```elixir
+# Para QUALQUER tipo `a`, recebe `a` e devolve `a`. A variável amarra os dois lados.
+@spec identidade(a) :: a when a: var
+
+# `var` significa "qualquer tipo"; poderia restringir, ex.: when a: number()
+def identidade(x), do: x
+```
+
+A diferença para `term() :: term()`: com `when a: var`, o Dialyzer **sabe** que o tipo de saída é
+o **mesmo** que entrou — se você passa um `integer()`, ele garante que volta `integer()`, não um
+`term()` qualquer. É como um genérico `<T> T identidade(T x)` do Java.
+
+## 📖 Specs e behaviours: `@callback`
+
+Você viu **behaviours** no módulo anterior. Eles e os typespecs se encontram no `@callback`: um
+`@callback` é, na prática, um `@spec` que descreve uma função que o **módulo que adota o
+behaviour** precisa implementar. Mesma gramática de tipos, outro atributo:
+
+```elixir
+defmodule Armazenamento do
+  @callback buscar(chave :: term()) :: {:ok, term()} | {:error, :nao_encontrado}
+  @callback gravar(chave :: term(), valor :: term()) :: :ok
+end
+```
+
+Quem fizer `@behaviour Armazenamento` precisa implementar `buscar/1` e `gravar/2` com tipos
+compatíveis — e o Dialyzer usa esses `@callback` para checar as implementações. Pense em
+`@callback` como o "contrato de tipo de uma interface", enquanto `@spec` é o contrato de uma
+função concreta.
+
+## 📖 Dialyzer: o que é *success typing*
+
+O **Dialyzer** (DIscrepancy AnaLYZer for ERlang) é a ferramenta de análise estática da BEAM.
+Ele lê o _bytecode_ compilado, infere os tipos e aponta **discrepâncias**.
+
+O grande diferencial é a técnica que ele usa: **success typing** ("tipagem de sucesso"). A ideia,
+em uma frase: o Dialyzer só acusa código que **nunca pode dar certo**. Ele é
+deliberadamente **conservador** — prefere deixar passar um possível erro do que gritar com um
+código que talvez funcione. Por isso, quando o Dialyzer reclama, **é quase sempre um bug real**.
+
+Compare as duas filosofias:
+
+| | Checagem nominal (Java/C#) | Success typing (Dialyzer) |
+|---|---|---|
+| Quando roda | na **compilação**, sempre | sob demanda, ferramenta separada |
+| Anotações | **obrigatórias** | **opcionais** (infere o que faltar) |
+| Falsos positivos | comuns (reclama do que poderia funcionar) | raros (só o que **nunca** funciona) |
+| Bloqueia o build? | sim | não |
+
+:::tip[Vindo de POO]
+A maior pegadinha mental aqui: success typing **não é** a checagem estática nominal que você
+conhece do Java. No Java, o compilador prova que seu programa está **certo** (ou recusa compilar).
+O Dialyzer faz o contrário: ele só prova que **certas partes estão erradas**. Se ele fica
+**calado**, isso **não** significa "seu código tem tipos corretos" — significa apenas "não achei
+nenhuma contradição inegável". E, crucialmente, ele **não exige** que você anote tudo: ele infere
+os tipos sozinho a partir do uso e só pede a sua ajuda (via `@spec`) onde você quer ser mais
+estrito. É uma rede de segurança que você adota aos poucos, não um portão que barra a entrada.
+:::
+
+## 📖 Instalando o dialyxir e entendendo o PLT
+
+Na prática, você não chama o Dialyzer cru — usa o `dialyxir`, um wrapper Mix que deixa a saída
+legível. Adicione-o às dependências, apenas nos ambientes de `:dev` e `:test`:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
+  ]
+end
+```
+
+```bash
+mix deps.get
+```
+
+Antes da primeira análise, o Dialyzer constrói o **PLT** (_Persistent Lookup Table_): um cache
+com os tipos de **toda a biblioteca padrão de Erlang/Elixir e das suas dependências**. Montar o
+PLT é **lento** (alguns minutos na primeira vez), mas fica em cache — análises seguintes só
+reprocessam o que você mudou.
+
+```bash
+# A primeira execução constrói o PLT (demorada) e depois analisa
+mix dialyzer
+```
+
+```text
+Finding suitable PLTs
+Checking PLT...
+[:asn1, :compiler, :crypto, :elixir, ...]
+Looking up modules in dialyxir_erlang-28.0_elixir-1.19.0_deps-dev.plt
+Finding applications for dialyxir_erlang-28.0_elixir-1.19.0_deps-dev.plt
+Creating PLT dialyxir_erlang-28.0_elixir-1.19.0_deps-dev.plt ...
+# ... (vários minutos na primeira vez) ...
+Total errors: 0, Skipped: 0, Unnecessary Skips: 0
+done in 0m2.31s
+done (passed successfully)
+```
+
+:::info Cache do PLT no CI
+Como o PLT é caro de montar e raramente muda, em pipelines de CI vale guardá-lo em cache (por
+exemplo, na pasta `_build` ou em `priv/plts`). Sem isso, cada build gasta minutos reconstruindo o
+mesmo cache. É uma configuração que você faz uma vez e esquece.
+:::
+
+## 📖 Lendo os avisos clássicos
+
+Aqui mora o aprendizado que mais paga: **decifrar** as mensagens do Dialyzer. Vamos provocar as
+três mais comuns.
+
+### "The call ... will never return" / "Function has no local return"
+
+Acontece quando uma função **sempre** falha — por exemplo, chama outra que sempre quebra.
+
+```elixir
+defmodule Cofre do
+  @spec abrir(String.t()) :: :ok
+  def abrir(senha) do
+    # Bug: comparamos uma String com um átomo. Nunca é igual.
+    if senha == :secreta, do: :ok, else: raise("senha errada")
+  end
+end
+```
+
+```text
+lib/cofre.ex:3:no_return
+Function abrir/1 has no local return.
+```
+
+Traduzindo: o Dialyzer percebeu que, dada a sua spec (recebe `String.t()`), a comparação
+`senha == :secreta` é **sempre falsa** (string nunca é igual a átomo), então a função **sempre**
+cai no `raise` e **nunca** devolve `:ok`. O `no_return` é o sintoma; o problema real é a
+comparação impossível.
+
+### "...breaks the contract"
+
+Acontece quando a função **contradiz o próprio `@spec`** — o tipo real do retorno não cabe no que
+você prometeu.
+
+```elixir
+defmodule Conta do
+  # Prometemos devolver um integer()...
+  @spec saldo() :: integer()
+  def saldo, do: "R$100"  # ...mas devolvemos uma String!
+end
+```
+
+```text
+lib/conta.ex:3:contract_supertype
+The @spec for the function does not match the success typing of the function.
+
+Function: Conta.saldo/0
+Type specification:
+  @spec saldo() :: integer()
+Success typing:
+  @spec saldo() :: <<_::40>>
+```
+
+Leia de baixo para cima: o **success typing** (o que o Dialyzer **inferiu** de verdade) diz que
+`saldo/0` devolve um binário (`<<_::40>>` é um **binário de 40 bits**, ou seja, 5 bytes — aqui
+veio dos 5 caracteres de `"R$100"`, mas qualquer sequência de 5 bytes tem essa forma, não só
+strings), mas a sua **type specification** diz `integer()`. Eles não batem: o código **quebra o
+contrato** que você mesmo escreveu. A correção é alinhar os dois — ou o spec está errado, ou o
+código está.
+
+### "...will never match" em um pattern
+
+```elixir
+defmodule Pedido do
+  @spec status(:pago | :pendente) :: String.t()
+  def status(:pago), do: "Pago"
+  def status(:pendente), do: "Pendente"
+  def status(:cancelado), do: "Cancelado"  # esse átomo não está na spec!
+end
+```
+
+```text
+lib/pedido.ex:5:pattern_match
+The pattern can never match the type.
+
+Pattern:
+  :cancelado
+Type:
+  :pago | :pendente
+```
+
+O Dialyzer cruzou a sua spec (`:pago | :pendente`) com as cláusulas e viu que a terceira cláusula
+casa com `:cancelado`, um valor que **nunca** chega segundo a spec. Código morto, sinalizado.
+
+:::note Como sempre ler um aviso do Dialyzer
+A receita é sempre a mesma: (1) encontre o **arquivo e a linha** no topo; (2) identifique a
+**categoria** (`no_return`, `contract_supertype`, `pattern_match`, ...); (3) compare o que você
+**prometeu** (`Type specification`) com o que o Dialyzer **inferiu** (`Success typing`). A
+discrepância entre os dois é o bug.
+:::
+
+## 📖 Quando vale a pena anotar?
+
+Anotar **tudo** é tentador para quem vem de Java, mas não é o estilo idiomático. Boas práticas:
+
+- **Anote as funções públicas** (a API do módulo) — é onde a documentação e o contrato mais
+  importam.
+- **Defina o `t()` das suas structs** — vira a base de todas as outras specs.
+- **Deixe funções privadas sem spec**, na maioria dos casos: o Dialyzer **infere** os tipos delas
+  sozinho. Anote só quando quiser ser mais estrito que a inferência.
+- **Use `@spec` para travar contratos importantes** — quer garantir que uma função só devolve
+  `{:ok, _} | {:error, _}`? O spec faz o Dialyzer cobrar isso.
+- **Não lute contra falsos positivos raros** — quando surgir um, prefira reescrever o código a
+  silenciar o aviso; quase sempre o Dialyzer está apontando algo real.
+
+## 🧪 Experimente no IEx
+
+Crie um arquivo `usuario.ex` com o módulo abaixo (typespecs precisam de um arquivo compilado, não
+funcionam direto coladas no prompt sem um `defmodule`):
+
+```elixir
+defmodule Usuario do
+  @type t :: %__MODULE__{nome: String.t(), idade: non_neg_integer()}
+  defstruct [:nome, :idade]
+
+  @spec novo(String.t(), non_neg_integer()) :: t()
+  def novo(nome, idade), do: %__MODULE__{nome: nome, idade: idade}
+
+  @spec saudacao(t()) :: String.t()
+  def saudacao(%__MODULE__{nome: nome}), do: "Olá, #{nome}!"
+end
+```
+
+No IEx, você pode **inspecionar as specs em tempo de execução** com `Code.Typespec`:
+
+```elixir
+# 1. Compile e carregue o arquivo
+iex> c("usuario.ex")
+[Usuario]
+
+# 2. As funções rodam normalmente — specs não mudam a execução
+iex> u = Usuario.novo("Ana", 30)
+%Usuario{nome: "Ana", idade: 30}
+
+iex> Usuario.saudacao(u)
+"Olá, Ana!"
+
+# 3. Leia as specs declaradas a partir do bytecode compilado
+iex> {:ok, specs} = Code.Typespec.fetch_specs(Usuario)
+iex> length(specs)
+2
+
+# 4. No IEx, "s/1" mostra as specs de um módulo de forma legível
+iex> s(Usuario.saudacao)
+@spec saudacao(t()) :: String.t()
+```
+
+O passo 4 usa o helper `s/1` do IEx (de "spec"), primo do `h/1` (de "help"). É a forma rápida de
+ver o contrato de qualquer função sem abrir o código.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Achar que o `@spec` valida em tempo de execução.** Não valida. `Usuario.saudacao(42)` com o
+  argumento errado **não** dá erro por causa do spec — vai dar `FunctionClauseError` por causa do
+  pattern matching, ou rodar com lixo. O spec só serve para o Dialyzer e a documentação.
+- **Aridade do `@spec` diferente da função.** Escrever `@spec somar(integer()) :: integer()` (um
+  argumento) acima de `def somar(a, b)` (dois argumentos) gera:
+  `warning: type specification for somar/1 has no matching function definition`. O número de tipos
+  antes do `::` deve igualar a aridade.
+- **Confundir `String.t()` com `string()`.** Não existe `string()` "de verdade" útil — o tipo de
+  uma string em Elixir é, por convenção, `String.t()` (que é um `binary()`). Se você usar
+  `char_list`/`charlist`, é outra coisa (uma lista de inteiros). Use `String.t()`.
+- **Ignorar `Function has no local return`.** É o aviso mais fácil de subestimar. Ele quase nunca
+  é "ruído": significa que o Dialyzer **provou** que a função sempre falha ou nunca termina. Pare
+  e investigue a comparação ou cláusula impossível.
+- **Esperar que o Dialyzer pegue *tudo*.** Por ser conservador (success typing), ele **deixa
+  passar** muitos erros que um compilador Java pegaria. Silêncio do Dialyzer **não** é prova de
+  correção — é só ausência de contradições inegáveis.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Para os que envolvem Dialyzer, descreva qual aviso
+apareceria mesmo que não rode a ferramenta agora.
+
+**1. 🟢** Escreva o `@spec` para uma função `dobro(n)` que recebe um inteiro e devolve um inteiro.
+Depois implemente `dobro/1`.
+
+**2. 🟢** Defina um módulo `Produto` com uma struct de campos `nome` (string) e `preco` (float), e
+declare o tipo `t()` correspondente com `@type t :: %__MODULE__{...}`.
+
+**3. 🟡** Escreva o `@spec` de uma função `buscar(id)` que recebe um `integer()` e devolve
+`{:ok, String.t()}` quando encontra ou `{:error, :nao_encontrado}` quando não. Use um union no
+retorno.
+
+**4. 🟡** O módulo abaixo tem um `@spec` mentiroso. Qual categoria de aviso o Dialyzer daria e por
+quê?
+
+```elixir
+defmodule Temperatura do
+  @spec celsius_para_fahrenheit(number()) :: integer()
+  def celsius_para_fahrenheit(c), do: c * 9 / 5 + 32
+end
+```
+
+**5. 🔴** Defina um tipo `@opaque saldo :: integer()` num módulo `Banco` com funções
+`abrir/0` (devolve um `saldo`) e `depositar(saldo, valor)`. Explique, com suas palavras, por que o
+`@opaque` faz o Dialyzer reclamar se um módulo **externo** tentar somar `1` diretamente a um
+`saldo` em vez de usar `depositar/2`.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Numeros do
+  @spec dobro(integer()) :: integer()
+  def dobro(n), do: n * 2
+end
+
+Numeros.dobro(21) # => 42
+```
+
+**2.**
+
+```elixir
+defmodule Produto do
+  @type t :: %__MODULE__{
+          nome: String.t(),
+          preco: float()
+        }
+
+  defstruct [:nome, :preco]
+end
+```
+
+A struct e o tipo `t()` andam juntos: `%__MODULE__{}` é a struct do próprio módulo, e cada campo
+ganha seu tipo na declaração de `t`.
+
+**3.**
+
+```elixir
+defmodule Catalogo do
+  @spec buscar(integer()) :: {:ok, String.t()} | {:error, :nao_encontrado}
+  def buscar(1), do: {:ok, "Camiseta"}
+  def buscar(_outro), do: {:error, :nao_encontrado}
+end
+
+Catalogo.buscar(1) # => {:ok, "Camiseta"}
+Catalogo.buscar(99) # => {:error, :nao_encontrado}
+```
+
+O `|` cria o union: o retorno é a tupla de sucesso **ou** a tupla de erro.
+
+**4.** O Dialyzer daria um aviso de **contrato quebrado** (`contract_supertype` /
+"breaks the contract"). A spec promete `integer()`, mas a expressão `c * 9 / 5 + 32` usa o
+operador `/`, que em Elixir **sempre** devolve `float()` (mesmo `4 / 2` é `2.0`). Logo o success
+typing inferido é `float()`, que não cabe no `integer()` prometido. A correção é trocar o retorno
+da spec para `float()` (ou usar `div/2` se o objetivo fosse inteiro mesmo).
+
+**5.**
+
+```elixir
+defmodule Banco do
+  @opaque saldo :: integer()
+
+  @spec abrir() :: saldo()
+  def abrir, do: 0
+
+  @spec depositar(saldo(), pos_integer()) :: saldo()
+  def depositar(saldo, valor), do: saldo + valor
+end
+```
+
+Como `saldo` é `@opaque`, **só o módulo `Banco`** tem permissão de saber que, por dentro, ele é um
+`integer()`. Para o resto do sistema, `Banco.saldo()` é uma caixa-preta: você sabe o **nome** do
+tipo, mas não a **estrutura**. Se um módulo externo fizer `Banco.abrir() + 1`, ele está tratando o
+valor opaco como um inteiro comum — quebrando a abstração. O Dialyzer detecta isso e emite um aviso
+de **opacidade violada**: a mensagem real tem a forma `The call erlang:+/2 contains an opaque term
+as 1st argument when a structured term is expected` (o texto exato varia com a operação e a
+versão). É encapsulamento garantido por análise estática: o equivalente funcional de um campo
+`private` que ninguém de fora deveria tocar, mas verificado por ferramenta em vez de palavra-chave
+da linguagem.
+
+</details>
+
+## 📌 Resumo
+
+- **Typespecs** são tipagem estática **opcional**: documentam intenção e alimentam o Dialyzer,
+  mas **nunca** afetam a execução nem impedem a compilação.
+- `@type` (público), `@typep` (privado) e `@opaque` (público com estrutura escondida) declaram
+  apelidos de tipo.
+- `@spec nome(arg1, arg2) :: retorno` anota a assinatura de uma função; a aridade deve bater.
+- Convenção: toda struct define `@type t :: %__MODULE__{campo: tipo, ...}`; por isso existe
+  `String.t()`, `Date.t()`, etc.
+- Tipos comuns: `integer()`, `float()`, `boolean()`, `atom()`, `String.t()`, `non_neg_integer()`,
+  `{:ok, t} | {:error, term()}`, unions com `|`, ranges como `1..10`.
+- `@type` **paramétrico** (`resultado(t)`) evita repetição; `@spec` **polimórfico**
+  (`when a: var`) amarra entrada e saída ao mesmo tipo. `@callback` é o `@spec` de um behaviour.
+- O **Dialyzer** usa **success typing**: só aponta o que está **comprovadamente** errado, é
+  conservador e **não exige** anotar tudo. Silêncio não prova correção.
+- Use `dialyxir` (deps `only: [:dev, :test]`, `runtime: false`) e rode `mix dialyzer`; a primeira
+  execução monta o **PLT** (cache demorado, depois rápido).
+- Avisos clássicos: **"has no local return"** (função sempre falha), **"breaks the contract"**
+  (retorno real `≠` spec) e **"pattern can never match"** (cláusula morta). Leia comparando
+  _Type specification_ com _Success typing_.
+
+| Atributo / tipo | Significado |
+|---|---|
+| `@type t :: ...` | tipo público (convenção para a struct do módulo) |
+| `@typep` | tipo privado ao módulo |
+| `@opaque` | tipo público com estrutura interna escondida |
+| `@spec f(a) :: b` | assinatura de tipo da função `f/1` |
+| `{:ok, t} \| {:error, term()}` | o resultado idiomático "ok ou erro" |
+| `mix dialyzer` | roda a análise de success typing |
+
+## ➡️ Próximos passos
+
+Você viu a camada **opcional** de tipos baseada em typespecs e Dialyzer — uma ferramenta externa
+que audita seu código. Mas o Elixir 1.18+ trouxe algo novo e mais profundo: um **sistema de tipos
+nativo**, integrado ao próprio compilador, baseado em teoria de conjuntos. A seguir, vamos entender
+o que muda com ele.
+
+👉 [O sistema de tipos do Elixir](./sistema-de-tipos-elixir)

@@ -1,0 +1,156 @@
+---
+sidebar_position: 1
+title: "Qualidade de código & CI/CD"
+description: "Visão geral: o portão de qualidade (format, lint, tipos, testes, cobertura, segurança) e o pipeline de CI no GitHub Actions."
+---
+
+# Qualidade de código & CI/CD
+
+Você já sabe escrever código que **funciona**: módulos, processos, Ecto, testes com ExUnit,
+typespecs verificados pelo Dialyzer. Agora a pergunta muda de figura. Não é mais "isso roda?",
+e sim "como eu garanto que isso **continua** bom quando dez pessoas mexem no mesmo
+repositório, todo dia, por dois anos?". A resposta é **automatizar a qualidade**: deixar a
+máquina cuidar de formatação, estilo, tipos, testes e segurança — para que os humanos gastem
+a revisão com o que importa (o **design** e a **lógica**), e não discutindo se a indentação
+tem dois ou quatro espaços.
+
+Este módulo é curto e prático. Ele monta um **portão de qualidade** (_quality gate_) — uma
+sequência de verificações que todo código precisa atravessar antes de ser aceito — e depois
+liga esse portão a um **CI/CD** no GitHub Actions, para que ele rode sozinho a cada `git push`.
+
+## 🎯 O que você vai aprender
+
+- Por que **automatizar qualidade** vale a pena: consistência, achar bugs cedo e revisar
+  menos coisa "de estilo".
+- O que é um **portão de qualidade** e a ordem das etapas: `format` → `lint` → `tipos` →
+  `testes` → `cobertura` → `segurança` — e por que o CI usa `mix coveralls` (com piso
+  mínimo) e não apenas `mix test --cover`.
+- Quais ferramentas o ecossistema Elixir usa em cada etapa (e por que elas são quase todas
+  "de fábrica" ou um `mix deps.get` de distância).
+- Como transformar esse portão num **pipeline de CI** que roda a cada push e protege a branch
+  principal.
+
+## 📖 Por que automatizar qualidade?
+
+Imagine três cenários reais de um time:
+
+1. **Estilo.** Você abre um _pull request_ e o revisor escreve cinco comentários: "faltou uma
+   linha em branco", "alinha esse `=`", "esse pipe ficou grande demais". São comentários
+   válidos, mas **chatos** e **repetitivos** — e tomam o lugar da revisão de verdade.
+2. **Bug bobo.** Alguém deixou uma variável sem uso, um `case` com um ramo que nunca casa, ou
+   um `Logger.error` que devia ser `warning`. Nada disso quebra o teste, mas é "cheiro" de
+   problema.
+3. **Regressão.** Uma mudança aparentemente inocente quebra um teste num módulo distante —
+   e ninguém percebe até o deploy.
+
+Automação resolve os três de uma vez. Um **formatador** elimina 100% das discussões de
+estilo (cenário 1) porque não há mais opinião: ou está no formato canônico, ou não está. Um
+**linter** pega os cheiros de código (cenário 2) antes do humano olhar. E rodar os **testes
+automaticamente** a cada mudança (cenário 3) faz a regressão aparecer em minutos, não em
+produção.
+
+O ganho real não é "menos trabalho" — é **deslocar o trabalho**. A máquina assume o que é
+mecânico e objetivo; o humano fica com o que é subjetivo e valioso. E há um efeito de
+consistência: num time, ninguém precisa **memorizar** as regras de estilo, porque a
+ferramenta as aplica igual para todo mundo, sempre.
+
+:::tip[Vindo de POO]
+Se você vem de Java, C# ou JavaScript, provavelmente já viu peças soltas disso: Checkstyle ou
+Spotless no Java, ESLint mais Prettier no JS, `dotnet format` no C#. A diferença no Elixir é
+**quanto vem de graça**. O formatador (`mix format`) e o verificador de tipos (Dialyzer, via
+typespecs) fazem parte da plataforma — não são uma escolha de biblioteca que cada time
+reinventa. O ecossistema é pequeno e convergente: praticamente todo projeto Elixir sério usa
+`mix format`, **Credo** para lint e **Sobelow** para segurança (em apps Phoenix). Menos
+"qual ferramenta usar", mais "configurar e seguir".
+:::
+
+## 📖 O portão de qualidade
+
+Pense numa **catraca**: o código só passa se atravessar, em ordem, uma série de verificações.
+Cada etapa é barata (roda em segundos) e responde a uma pergunta específica:
+
+| Etapa | Pergunta que responde | Ferramenta |
+|---|---|---|
+| **1. Format** | O código está no formato canônico? | `mix format --check-formatted` |
+| **2. Lint** | Tem cheiros de código ou inconsistências? | **Credo** (`mix credo`) |
+| **3. Tipos** | As typespecs batem com o uso real? | **Dialyzer** (via `dialyxir`) |
+| **4. Testes** | O comportamento está correto? | `mix test` |
+| **5. Cobertura** | Quanto do código os testes exercitam? | **ExCoveralls** (`mix coveralls`) |
+| **6. Segurança** | Há vulnerabilidades conhecidas? | **Sobelow** + `mix deps.audit` |
+
+A **ordem importa** — e ela não é arbitrária. As etapas estão dispostas das mais **rápidas e
+baratas** para as mais **lentas e caras**, e das mais **superficiais** (forma) para as mais
+**profundas** (comportamento e risco). A ideia é a do _fail fast_: se o código nem está
+formatado, não faz sentido gastar minutos rodando Dialyzer e a suíte inteira de testes.
+Falhe cedo, na verificação mais barata, e devolva o retorno em segundos.
+
+:::note Por que essa ordem exata?
+**Format primeiro** porque é instantâneo e elimina ruído (um diff mal formatado atrapalha
+todas as outras etapas, inclusive a revisão humana). **Lint** vem logo depois, também rápido.
+**Tipos** (Dialyzer) é mais lento na primeira vez — precisa construir uma PLT, uma tabela de
+tipos da aplicação e suas dependências — então fica antes dos testes mas depois das checagens
+triviais. **Testes** e **cobertura** são o coração: confirmam o comportamento. **Segurança**
+por último, focada em apps web, fecha o portão. Localmente você roda o que quiser; no CI, a
+sequência completa protege a branch.
+:::
+
+Repare que **quase tudo já está no seu cinto de ferramentas**. `mix format` e `mix test`
+você usa desde os módulos anteriores. Dialyzer e typespecs vieram do módulo de
+metaprogramação e tipos. As únicas peças novas são o linter (Credo) e as ferramentas de
+segurança (Sobelow, `mix deps.audit`) — e nenhuma delas é complicada.
+
+## 📖 Roteiro do módulo
+
+Este é um módulo enxuto, dividido em três lições que se encaixam:
+
+- **[Ferramentas de qualidade: format, Credo e Sobelow](./ferramentas-de-qualidade)** —
+  montamos o portão na sua máquina, etapa por etapa. Você vai configurar o `.formatter.exs`,
+  instalar e calibrar o **Credo**, rodar o **Dialyzer**, medir **cobertura** e passar o
+  **Sobelow** e o `mix deps.audit`. Ao final, um único comando (um _alias_ do Mix) roda o
+  portão inteiro.
+- **[CI com GitHub Actions](./ci-github-actions)** — pegamos esse portão e o transformamos
+  num **pipeline** que roda na nuvem a cada `push` e a cada _pull request_, com cache de
+  dependências e da PLT do Dialyzer para ser rápido. Você termina com uma branch protegida
+  que só aceita código que passou por tudo.
+- **[Mini-projeto](./mini-projeto)** — você aplica o portão completo a um projeto real,
+  corrige o que as ferramentas apontarem e deixa o CI verde.
+
+## 📖 Pré-requisitos
+
+Esta é uma página de **visão geral**: nada para rodar ainda. Mas as lições seguintes
+assumem que você já domina duas coisas:
+
+- **Testes (módulo 08).** O portão se apoia em `mix test`, em `--cover` e em uma suíte que
+  você confia. Se "rodar os testes" ainda não é automático para você, revise o módulo de
+  [Testes](/docs/testes) antes de seguir.
+- **Typespecs e Dialyzer (módulo 05).** A etapa de tipos usa as `@spec` que você aprendeu a
+  escrever e a análise estática do Dialyzer. Se `@spec` e `@type` ainda soam estranhos,
+  volte rápido ao módulo de [Metaprogramação e tipos](/docs/metaprogramacao-e-tipos).
+
+:::info Por que isto vem só agora no curso?
+Qualidade automatizada faz mais sentido **depois** que você tem código de verdade para
+proteger — schemas Ecto, processos OTP, uma suíte de testes. Colocar o portão antes de
+existir o que medir seria pôr o carro na frente dos bois. Agora você tem substância: este
+módulo blinda tudo o que construiu até aqui.
+:::
+
+## 📌 Resumo
+
+- **Automatizar qualidade** desloca o trabalho mecânico (estilo, cheiros, regressão) para a
+  máquina e libera a revisão humana para design e lógica.
+- O **portão de qualidade** é uma sequência ordenada: `format` → `lint` → `tipos` →
+  `testes` → `cobertura` → `segurança`, do mais barato/superficial ao mais caro/profundo
+  (_fail fast_).
+- As ferramentas: `mix format`, **Credo**, **Dialyzer** (`dialyxir`), **ExCoveralls**
+  (`mix coveralls`, com piso de cobertura), **Sobelow** e `mix deps.audit` (do pacote
+  `:mix_audit`).
+- O **CI/CD** (GitHub Actions) roda esse portão sozinho a cada push — **incluindo as etapas
+  de segurança** (Sobelow + `mix deps.audit`) — e protege a branch principal.
+- Pré-requisitos: **testes** (módulo 08) e **typespecs/Dialyzer** (módulo 05).
+
+## ➡️ Próximos passos
+
+Hora de sair da teoria e montar o portão na sua máquina — uma etapa de cada vez, da
+formatação à varredura de segurança, terminando num único comando que roda tudo.
+
+👉 [Ferramentas de qualidade: format, Credo e Sobelow](./ferramentas-de-qualidade)

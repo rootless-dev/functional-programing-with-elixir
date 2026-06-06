@@ -1,0 +1,219 @@
+---
+sidebar_position: 1
+title: "Integração externa, resiliência & cache"
+description: "Visão geral: consumir APIs de terceiros com clientes HTTP, sobreviver a falhas com timeout, retry e circuit breaker, e aliviar a rede com cache em ETS/Cachex."
+---
+
+# Integração externa, resiliência & cache
+
+Até aqui, sua aplicação foi um mundo fechado: seus processos, seu banco, seus dados. Mas
+quase nenhum sistema real vive sozinho. Para cobrar um cliente você fala com um **gateway de
+pagamento**; para mandar um e-mail, com um **serviço de envio**; para descobrir o endereço de
+um CEP, com uma **API de geolocalização**; para gerar um texto, com um **modelo de IA**. Cada
+uma dessas chamadas cruza a fronteira da sua aplicação e entra num território que você **não
+controla** — uma rede que pode estar lenta, um servidor que pode estar fora, um limite de taxa
+que pode te barrar.
+
+Este módulo é sobre conviver com essa realidade sem que ela derrube o seu sistema. Você vai
+aprender a **consumir** serviços externos com clientes HTTP idiomáticos, a **se proteger** das
+falhas inevitáveis dessas integrações com padrões de resiliência, e a **evitar** chamadas
+desnecessárias com cache. A boa notícia é que a mentalidade que a OTP já te ensinou — isolar,
+supervisionar e "deixar quebrar" — se aplica diretamente aqui.
+
+## 🎯 O que você vai aprender
+
+- Por que **integrações externas** são uma das principais fontes de instabilidade de um
+  sistema, e quais riscos elas trazem: **latência**, **falhas**, **timeouts** e **limites de
+  taxa**.
+- O **leque de clientes HTTP** do ecossistema Elixir — **Req**, **Finch** e **Tesla** — e
+  quando alcançar cada um.
+- Os padrões de **resiliência** que tornam uma integração confiável: o núcleo **timeout**,
+  **retry** (com backoff) e **circuit breaker**, mais **idempotência**, **bulkhead** e
+  **rate limiting**.
+- Como o **cache** (com **ETS** e **Cachex**) reduz latência e protege tanto o seu sistema
+  quanto o serviço do terceiro.
+- Por que o lema **"deixe quebrar"** da OTP também vale para integrações — e o que muda quando
+  a falha vem de **fora** do seu controle.
+
+## 📖 Por que integrar é arriscado
+
+Quando você chama uma função do seu próprio código, ela é **rápida**, **previsível** e
+**sempre está lá**. Quando você chama uma API de terceiro, nenhuma dessas três garantias vale.
+A chamada vira uma viagem pela rede até uma máquina que outra empresa opera — e tudo nesse
+caminho pode dar errado. Vale conhecer os quatro riscos clássicos, porque o módulo inteiro
+gira em torno de domá-los:
+
+- **Latência** — a resposta pode demorar. Uma função local responde em microssegundos; uma
+  chamada HTTP pode levar centenas de milissegundos, ou segundos. Se você espera por ela
+  dentro de uma requisição, o seu usuário espera junto.
+- **Falhas** — o serviço pode responder com erro (um `500`), recusar a conexão, ou simplesmente
+  estar fora do ar. O que era uma certeza ("a função sempre retorna") vira uma **possibilidade
+  de erro** que você precisa tratar.
+- **Timeouts** — pior que uma falha rápida é uma chamada que **nunca responde**. Sem um limite
+  de tempo, um processo seu fica **pendurado** esperando para sempre, segurando recursos e
+  podendo arrastar o sistema todo junto.
+- **Limites de taxa (rate limiting)** — muitos serviços limitam quantas chamadas você pode
+  fazer por minuto. Passou do limite, eles respondem `429 Too Many Requests` e te bloqueiam
+  temporariamente. Bater de frente nesse limite é uma falha que **você mesmo** provoca.
+
+A consequência prática é que **toda integração externa é uma função que pode falhar de
+maneiras novas**. Em vez de fingir que ela é confiável, vamos assumir que ela **vai** falhar
+em algum momento e desenhar o sistema para sobreviver a isso.
+
+:::tip[Vindo de POO]
+No mundo Java/.NET, integrar costuma significar escolher um cliente HTTP pesado (Apache
+HttpClient, RestTemplate, `HttpClient` do .NET), embrulhar tudo em `try/catch` e talvez
+plugar uma biblioteca de resiliência como o **Resilience4j** ou o **Polly** para ter retry e
+circuit breaker. A configuração tende a ser cerimoniosa: _beans_, _interceptors_, _policies_.
+
+No Elixir a mentalidade é outra, e ela já te é familiar de quando aprendeu OTP. Uma falha de
+integração não é uma exceção a ser capturada e suprimida em todo lugar — é, muitas vezes, algo
+para **deixar quebrar** de forma controlada e deixar um **supervisor** reiniciar, ou para
+sinalizar com uma tupla `{:error, motivo}` que o chamador trata explicitamente. Em vez de
+esconder a falha, você a torna **visível** e **isolada**. A resiliência aqui não é uma camada
+mágica por cima do código: são padrões simples — timeout, retry, circuit breaker — que você
+entende e controla.
+:::
+
+## 📖 Consumir: clientes HTTP
+
+O primeiro passo de qualquer integração é **fazer a chamada**. No Elixir, isso quase sempre é
+uma requisição HTTP, e o ecossistema oferece três níveis de abstração. Vamos explorá-los a
+fundo na primeira lição, mas aqui está o mapa:
+
+- **Req** — o cliente de **alto nível** e a escolha padrão hoje. Já vem com retries, redirects,
+  decodificação automática de JSON e um pool de conexões. Para "só preciso buscar este JSON",
+  comece e provavelmente termine aqui.
+- **Finch** — o cliente de **baixo nível** focado em **performance** e em **pool de conexões**.
+  É a fundação sobre a qual o próprio Req é construído. Você desce a esse nível quando precisa
+  de controle fino sobre conexões e throughput.
+- **Tesla** — um cliente baseado em **middlewares** plugáveis (cada recurso — JSON, retry,
+  logging, autenticação — é um middleware que você encaixa). É comum em **bibliotecas de SDK**
+  de serviços, porque deixa o autor compor o cliente peça por peça.
+
+A regra prática: **Req** para a maioria dos casos, **Finch** quando performance de conexão
+importa, e **Tesla** quando você precisa de uma pilha de middlewares configurável (ou está
+usando um SDK que já o adota).
+
+## 📖 Sobreviver: padrões de resiliência
+
+Fazer a chamada é a parte fácil. A parte que separa um protótipo de um sistema de produção é o
+que acontece quando a chamada **dá errado**. Três padrões formam o **núcleo** e resolvem a grande
+maioria dos casos, complementando-se:
+
+- **Timeout** — o limite de tempo que você está disposto a esperar. É a defesa mais básica e
+  mais importante: garante que uma chamada lenta **falhe rápido** em vez de pendurar o seu
+  processo para sempre. Sem timeout, todo o resto desmorona.
+- **Retry com backoff** — muitas falhas são **transitórias**: um soluço de rede, um `503`
+  momentâneo. Tentar de novo costuma resolver. O **backoff** (esperar um pouco mais a cada
+  tentativa) evita que você martele um serviço já sobrecarregado — e o _jitter_ (uma variação
+  aleatória) evita que todos os seus processos tentem de novo no mesmo instante.
+- **Circuit breaker (disjuntor)** — quando um serviço está **claramente fora**, insistir só
+  piora. O disjuntor "abre" depois de várias falhas seguidas e passa a **rejeitar as chamadas
+  na hora**, sem nem tentar a rede, por um tempo. Isso dá ao serviço externo um respiro para
+  se recuperar e evita que o seu sistema gaste recursos batendo numa porta fechada.
+
+Em volta desse núcleo, três padrões completam o quadro — e a lição de resiliência cobre todos:
+
+- **Idempotência** — a propriedade que **decide se um retry é seguro**. Repetir um `GET` não muda
+  nada; repetir um `POST /pagamentos` pode **cobrar duas vezes**. Saber disso (e usar uma **chave
+  de idempotência** quando precisa repetir o que muda estado) é o que torna o retry confiável.
+- **Bulkhead (anteparo)** — **limitar a concorrência** de um recurso para que um pico nele não
+  consuma todos os processos e conexões da aplicação. Em Elixir, quase de graça com
+  `Task.async_stream(max_concurrency: ...)`.
+- **Rate limiting** — controlar **quantas** chamadas você faz por janela de tempo, para respeitar
+  o limite do parceiro (e evitar o `429`) e impor os seus próprios. O algoritmo clássico é o
+  _token bucket_.
+
+:::note Resiliência é "deixar quebrar" com bom senso
+Repare que nenhum desses padrões tenta **impedir** a falha — eles assumem que ela vai
+acontecer e definem **como reagir** a ela. É a mesma filosofia da OTP: em vez de blindar cada
+linha contra todo erro possível, você isola o ponto onde a falha pode ocorrer e decide,
+explicitamente, o que fazer quando ela ocorrer. Timeout, retry e circuit breaker são, no
+fundo, formas estruturadas de **deixar quebrar** sem deixar o estrago se espalhar.
+:::
+
+## 📖 Evitar: cache
+
+A chamada externa mais resiliente é a que você **não precisa fazer**. Se uma informação muda
+pouco — a cotação do dólar de hoje, os dados de um CEP, a configuração de um serviço — buscá-la
+toda vez é desperdício: gasta latência, consome o seu limite de taxa e te expõe a uma falha
+desnecessária. **Cache** é guardar a resposta perto de você por um tempo, para responder a
+próxima pergunta igual **sem** cruzar a rede.
+
+No Elixir, o cache tem dois protagonistas, e ambos vivem **dentro** da sua aplicação, sem
+serviço externo:
+
+- **ETS** (_Erlang Term Storage_) — uma tabela de memória da própria BEAM, extremamente rápida,
+  que você já viu no módulo de OTP. É a fundação: guardar um valor numa tabela ETS é o cache
+  mais simples e direto que existe.
+- **Cachex** — uma biblioteca construída **sobre** ETS que adiciona o que falta para um cache
+  de produção: **expiração** (_TTL_, o tempo que um valor vive), **limite de tamanho**,
+  estatísticas e a capacidade de buscar-e-popular o cache numa tacada (`fetch`). É a escolha
+  prática para a maioria dos casos.
+
+A ideia central é a expiração: você guarda o valor com um **TTL** ("vale por 5 minutos"), e
+depois disso o cache busca de novo. Assim você equilibra **frescor** (dados não ficam velhos
+demais) com **economia** (não busca a cada pedido).
+
+## 🗺️ Roteiro do módulo
+
+Vamos seguir o caminho natural de uma integração: primeiro **fazer** a chamada, depois
+**protegê-la** das falhas, depois **evitá-la** quando der, e por fim **juntar tudo** num
+cliente de verdade.
+
+- **[Clientes HTTP: Req, Finch e Tesla](./http-client)** — fazendo a chamada: os três clientes
+  do ecossistema, quando usar cada um e como consumir uma API de verdade.
+- **[Resiliência: timeout, retry e circuit breaker](./resiliencia)** — sobrevivendo às falhas
+  com os três padrões essenciais e a mentalidade de "deixar quebrar" aplicada a integrações.
+- **[Cache com ETS e Cachex](./cache)** — evitando chamadas desnecessárias: cache em memória,
+  TTL, e o padrão de buscar-e-popular.
+- **[Mini-projeto](./mini-projeto)** — juntando as peças num cliente de API completo, com
+  resiliência e cache, testado de ponta a ponta.
+
+## 📋 Pré-requisitos
+
+Este módulo apoia-se em duas coisas que você já viu:
+
+- **OTP** (módulo de [Concorrência & OTP](/docs/concorrencia-otp)) — supervisores, processos
+  isolados e [ETS](/docs/concorrencia-otp/ets) são a base sobre a qual a resiliência e o cache
+  são construídos. O "deixe quebrar" que você aprendeu lá é o coração deste módulo.
+- **Testes e Mox** (a lição de [Mocks com Mox](/docs/testes/mocks-com-mox)) — testar código
+  que fala com serviços externos exige **isolar** essa dependência. Em vez de bater numa API
+  de verdade nos testes, você define um **behaviour** para o cliente e usa o **Mox** para
+  simular respostas — inclusive falhas, timeouts e erros — de forma controlada. Esse padrão
+  vai voltar várias vezes aqui.
+
+:::info Por que isolar a integração atrás de um behaviour?
+Lembra dos **behaviours** (contratos de módulo)? Eles brilham em integrações. Em vez de chamar
+o cliente HTTP diretamente espalhado pelo código, você define um contrato (ex.: um módulo
+`PagamentoCliente` com `@callback cobrar(...)`), faz a implementação real chamar a API, e nos
+testes troca por um mock. Assim o seu **domínio** não fica acoplado a nenhuma biblioteca HTTP,
+e você testa o caminho de erro sem depender da rede. É o mesmo princípio de "programar contra o
+contrato" que você já conhece.
+:::
+
+## 📌 Resumo
+
+- Quase todo sistema real **consome serviços de terceiros** (pagamento, e-mail, geolocalização,
+  IA), e cada chamada cruza para um território que você **não controla**.
+- Integrar traz quatro riscos clássicos: **latência**, **falhas**, **timeouts** e **limites de
+  taxa** — toda integração é uma função que pode falhar de maneiras novas.
+- O caminho do módulo é **consumir** (clientes HTTP **Req**, **Finch**, **Tesla**),
+  **sobreviver** e **evitar** (cache com **ETS** e **Cachex**).
+- A resiliência tem um **núcleo** — **timeout**, **retry** (com backoff/jitter) e
+  **circuit breaker** — e três padrões de apoio: **idempotência** (decide se o retry é seguro),
+  **bulkhead** (limita concorrência) e **rate limiting** (respeita e impõe limites).
+- O lema **"deixe quebrar"** da OTP também vale aqui: em vez de blindar contra toda falha, você
+  a isola e decide explicitamente como reagir.
+- Pré-requisitos: **OTP** (supervisão, processos, ETS) e **Testes/Mox** (isolar a integração
+  atrás de um behaviour para testar sem a rede).
+
+## ➡️ Próximos passos
+
+Com o mapa do território em mãos, vamos começar pelo primeiro passo de toda integração: **fazer
+a chamada**. Você vai conhecer os três clientes HTTP do ecossistema, entender quando alcançar
+cada um e consumir uma API de verdade — antes de aprender, nas próximas lições, a protegê-la
+das falhas.
+
+👉 [Clientes HTTP: Req, Finch e Tesla](./http-client)

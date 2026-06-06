@@ -1,0 +1,658 @@
+---
+sidebar_position: 3
+title: "Resiliência: timeouts, retries e circuit breaker"
+description: "Padrões para chamadas externas confiáveis: timeouts, retries com backoff e jitter, idempotência, circuit breaker, bulkhead e rate limiting — tudo no espírito 'let it crash' da OTP."
+---
+
+# Resiliência: timeouts, retries e circuit breaker
+
+Na lição anterior você aprendeu a fazer chamadas HTTP. Agora vem a pergunta incômoda:
+**o que acontece quando o outro lado falha?** A rede cai, o servidor demora, a API
+devolve `503`, o banco da empresa parceira está sobrecarregado. Em uma aplicação real,
+a integração externa é o ponto **mais frágil** do sistema — ela depende de máquinas que
+você não controla. Resiliência é o conjunto de padrões que faz seu serviço **sobreviver
+bem** a falhas dos outros, em vez de afundar junto.
+
+A boa notícia: você já tem metade da mentalidade. A filosofia OTP do **"let it crash"** e
+da **supervisão** (módulo 5) é exatamente sobre falhar de forma controlada e se recuperar.
+Aqui vamos estender isso para a fronteira da rede, onde "crashar" não basta — precisamos de
+**timeouts**, **retries inteligentes** e **circuit breakers**.
+
+## 🎯 O que você vai aprender
+
+- Por que **todo** I/O externo precisa de um **timeout** explícito — e o que acontece sem ele.
+- Como aplicar **retries** com **backoff exponencial + jitter**, e quando **não** repetir.
+- O conceito de **idempotência** e por que ele decide se um retry é seguro.
+- O padrão **circuit breaker** (fechado / aberto / meio-aberto) e por que ele protege um serviço já sofrido.
+- Como limitar concorrência (**bulkhead**) com `Task.async_stream/3`.
+- **Rate limiting** das suas próprias chamadas (token bucket) com `Hammer`.
+- Como tudo isso se conecta com **"let it crash"** e supervisão.
+
+## 📖 Timeout: a primeira linha de defesa
+
+A falha mais traiçoeira **não** é um erro — é a **espera infinita**. Se você chama uma API e
+o servidor simplesmente **nunca responde** (sem fechar a conexão), seu processo fica preso.
+Em um sistema concorrente, isso é veneno: um processo travado segura uma conexão do pool,
+acumula filas e, sob carga, derruba tudo num efeito dominó.
+
+A regra é absoluta: **defina sempre um timeout em qualquer operação de I/O externo.** Nunca
+confie no default da biblioteca (que pode ser "infinito").
+
+Com o `Req` (nosso cliente de referência) há dois timeouts importantes:
+
+```elixir
+Req.get!("https://api.exemplo.com/dados",
+  # tempo máximo para ESTABELECER a conexão TCP
+  connect_options: [timeout: 2_000],
+  # tempo máximo de inatividade aguardando bytes da resposta
+  receive_timeout: 5_000
+)
+```
+
+- `connect_options[:timeout]` — quanto esperar para o handshake da conexão (DNS + TCP + TLS).
+- `receive_timeout` — quanto esperar **sem receber nada** durante a resposta.
+
+Se o limite estoura, você recebe um erro (com o `Req`, `%Req.TransportError{reason: :timeout}`)
+em vez de travar para sempre. Erro você sabe tratar; trava, não.
+
+:::note Por que dois timeouts?
+São falhas diferentes. "Não consigo nem conectar" (servidor fora do ar) deve falhar rápido —
+2 segundos é generoso. "Conectei mas a resposta está lenta" pode merecer um pouco mais de
+paciência. Separar os dois deixa você falhar rápido onde faz sentido.
+:::
+
+## 📖 Retry com backoff exponencial e jitter
+
+Algumas falhas são **transientes**: um `503` momentâneo, um `timeout` por pico de carga,
+uma queda de conexão passageira. Para essas, **tentar de novo** costuma resolver. Mas retry
+ingênuo é perigoso.
+
+**Backoff exponencial** significa esperar **cada vez mais** entre as tentativas: 100ms, 200ms,
+400ms, 800ms... Por quê? Se o servidor está sobrecarregado, martelar imediatamente só piora.
+Dar espaço crescente deixa ele respirar.
+
+**Jitter** (aleatoriedade) é o complemento essencial. Imagine 1000 clientes que falharam ao
+mesmo tempo e todos esperam **exatamente** 200ms. Eles voltam **todos juntos** — um novo pico
+sincronizado (o "thundering herd"). Adicionar um ruído aleatório **espalha** as retentativas
+no tempo.
+
+Veja o cálculo do atraso, na mão, para entender o que está em jogo:
+
+```elixir
+defmodule Backoff do
+  # base: atraso inicial em ms. tentativa: 0, 1, 2, ...
+  def atraso(tentativa, base \\ 100, teto \\ 10_000) do
+    # crescimento exponencial: base * 2^tentativa, limitado pelo teto
+    exponencial = min(base * Integer.pow(2, tentativa), teto)
+
+    # jitter "full": um valor aleatório entre 0 e o atraso exponencial
+    # (espalha as retentativas e evita o pico sincronizado)
+    :rand.uniform(exponencial)
+  end
+end
+
+Backoff.atraso(0) # => algo entre 1 e 100
+Backoff.atraso(1) # => algo entre 1 e 200
+Backoff.atraso(3) # => algo entre 1 e 800
+```
+
+### O `Req` já faz isso por você
+
+Você raramente precisa escrever o loop de retry na mão. O `Req` traz retry **embutido**, com
+**backoff exponencial** já configurado (1s, 2s, 4s, 8s...) e respeitando o cabeçalho
+`Retry-After` quando o servidor o envia:
+
+```elixir
+Req.get!("https://api.exemplo.com/dados",
+  # :safe_transient (padrão) → repete em erros de rede e em 408/429/500/502/503/504,
+  # mas SÓ para métodos idempotentes (GET, HEAD, PUT, DELETE...)
+  retry: :safe_transient,
+  max_retries: 3,
+  # nível do log emitido a cada retentativa (o Req já respeita o cabeçalho Retry-After sozinho)
+  retry_log_level: :warning
+)
+```
+
+:::warning O backoff padrão do `Req` **não** tem jitter
+Aqui mora uma pegadinha importante para o que você acabou de aprender: o backoff **embutido** do
+`Req` é exponencial **puro** — `1s, 2s, 4s, 8s` — **sem** o jitter que defendemos acima. Para
+mil clientes que falharam juntos, isso ainda os faz voltar **sincronizados**. Se o jitter importa
+para o seu caso (e em escala, importa), forneça você mesmo um `retry_delay`. Ele é uma função de
+**aridade 1** que recebe o número da tentativa (começando em `0`) e devolve o atraso em ms:
+
+```elixir
+Req.get!("https://api.exemplo.com/dados",
+  retry: :safe_transient,
+  max_retries: 3,
+  # backoff exponencial COM jitter "full": aleatório entre 1 e base * 2^tentativa
+  retry_delay: fn tentativa -> :rand.uniform(200 * 2 ** tentativa) end
+)
+```
+:::
+
+Os modos de `retry` do `Req`:
+
+| Valor | Comportamento |
+|---|---|
+| `:safe_transient` (padrão) | Repete falhas transientes **apenas** em métodos idempotentes. |
+| `:transient` | Repete falhas transientes em **qualquer** método (você assume o risco). |
+| `false` | Desliga o retry. |
+| uma função `fn req, resp_ou_erro -> true/false` | Você decide caso a caso. |
+
+Repare na palavra **idempotente** — ela é o coração da próxima seção.
+
+:::note Orçamento total: some os retries antes de prometer um prazo
+Um detalhe fácil de esquecer: o tempo que o usuário espera **não** é o `receive_timeout` de uma
+chamada — é a **soma** de todas as tentativas mais todos os backoffs entre elas. Com
+`receive_timeout: 5_000`, `max_retries: 3` e backoff de ~1s/2s/4s, no pior caso você gasta
+`4 × 5s + (1 + 2 + 4)s ≈ 27s` antes de desistir. Se a sua requisição web tem um SLA de 8s, esse
+cliente **estoura** o orçamento sozinho. Pense num **deadline total** ("não passe de X no
+agregado"), não só no timeout de cada tentativa: calibre `receive_timeout`, `max_retries` e o
+teto do backoff **juntos**, ou imponha um `Task.await/2` com prazo por cima de tudo para cortar
+quando o orçamento acabar.
+:::
+
+## 📖 Idempotência: quando repetir é seguro?
+
+Uma operação é **idempotente** quando executá-la **N vezes** tem o **mesmo efeito** que
+executá-la **uma vez**. `GET /usuarios/42` é idempotente: ler duas vezes não muda nada.
+`DELETE /usuarios/42` também: depois do primeiro, o usuário já não existe.
+
+O problema mora nas operações **não idempotentes**, tipicamente `POST`:
+
+```text
+POST /pagamentos  { valor: 100 }
+```
+
+Suponha que o servidor **processou** o pagamento, mas a resposta se perdeu no caminho e você
+recebeu um `timeout`. Se você "tenta de novo"... **cobra o cliente duas vezes.** O retry, aqui,
+é um bug financeiro.
+
+Por isso o default `:safe_transient` do `Req` **não** repete `POST` — é a escolha correta.
+
+:::danger Nunca repita cegamente o que muda estado
+A regra prática: só faça retry automático de operações **idempotentes**. Para `POST` e afins,
+ou você **não** repete, ou torna a operação idempotente com uma **chave de idempotência**.
+:::
+
+A saída idiomática quando você **precisa** repetir um `POST` com segurança é a **chave de
+idempotência**: o cliente gera um identificador único e o envia; o servidor guarda o resultado
+associado a essa chave e, se a mesma chave chegar de novo, devolve o resultado já calculado em
+vez de processar outra vez.
+
+```elixir
+# o cliente gera UMA chave por operação lógica e a reusa em todas as retentativas
+chave = "pag-" <> (:crypto.strong_rand_bytes(16) |> Base.url_encode64())
+
+Req.post!("https://api.exemplo.com/pagamentos",
+  json: %{valor: 100},
+  headers: [{"idempotency-key", chave}],
+  # agora é seguro repetir, porque o SERVIDOR garante exatamente-uma-vez por chave
+  retry: :transient
+)
+```
+
+:::tip[Vindo de POO]
+No .NET você provavelmente usaria a **Polly**, e no mundo Java a **resilience4j** —
+bibliotecas que encadeiam "policies" (`Retry`, `CircuitBreaker`, `Timeout`, `Bulkhead`)
+em volta de uma chamada. A diferença de mentalidade não é a técnica (timeout, backoff,
+breaker são universais), é o **alicerce**. Em Java/C# você cerca a chamada de proteção
+porque uma exceção não tratada pode derrubar a thread ou o request. Em Elixir, cada chamada
+externa costuma viver num **processo isolado e supervisionado**: se ele crashar, **só ele**
+morre, e o supervisor decide o que fazer. Resiliência aqui é "Polly **mais** uma rede de
+segurança embaixo": o breaker evita o desperdício de tentar, e a supervisão garante que um
+estouro não contamine o resto do sistema.
+:::
+
+## 📖 Circuit breaker: pare de bater em quem já caiu
+
+Retry resolve falhas **passageiras**. Mas e quando o serviço está **realmente fora do ar** por
+minutos? Aí o retry vira o problema: milhares de chamadas falhando, cada uma esperando o
+timeout, cada uma tentando 3 vezes — você **martela** um serviço já no chão e ainda esgota seus
+próprios recursos (conexões, processos, memória) esperando respostas que não virão.
+
+O **circuit breaker** (disjuntor) é a solução. A metáfora é o disjuntor elétrico: quando passa
+corrente demais, ele **desarma** e corta o circuito para proteger a casa. Ele tem três estados:
+
+- **Fechado (closed):** tudo normal, as chamadas passam. O breaker **conta as falhas**.
+- **Aberto (open):** falhas demais num intervalo → o breaker **abre**. Agora ele **rejeita na
+  hora**, sem nem tentar a chamada. Falha rápido (`{:error, :circuit_open}`) e dá folga ao
+  serviço quebrado.
+- **Meio-aberto (half-open):** depois de um tempo de descanso, o breaker deixa passar **uma**
+  chamada de teste. Se der certo, volta a **fechar**. Se falhar, **reabre** e espera mais.
+
+```text
+        falhas demais
+ ┌──────────────────────────► ABERTO
+ │                              │  (rejeita tudo na hora)
+FECHADO                        │  passou o tempo de descanso
+ ▲  (deixa passar)             ▼
+ │                          MEIO-ABERTO
+ │   teste passou              │  (deixa UMA chamada de teste)
+ └──────────────────────────◄─┘
+                teste falhou → volta para ABERTO
+```
+
+O ganho é duplo: você **protege o serviço sofrido** (para de bombardeá-lo) e **protege a si
+mesmo** (falha em microssegundos em vez de gastar timeouts e threads esperando).
+
+### Com a lib `:fuse`
+
+A `:fuse` é a biblioteca clássica de circuit breaker do ecossistema Erlang. Você **instala**
+um fusível com uma política e depois **pergunta** o estado dele antes de cada chamada.
+
+```elixir
+# 1. Instalar o fusível uma vez (ex.: no start da aplicação)
+# {tolerância, janela}: tolera 5 falhas em 10s; ao estourar, reseta após 30s
+:fuse.install(:api_pagamentos, {{:standard, 5, 10_000}, {:reset, 30_000}})
+
+defmodule ClientePagamentos do
+  @fusivel :api_pagamentos
+
+  def cobrar(valor) do
+    case :fuse.ask(@fusivel, :sync) do
+      :ok ->
+        # o circuito está FECHADO: pode tentar
+        executar_com_breaker(valor)
+
+      :blown ->
+        # o circuito está ABERTO: falha na hora, sem nem tentar
+        {:error, :circuit_open}
+    end
+  end
+
+  defp executar_com_breaker(valor) do
+    case fazer_chamada_http(valor) do
+      {:ok, resp} ->
+        {:ok, resp}
+
+      {:error, motivo} ->
+        # avisamos o fusível que houve uma falha; ele conta e decide se "queima"
+        :fuse.melt(@fusivel)
+        {:error, motivo}
+    end
+  end
+
+  defp fazer_chamada_http(_valor), do: {:error, :timeout} # simulação
+end
+```
+
+O fluxo é sempre: **`ask` antes** (o circuito está fechado?) e **`melt` quando falha** (registre
+a falha). O `:fuse` cuida sozinho de abrir, descansar e reabrir.
+
+:::note Esboço com GenServer + ETS
+Sem dependências, um breaker é um **GenServer** que guarda o estado (`:closed | :open | :half_open`)
+e o contador de falhas em **ETS** (para leituras rápidas e concorrentes). A ideia:
+`call_permitido?/0` lê o estado do ETS; em `:open`, compara o relógio com o instante de abertura
+para decidir se já é hora de ir para `:half_open`. `registrar_falha/0` incrementa o contador e,
+ao cruzar o limite, grava `:open` com `System.monotonic_time/1`. É um ótimo exercício de OTP —
+e mostra que o conceito não tem mágica, só estado bem guardado.
+:::
+
+## 📖 Bulkhead: isolar para não afundar o navio todo
+
+**Bulkhead** ("anteparo") vem dos cascos de navio: o casco é dividido em compartimentos
+estanques, então um furo **alaga só um compartimento**, não o navio inteiro. Em software, o
+padrão é **limitar a concorrência** de um recurso para que um pico nele não consuma **todos**
+os processos/conexões da aplicação e derrube o resto.
+
+Em Elixir isso é quase trivial com `Task.async_stream/3` e a opção `max_concurrency`:
+
+```elixir
+urls = [
+  "https://api.exemplo.com/1",
+  "https://api.exemplo.com/2",
+  "https://api.exemplo.com/3"
+  # ... imagine 10_000 urls
+]
+
+urls
+|> Task.async_stream(
+  fn url -> Req.get(url, receive_timeout: 5_000) end,
+  # NO MÁXIMO 10 chamadas simultâneas — esse é o "compartimento"
+  max_concurrency: 10,
+  # se uma chamada estourar este tempo, ela é morta e vira {:exit, :timeout}
+  timeout: 6_000,
+  # não derruba o stream inteiro por causa de uma falha
+  on_timeout: :kill_task
+)
+|> Enum.to_list()
+# => [ok: {:ok, %Req.Response{...}}, ok: {:error, ...}, exit: :timeout, ...]
+```
+
+Sem o `max_concurrency`, 10.000 URLs virariam 10.000 processos disparando de uma vez —
+esgotando o pool de conexões e a memória. Com o limite de 10, você processa em ondas
+controladas. O `max_concurrency` é o seu **anteparo**: o número máximo de "furos" que aquele
+recurso pode ter ao mesmo tempo.
+
+## 📖 Rate limiting: respeitar (e impor) limites
+
+Resiliência também é **não abusar**. APIs externas impõem limites ("100 requisições por
+minuto") e respondem `429 Too Many Requests` se você passar. E você pode querer impor limites
+**seus** — por exemplo, não disparar mais de 50 e-mails por segundo.
+
+O algoritmo clássico é o **token bucket** (balde de fichas): um balde tem capacidade para `N`
+fichas e é **reabastecido** a uma taxa constante. Cada chamada **gasta uma ficha**; se o balde
+está vazio, a chamada é **barrada** (ou espera). Isso permite **rajadas** curtas (até `N`) mas
+limita a **média** ao longo do tempo.
+
+No ecossistema, a lib de referência é a **`Hammer`**. A ideia de uso:
+
+```elixir
+# Define um limitador apoiado em ETS (no seu app, num módulo dedicado)
+defmodule MeuApp.RateLimit do
+  use Hammer, backend: :ets
+end
+
+defmodule ClienteAPI do
+  def chamar(usuario_id) do
+    # chave por usuário; permite 100 chamadas a cada 60_000 ms (1 minuto)
+    case MeuApp.RateLimit.hit("api:#{usuario_id}", 60_000, 100) do
+      {:allow, _contagem} ->
+        # dentro do limite: pode chamar
+        Req.get("https://api.exemplo.com/dados")
+
+      {:deny, retry_after_ms} ->
+        # estourou: falhe cedo, sem nem tentar a rede.
+        # o 2º elemento NÃO é o limite — é quantos ms faltam até liberar de novo.
+        {:error, {:rate_limited, retry_after_ms}}
+    end
+  end
+end
+```
+
+O `hit/3` devolve `{:allow, contagem}` (a contagem atual dentro da janela) ou
+`{:deny, retry_after_ms}`. Atenção a essa segunda tupla: o número **não** é o limite configurado
+— é o **tempo restante em milissegundos** até a chave liberar de novo (o _retry-after_). Você pode
+devolvê-lo ao chamador (ou ecoá-lo num cabeçalho `Retry-After`) para que ele saiba **quando**
+tentar de novo. O par `{:allow, _}` / `{:deny, _}` deixa explícito no seu código o caminho do
+"pode" e do "barrado" — exatamente o tipo de retorno explícito que o Elixir prefere a exceções
+escondidas.
+
+:::note Confirme a versão instalada
+A API do `Hammer` mudou bastante entre versões. Aqui usamos a **v7**, onde você define um módulo
+com `use Hammer, backend: :ets` e chama `hit/3-4`, que devolve `{:allow, contagem}` ou
+`{:deny, ms_restantes}`. Em versões antigas (`Hammer.check_rate/3`) os retornos eram diferentes —
+confira contra a `hexdocs` da versão no seu `mix.exs`.
+:::
+
+### Barrar (reject) ou esperar (throttle)?
+
+Quando o balde está vazio, você tem duas posturas. **Rejeitar** (_reject_) é o que o exemplo
+acima faz: devolve `{:error, :rate_limited}` na hora e o chamador decide o que fazer. É a escolha
+certa para tráfego que pode ser **descartado** ou empurrado de volta ao cliente (uma API web que
+responde `429`). **Estrangular** (_throttle_) é **esperar** a próxima ficha em vez de falhar —
+útil quando você **precisa** que o trabalho aconteça, só não tão rápido (um worker que processa
+uma fila respeitando o limite do parceiro). Com o `retry_after_ms` em mãos, throttle é só um
+`Process.sleep(retry_after_ms)` antes de tentar de novo — mas cuidado: esperar segura o processo,
+então só estrangule onde a latência extra é aceitável e a fila não cresce sem limite.
+
+## 📖 Juntando as peças: a ordem importa
+
+Esses padrões **se combinam**, e a ordem em que você os aplica não é arbitrária. De fora para
+dentro, em volta de uma chamada externa:
+
+1. **Rate limit** — nem gaste recurso se você já sabe que vai estourar o limite.
+2. **Circuit breaker** — se o serviço está aberto/caído, falhe na hora.
+3. **Bulkhead** — limite quantas dessas chamadas rodam ao mesmo tempo.
+4. **Timeout** — toda chamada que escapou até aqui tem um teto de tempo.
+5. **Retry (com backoff + jitter)** — só para falhas transientes e operações idempotentes.
+
+E **embaixo de tudo**, a fundação OTP: a chamada vive num processo supervisionado, então mesmo
+que algo escape de todas essas redes, o estrago fica **contido** e o supervisor reinicia o que
+for preciso. Resiliência em Elixir é **camadas de defesa** sobre um chão que já assume a falha.
+
+## 🧪 Experimente no IEx
+
+Você pode explorar o backoff e o jitter sem nenhuma dependência. Cole no IEx:
+
+```elixir
+# 1. Backoff exponencial puro (sem jitter): dobra a cada tentativa, com teto
+iex> backoff = fn t, base, teto -> min(base * Integer.pow(2, t), teto) end
+#Function<...>
+
+iex> for t <- 0..6, do: backoff.(t, 100, 5_000)
+[100, 200, 400, 800, 1600, 3200, 5000]
+# repare no teto: a 6ª tentativa "bateu o teto" em 5000 em vez de 6400
+
+# 2. Adicionando jitter "full": valor aleatório entre 1 e o atraso
+iex> jitter = fn atraso -> :rand.uniform(atraso) end
+#Function<...>
+
+iex> for t <- 0..4, do: jitter.(backoff.(t, 100, 5_000))
+[57, 173, 22, 689, 1204]
+# rode de novo: os números MUDAM — é isso que espalha o "thundering herd"
+
+# 3. Idempotência na prática: gere uma chave única e estável
+iex> chave = "pag-" <> Base.url_encode64(:crypto.strong_rand_bytes(12))
+"pag-3Qm0Z1..."
+# você REUSA essa MESMA chave em todas as retentativas da MESMA operação
+```
+
+E uma simulação rápida de bulkhead, para ver a concorrência limitada acontecendo:
+
+```elixir
+# Dispara 6 "chamadas" lentas, mas no máximo 2 ao mesmo tempo.
+# Observe os timestamps: elas saem em PARES, a cada ~500ms.
+iex> 1..6
+...> |> Task.async_stream(
+...>      fn n -> Process.sleep(500); {n, System.system_time(:millisecond)} end,
+...>      max_concurrency: 2
+...>    )
+...> |> Enum.map(fn {:ok, res} -> res end)
+[{1, ...}, {2, ...}, {3, ...}, {4, ...}, {5, ...}, {6, ...}]
+# os pares (1,2), (3,4), (5,6) têm timestamps próximos entre si
+# e ~500ms de diferença de um par para o outro
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Não definir timeout e travar pra sempre.** Sem `receive_timeout`, uma resposta que nunca
+  chega prende seu processo e a conexão do pool indefinidamente. Sob carga, isso esgota o pool
+  e você vê filas crescendo e processos parados — sem **nenhum** erro óbvio nos logs. O sintoma
+  é "tudo lento e travando", não uma exceção.
+- **Retry em operação não idempotente.** Repetir um `POST /pagamentos` após um `timeout` pode
+  **cobrar o cliente duas vezes** — o servidor processou, só a resposta se perdeu. Por isso o
+  `Req` usa `:safe_transient` por padrão (não repete `POST`). Se mudar para `:transient`,
+  garanta uma **chave de idempotência**.
+- **Backoff sem jitter.** Sem aleatoriedade, N clientes que falharam juntos voltam **juntos** —
+  um novo pico sincronizado que pode derrubar o serviço de novo no instante em que ele tentava
+  se recuperar. Jitter não é enfeite, é parte do algoritmo.
+- **Esquecer de "esfriar" o breaker (`melt`).** Com `:fuse`, se você fizer `:fuse.ask/2` mas
+  **nunca** chamar `:fuse.melt/1` nas falhas, o fusível **nunca queima** — você tem um breaker
+  decorativo que nunca abre. O contador de falhas só anda se você o alimentar.
+- **Confundir os timeouts.** Você verá `%Req.TransportError{reason: :timeout}` (estourou o
+  `connect`/`receive`) e, dentro de `Task.async_stream`, `{:exit, :timeout}` (a **task** passou
+  do `timeout` do stream e foi morta). São camadas diferentes; ler **qual** estourou diz onde
+  ajustar.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução.
+
+**1. 🟢** Escreva `Backoff.atraso/2` que receba a tentativa (`0, 1, 2, ...`) e um atraso-base em
+ms, e devolva o atraso com **backoff exponencial e jitter full** (valor aleatório entre 1 e
+`base * 2^tentativa`). Use `Integer.pow/2` e `:rand.uniform/1`.
+
+**2. 🟡** Dada a lista de operações HTTP abaixo, escreva `idempotente?/1` que devolva `true`
+apenas para métodos seguros de repetir (`:get`, `:head`, `:put`, `:delete`) e `false` para
+`:post` e `:patch`. Depois, escreva `pode_repetir?/2` que combine isso com um booleano
+`transiente?` (a falha foi transiente?), repetindo **só** quando ambos forem verdadeiros.
+
+**3. 🟡** Use `Task.async_stream/3` para "baixar" uma lista de 8 IDs com **no máximo 3**
+simultâneos, onde cada download é simulado por `Process.sleep(200)` devolvendo `{:ok, id}`.
+Recolha os resultados numa lista de `{:ok, id}`. (Dica: lide com o formato `{:ok, valor}` que o
+`async_stream` devolve.)
+
+**4. 🔴** Modele um circuit breaker **mínimo** como um GenServer com estado
+`%{estado: :closed | :open, falhas: 0, limite: 3, abriu_em: nil, descanso_ms: 5_000}`. Exponha
+`permitido?/0` (em `:open`, vira `:closed` de volta se já passou o `descanso_ms`), `falha/0`
+(incrementa; ao bater o `limite`, abre e grava `abriu_em`) e `sucesso/0` (zera as falhas e
+fecha). Use `System.monotonic_time(:millisecond)` para o relógio.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Backoff do
+  def atraso(tentativa, base \\ 100) do
+    teto = base * Integer.pow(2, tentativa)
+    :rand.uniform(teto)
+  end
+end
+
+Backoff.atraso(0)    # => entre 1 e 100
+Backoff.atraso(3)    # => entre 1 e 800
+Backoff.atraso(3)    # => OUTRO valor entre 1 e 800 (é o jitter)
+```
+
+**2.**
+
+```elixir
+defmodule Idempotencia do
+  def idempotente?(metodo) when metodo in [:get, :head, :put, :delete], do: true
+  def idempotente?(_metodo), do: false
+
+  # só repete quando a falha é transiente E a operação é idempotente
+  def pode_repetir?(metodo, transiente?) do
+    transiente? and idempotente?(metodo)
+  end
+end
+
+Idempotencia.idempotente?(:get)        # => true
+Idempotencia.idempotente?(:post)       # => false
+Idempotencia.pode_repetir?(:get, true)   # => true
+Idempotencia.pode_repetir?(:post, true)  # => false  (não idempotente)
+Idempotencia.pode_repetir?(:get, false)  # => false  (falha não transiente)
+```
+
+**3.**
+
+```elixir
+defmodule Download do
+  def baixar_todos(ids) do
+    ids
+    |> Task.async_stream(
+         fn id -> Process.sleep(200); {:ok, id} end,
+         max_concurrency: 3
+       )
+    # cada item vem como {:ok, valor_da_funcao}; extraímos o valor
+    |> Enum.map(fn {:ok, resultado} -> resultado end)
+  end
+end
+
+Download.baixar_todos(Enum.to_list(1..8))
+# => [ok: 1, ok: 2, ok: 3, ok: 4, ok: 5, ok: 6, ok: 7, ok: 8]
+# leva ~600ms no total (8 itens em ondas de 3), não 1600ms
+```
+
+A saída `[ok: 1, ok: 2, ...]` é uma keyword list — a forma do IEx mostrar
+`[{:ok, 1}, {:ok, 2}, ...]`.
+
+**4.**
+
+```elixir
+defmodule BreakerSimples do
+  use GenServer
+
+  # API pública
+  def start_link(_), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  def permitido?, do: GenServer.call(__MODULE__, :permitido?)
+  def falha, do: GenServer.cast(__MODULE__, :falha)
+  def sucesso, do: GenServer.cast(__MODULE__, :sucesso)
+
+  # Callbacks
+  @impl true
+  def init(:ok) do
+    {:ok, %{estado: :closed, falhas: 0, limite: 3, abriu_em: nil, descanso_ms: 5_000}}
+  end
+
+  @impl true
+  def handle_call(:permitido?, _from, %{estado: :open} = s) do
+    agora = System.monotonic_time(:millisecond)
+
+    if agora - s.abriu_em >= s.descanso_ms do
+      # descansou o suficiente: deixa passar e volta a fechar
+      {:reply, true, %{s | estado: :closed, falhas: 0, abriu_em: nil}}
+    else
+      # ainda aberto: rejeita na hora
+      {:reply, false, s}
+    end
+  end
+
+  def handle_call(:permitido?, _from, s), do: {:reply, true, s}
+
+  @impl true
+  def handle_cast(:falha, s) do
+    falhas = s.falhas + 1
+
+    if falhas >= s.limite do
+      agora = System.monotonic_time(:millisecond)
+      {:noreply, %{s | estado: :open, falhas: falhas, abriu_em: agora}}
+    else
+      {:noreply, %{s | falhas: falhas}}
+    end
+  end
+
+  def handle_cast(:sucesso, s) do
+    {:noreply, %{s | estado: :closed, falhas: 0, abriu_em: nil}}
+  end
+end
+
+# Uso:
+{:ok, _} = BreakerSimples.start_link([])
+BreakerSimples.permitido?()  # => true
+BreakerSimples.falha()
+BreakerSimples.falha()
+BreakerSimples.falha()        # bateu o limite (3) → abre
+BreakerSimples.permitido?()  # => false (aberto; só libera após 5s de descanso)
+```
+
+Repare como o estado vive **dentro** do processo do GenServer e cada `handle_*` recebe e
+devolve o estado — é o jeito funcional de modelar uma máquina de estados: sem mutação, só
+transformação de `estado` em `novo_estado`.
+
+</details>
+
+## 📌 Resumo
+
+- **Timeout sempre.** Todo I/O externo precisa de um teto de tempo; sem ele, você trava em vez
+  de errar. No `Req`: `connect_options[:timeout]` e `receive_timeout`.
+- **Retry só para falhas transientes** (`503`, `timeout`, queda de rede), com **backoff
+  exponencial + jitter**. O `Req` já traz o backoff (`retry: :safe_transient`, `max_retries`),
+  mas **sem jitter** — passe um `retry_delay/1` próprio se precisar dele.
+- **Orçamento total:** o tempo que o usuário espera é a **soma** das tentativas + backoffs, não o
+  timeout de uma. Calibre `receive_timeout`, `max_retries` e o teto do backoff pensando no
+  **deadline agregado**.
+- **Idempotência decide o retry.** Repita `GET`/`PUT`/`DELETE` à vontade; **nunca** repita
+  `POST` cegamente — use uma **chave de idempotência** se precisar.
+- **Circuit breaker** (`:fuse` ou GenServer+ETS) com estados **fechado → aberto → meio-aberto**:
+  para de bater num serviço caído e falha rápido enquanto ele se recupera.
+- **Bulkhead** = limitar concorrência com `Task.async_stream(max_concurrency: ...)` para um pico
+  não afundar o sistema todo.
+- **Rate limiting** com token bucket (`Hammer`): `hit/3` devolve `{:allow, contagem}` ou
+  `{:deny, ms_até_liberar}` — escolha **rejeitar** (falhar na hora, ex.: `429`) ou **estrangular**
+  (esperar o `ms` e seguir) conforme o trabalho pode ou não ser descartado.
+- Tudo isso assenta sobre **"let it crash" + supervisão**: redes de defesa por cima de um chão
+  que já assume a falha.
+
+| Padrão | Resolve | Ferramenta |
+|---|---|---|
+| Timeout | Espera infinita | `receive_timeout`, `connect_options` |
+| Retry + backoff/jitter | Falha transiente | `Req` `retry:`, `:rand.uniform/1` |
+| Idempotência | Repetir com segurança | chave de idempotência |
+| Circuit breaker | Serviço caído | `:fuse` / GenServer+ETS |
+| Bulkhead | Pico esgotar recursos | `Task.async_stream` `max_concurrency` |
+| Rate limiting | Estourar limites | `Hammer` (token bucket) |
+
+## ➡️ Próximos passos
+
+Você já sabe fazer chamadas externas **confiáveis** — falhando rápido, repetindo com juízo e
+protegendo tanto o serviço alheio quanto o seu. A próxima peça da performance é **não chamar de
+novo** o que você já sabe: guardar resultados em memória para respostas instantâneas.
+
+👉 [Cache com ETS e Cachex](./cache)

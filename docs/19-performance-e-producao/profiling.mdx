@@ -1,0 +1,667 @@
+---
+sidebar_position: 2
+title: "Profiling: medir antes de otimizar"
+description: "Medir desempenho com :timer.tc, benchee e os profilers da BEAM (:eprof, :fprof, :tprof). Achar o gargalo real, :persistent_term, ETS com read_concurrency e profiling de queries no Ecto."
+---
+
+# Profiling: medir antes de otimizar
+
+Em POO você provavelmente já ouviu a frase de Donald Knuth: "otimização prematura é a raiz
+de todo mal". Ela vale **igualzinho** em Elixir. A diferença é que, vindo de Java ou C#, sua
+intuição sobre "o que é caro" foi treinada num mundo de objetos mutáveis, laços `for` e JIT da
+JVM. Na BEAM, as regras mudam: tudo é imutável, há milhões de processos leves, e o que parece
+lento às vezes é instantâneo (e vice-versa). Por isso a regra de ouro é uma só: **meça, não
+adivinhe**. Esta lição mostra as ferramentas para medir com honestidade — do `:timer.tc` para
+um trecho rápido ao `benchee` para comparações sérias — e como encontrar o gargalo **real**
+antes de mexer em qualquer linha.
+
+## 🎯 O que você vai aprender
+
+- Por que **medir antes de otimizar** e como reconhecer a otimização prematura.
+- Medir um trecho com `:timer.tc` e por que uma única medição mente.
+- Usar o **benchee** a fundo: `inputs`, comparar implementações, medir memória e formatters.
+- Quando **confiar** num resultado de benchmark (e quando desconfiar).
+- Os profilers da BEAM — `:eprof`, `:fprof` e o unificado `:tprof` (tempo, contagem **e**
+  memória) — o que cada um faz, quando usar, e a forma idiomática `mix profile.*`.
+- `:persistent_term` para dados lidos com altíssima frequência (e o custo alto de escrever).
+- ETS com `read_concurrency` para estado compartilhado lido por muitos processos.
+- Fazer **profiling de queries** no Ecto com telemetry e `EXPLAIN ANALYZE`.
+
+## 📖 A regra de ouro: meça, não adivinhe
+
+A maior armadilha de performance não é escrever código lento — é **otimizar a parte errada**.
+Você gasta um dia reescrevendo uma função com um truque esperto e o programa continua lento,
+porque o gargalo real estava num lugar que você nem olhou. O fluxo correto é sempre:
+
+1. **Faça funcionar** (código claro e correto).
+2. **Meça** sob carga realista (profiler ou benchmark).
+3. **Encontre o gargalo** (a função que realmente domina o tempo).
+4. **Otimize só ela** e **meça de novo** para confirmar o ganho.
+
+A intuição falha porque na BEAM o custo das coisas é diferente do que você espera. Concatenar
+listas com `++` é O(n) no tamanho da lista da **esquerda**; prepend (`[x | lista]`) é O(1).
+Acessar um elemento de tupla é O(1), mas de lista é O(n). Esses detalhes importam — mas só
+**depois** que a medição apontou onde o tempo está indo.
+
+:::tip[Vindo de POO]
+Se você usou **JMH** (Java Microbenchmark Harness) ou **BenchmarkDotNet** no .NET, o conceito
+do `benchee` é o mesmo: rodar o código muitas vezes, aquecer, descartar o ruído e reportar
+estatísticas. A diferença é que na JVM/.NET o JIT e o warmup distorcem demais os números (o
+código fica mais rápido conforme "esquenta"). Na BEAM não há JIT clássico de método: o
+BeamAsm (JIT da OTP 24+) compila por módulo na carga, então os resultados costumam ser mais
+**estáveis** entre execuções. Já os profilers da BEAM (`:eprof`, `:fprof`) são parentes do
+async-profiler/JFR da JVM ou do `dotnet-trace` do .NET — só que integrados à VM e sem agente
+externo.
+:::
+
+## 📖 `:timer.tc`: medindo um trecho rápido
+
+A forma mais simples de medir está embutida no Erlang: `:timer.tc/1` executa uma função e
+devolve `{tempo_em_microssegundos, resultado}`.
+
+```elixir
+# :timer.tc/1 recebe uma função de aridade 0 e a executa uma vez.
+# Retorna {microssegundos, valor_de_retorno}.
+{tempo, resultado} = :timer.tc(fn -> Enum.sum(1..1_000_000) end)
+
+tempo      # => 8123  (microssegundos — varia a cada execução)
+resultado  # => 500000500000
+```
+
+Na OTP 26+ você pode pedir a unidade diretamente, o que evita conversões manuais:
+
+```elixir
+# A unidade pode ser :microsecond (padrão), :millisecond, :second...
+{ms, _resultado} = :timer.tc(fn -> Enum.sum(1..1_000_000) end, :millisecond)
+ms  # => 8  (milissegundos)
+```
+
+`:timer.tc` é perfeito para um "será que isso é lento?" rápido no IEx. Mas tem um defeito
+grave para comparar implementações: **uma única medição é puro ruído**. O agendador da BEAM,
+o garbage collector e o cache da CPU fazem o mesmo código variar de 6 ms a 12 ms entre rodadas.
+Para comparar de verdade, você precisa de muitas amostras e estatística — e é exatamente isso
+que o `benchee` faz por você.
+
+:::warning Não confie em uma medição só
+Rodar `:timer.tc` uma vez e concluir "a versão A é mais rápida que a B" é o erro número um de
+microbenchmark. Se A deu 8 ms e B deu 9 ms numa rodada, na próxima pode inverter. Sempre que
+quiser **comparar**, use `benchee`, que roda milhares de iterações e reporta média, desvio e
+mediana.
+:::
+
+## 📖 benchee a fundo: comparar implementações
+
+O [`benchee`](https://hex.pm/packages/benchee) é a biblioteca padrão de benchmark do
+ecossistema (citamos ela lá no módulo de testes). Adicione ao `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:benchee, "~> 1.4", only: :dev}
+  ]
+end
+```
+
+O uso mínimo é um map de `"nome" => função`:
+
+```elixir
+list = Enum.to_list(1..10_000)
+
+Benchee.run(%{
+  "Enum.map (estrito)" => fn -> Enum.map(list, &(&1 * 2)) end,
+  "comprehension"      => fn -> for x <- list, do: x * 2 end
+})
+```
+
+Cada entrada do map é um **cenário**. O benchee aquece (warmup), roda cada cenário por alguns
+segundos, e imprime uma tabela comparando **ips** (iterações por segundo — maior é melhor),
+tempo médio, desvio padrão e quantas vezes o mais lento é mais lento que o mais rápido:
+
+```text
+Name                          ips        average  deviation         median
+comprehension              4.21 K      237.34 μs    ±12.40%      230.00 μs
+Enum.map (estrito)         3.98 K      251.10 μs    ±10.80%      244.00 μs
+
+Comparison:
+comprehension              4.21 K
+Enum.map (estrito)         3.98 K - 1.06x slower +13.76 μs
+```
+
+Leia "Comparison" assim: o `comprehension` foi a referência (o mais rápido); o `Enum.map` foi
+`1.06x slower`. Quando a diferença é menor que o **desvio padrão** (a coluna `deviation`), na
+prática os dois são **equivalentes** — não vale reescrever nada.
+
+## 📖 benchee: `inputs`, memória e formatters
+
+O recurso mais valioso do benchee é **`inputs`**: rodar os mesmos cenários contra tamanhos de
+entrada diferentes. Isso revela a **complexidade** — uma função O(n²) que parece rápida com 10
+itens explode com 10.000.
+
+```elixir
+Benchee.run(
+  %{
+    "prepend + reverse" => fn lista ->
+      Enum.reduce(lista, [], fn x, acc -> [x | acc] end) |> Enum.reverse()
+    end,
+    "concat com ++" => fn lista ->
+      Enum.reduce(lista, [], fn x, acc -> acc ++ [x] end)
+    end
+  },
+  inputs: %{
+    "pequena (100)"   => Enum.to_list(1..100),
+    "grande (10_000)" => Enum.to_list(1..10_000)
+  },
+  memory_time: 2,   # mede também ALOCAÇÃO de memória por 2s
+  warmup: 1,        # 1s de aquecimento descartado
+  time: 3           # 3s de medição por cenário
+)
+```
+
+Dois pontos importantes aqui:
+
+- **`memory_time: 2`** liga a medição de memória. O benchee reporta quanto cada cenário
+  **aloca** (não o pico de RSS do processo, mas bytes alocados). Numa linguagem com GC, alocar
+  menos costuma significar menos pausas de coletor — frequentemente o `++ [x]` perde feio aqui.
+- Com `inputs`, você verá que `acc ++ [x]` é O(n²) (cada `++` copia o acumulador inteiro):
+  com 100 itens parece ok, com 10.000 fica ordens de grandeza mais lento que o
+  `[x | acc]` seguido de `reverse`.
+
+Os **formatters** controlam a saída. O padrão é console; você pode gerar HTML com gráficos:
+
+```elixir
+Benchee.run(
+  %{ "a" => fn -> trabalho_a() end, "b" => fn -> trabalho_b() end },
+  formatters: [
+    Benchee.Formatters.Console,                                  # tabela no terminal
+    {Benchee.Formatters.HTML, file: "bench/saida.html"}          # requer dep benchee_html
+  ]
+)
+```
+
+:::note Quando confiar no resultado
+Confie quando: (1) a diferença é **bem maior** que o `deviation` de ambos; (2) você rodou com
+**inputs realistas** (o tamanho de dado que aparece em produção); (3) a máquina estava ociosa
+(sem build rodando em paralelo). Desconfie quando: o desvio é alto (`±30%` ou mais), a entrada
+é minúscula, ou você está medindo algo que faz I/O (rede/disco), onde a variância domina e o
+microbenchmark vira folclore.
+:::
+
+## 📖 Profilers da BEAM: `:eprof`, `:fprof`, `:tprof`
+
+Benchmark responde "qual versão é mais rápida". **Profiler** responde "**onde** o tempo (ou a
+memória) está indo dentro do meu código". A BEAM traz vários, embutidos, sem dependência
+externa:
+
+| Profiler | Mede | Custo (overhead) | Quando usar |
+|---|---|---|---|
+| `:eprof` | **tempo de execução** (run time) por função | médio | o primeiro a tentar: onde o tempo se concentra |
+| `:fprof` | tempo de **wall clock** + **árvore de chamadas** (quem chamou quem) | **alto** | investigação detalhada de um caminho isolado |
+| `:tprof` | **tempo, contagem e memória** num só profiler (OTP 27+) | médio (modo `calls` é o mais leve) | o moderno: unifica os outros, e o único que mede **alocação** |
+| `:cprof` | só **contagem** de chamadas por função | baixo | legado; hoje use `:tprof` no modo `calls` |
+
+:::note `:eprof` mede _run time_, não _wall clock_
+Cuidado com uma confusão comum: o **`:eprof`** mede o **tempo de execução do processo** (run
+time — quanto a CPU de fato gastou rodando aquela função), enquanto o **`:fprof`** mede **wall
+clock** (tempo de relógio, incluindo esperas) e ainda monta a **árvore de chamadas**. São
+métricas diferentes: uma função que dorme esperando I/O quase não aparece no `:eprof`, mas pesa
+no `:fprof`.
+:::
+
+### `:eprof`: o ponto de partida
+
+O `:eprof` instrumenta uma função e reporta a porcentagem de tempo gasto em cada função chamada.
+Atenção à grafia: o analisador é **`:eprof.analyze`** (com `z`):
+
+```elixir
+# Mede tudo que acontece dentro da função passada para profile/1.
+:eprof.start()
+:eprof.profile(fn -> MeuModulo.tarefa_pesada(dados) end)
+:eprof.analyze()
+:eprof.stop()
+```
+
+A saída lista cada função com `CALLS` (quantas vezes), `%` (fatia do tempo total) e `TIME`
+(microssegundos). Você procura a linha com o maior `%` — esse é o seu gargalo:
+
+```text
+FUNCTION                          CALLS        %      TIME  [uS / CALLS]
+MeuModulo.normaliza/1            120000    62.31    181000      1.51
+Enum.map/2                          400    18.04     52400    131.00
+...
+```
+
+Aqui `normaliza/1` come 62% do tempo: é nela que você deve focar. Sem o profiler, você poderia
+ter perdido horas otimizando o `Enum.map`, que pesa só 18%.
+
+### `:fprof`: a árvore de chamadas
+
+O `:fprof` vai além e mostra a **árvore de chamadas** (quem gastou tempo chamando quem), ótimo
+para entender um caminho de código específico — mas o overhead é alto: pode deixar o código de
+**dezenas a centenas de vezes mais lento** durante o profiling, então use-o num caso isolado,
+nunca sob carga real de produção. O fluxo tem três passos — `apply` (roda e coleta o trace),
+`profile` (processa os dados) e `analyse` (formata o relatório). Atenção: aqui a grafia é
+**britânica**, `:fprof.analyse` (com `s`):
+
+```elixir
+# 1. Executa a função e coleta o trace de chamadas.
+:fprof.apply(fn -> MeuModulo.tarefa_pesada(dados) end, [])
+# 2. Processa o trace coletado.
+:fprof.profile()
+# 3. Formata e imprime a árvore (own/acc = tempo próprio/acumulado por função).
+:fprof.analyse()
+```
+
+### `:tprof`: tempo, contagem e memória num só lugar
+
+Desde a **OTP 27**, o `:tprof` é o profiler **unificado**: ele substitui `:eprof` e `:cprof` e
+mede, conforme o **tipo** que você escolhe, **contagem** (`:call_count`), **tempo**
+(`:call_time`) ou **memória alocada** (`:call_memory`). É o único profiler embutido que mede
+**alocação** — exatamente o que falta quando "performance" não é tempo, e sim memória.
+
+O modo padrão de `:tprof.profile/1` é a **contagem** (`:call_count`), o mais leve. Para tempo ou
+memória, passe um mapa de opções com `:type`:
+
+```elixir
+# Contagem de chamadas (padrão) — o mais barato.
+:tprof.profile(fn -> MeuModulo.tarefa_pesada(dados) end)
+
+# Tempo por função (substitui o :eprof).
+:tprof.profile(fn -> MeuModulo.tarefa_pesada(dados) end, %{type: :call_time})
+
+# MEMÓRIA alocada por função (em "words" da BEAM) — o grande diferencial.
+:tprof.profile(fn -> MeuModulo.tarefa_pesada(dados) end, %{type: :call_memory})
+```
+
+No modo `:call_memory`, a saída traz `WORDS` (palavras de memória alocadas) e `PER CALL`, então
+você vê **qual função aloca mais** — ouro para caçar um vazamento de memória ou pressão de GC:
+
+```text
+****** Process <0.108.0>  --  100.00% of total ***
+FUNCTION                   CALLS  WORDS  PER CALL  [    %]
+Enum.map/2                     1      2      2.00  [ 0.10]
+Enum.map_range/4             500   1998      4.00  [99.90]
+```
+
+### A forma idiomática: `mix profile.*`
+
+Você quase nunca precisa chamar `:start`/`:profile`/`:analyze` na mão. O Mix embrulha cada
+profiler numa task que compila o projeto, roda a expressão e imprime o relatório:
+
+```bash
+# Cada task aceita -e "expressão" ou um script .exs, como o mix run.
+mix profile.eprof -e "MeuApp.tarefa_pesada(dados)"
+mix profile.fprof -e "MeuApp.tarefa_pesada(dados)"
+mix profile.cprof -e "MeuApp.tarefa_pesada(dados)"
+
+# tprof: por padrão mede TEMPO; --type memory mede alocação; --type calls só conta.
+mix profile.tprof -e "MeuApp.tarefa_pesada(dados)"
+mix profile.tprof -e "MeuApp.tarefa_pesada(dados)" --type memory
+mix profile.tprof -e "MeuApp.tarefa_pesada(dados)" --type calls
+```
+
+:::tip Use `:tprof` como padrão hoje
+Em projetos novos (OTP 27+), comece pelo **`:tprof`**: um só profiler para tempo, contagem e
+memória, com a forma `mix profile.tprof`. Mantenha `:fprof` para quando precisar da **árvore de
+chamadas** completa, e lembre que o antigo `:cprof` virou só um modo do `:tprof` (`--type calls`).
+:::
+
+:::tip[Vindo de POO]
+`:eprof`/`:fprof`/`:tprof` são o equivalente ao **VisualVM**, **YourKit** ou **dotnet-trace**:
+mostram o "flame graph" de onde a CPU (e, no `:tprof`, a memória) foi gasta. A diferença prática
+é que na BEAM o profiler vê **funções** e **processos**, não threads e pilhas de objetos. Como
+cada requisição roda no seu próprio processo leve, fazer profiling de "uma requisição" é natural:
+você instrumenta só aquele processo, sem o ruído dos outros 50.000 rodando em paralelo.
+:::
+
+## 📖 Achar o gargalo real (e não otimizar o que não importa)
+
+Junte as ferramentas numa receita prática:
+
+1. **Reproduza** o problema com uma carga realista (não 3 registros — milhares).
+2. Rode o **`:eprof`** (ou `mix profile.tprof`) para ver qual função domina o `%`.
+3. Se uma função óbvia aparecer (digamos, 70% do tempo), use **`benchee`** para comparar a
+   versão atual com a sua ideia de melhoria — só nela. Se a suspeita é **memória**, rode
+   `mix profile.tprof --type memory` para ver quem aloca mais.
+4. **Confirme** com `:eprof`/`benchee` de novo que o gargalo sumiu. Frequentemente ele só
+   **mudou de lugar**, e aí você decide se o novo gargalo vale a pena.
+
+A regra inversa também vale: se o `:eprof` mostra que a função "feia" que te incomoda
+representa 2% do tempo total, **deixe-a feia**. Otimizá-la, no melhor caso, dá 2% de ganho —
+não vale a complexidade extra nem o risco de introduzir bug.
+
+## 📖 `:persistent_term`: dados lidos sem parar, escritos quase nunca
+
+Quando você tem um dado **lido com altíssima frequência** por muitos processos e que **quase
+nunca muda** — configuração carregada na inicialização, uma tabela de feature flags, um
+dicionário de tradução — o `:persistent_term` é imbatível. A leitura é praticamente de graça
+(O(1), sem cópia, sem mensagem entre processos):
+
+```elixir
+# Escreve uma vez (caro!). Faça isso na inicialização da aplicação.
+:persistent_term.put(:config_taxas, %{padrao: 0.05, premium: 0.02})
+
+# Lê com custo quase zero, de qualquer processo, sem locking.
+:persistent_term.get(:config_taxas)
+# => %{padrao: 0.05, premium: 0.02}
+```
+
+O truque (e o perigo) está na **escrita**. Atualizar um `:persistent_term` força a BEAM a fazer
+um **GC global**, varrendo **todos** os processos que poderiam estar referenciando o valor
+antigo. Numa VM com 100.000 processos, uma única escrita pode causar uma pausa perceptível.
+
+:::danger O custo da escrita é gigante
+`:persistent_term.put/2` desencadeia uma coleta de lixo que percorre o sistema inteiro. Use
+**só** para dados que você escreve **uma vez** (ou raríssimas vezes, tipo um reload manual de
+config). Se o dado muda com frequência, `:persistent_term` é a escolha **errada** — vá de ETS.
+Nunca use `:persistent_term` como cache que atualiza a cada requisição: você vai derrubar a
+performance da aplicação inteira.
+:::
+
+## 📖 ETS com `read_concurrency`
+
+Para estado compartilhado que **muda** e é lido por muitos processos ao mesmo tempo, a
+ferramenta certa é **ETS** (Erlang Term Storage) — tabelas em memória, fora do heap de qualquer
+processo. Ao criar a tabela, a opção `read_concurrency: true` otimiza o caso "muitos leitores":
+
+```elixir
+# :set = chave única; :public = qualquer processo lê/escreve;
+# read_concurrency = otimiza para CARGA DE LEITURA pesada e concorrente.
+tabela = :ets.new(:cache_precos, [:set, :public, read_concurrency: true])
+
+:ets.insert(tabela, {"SKU-1", 19.90})
+:ets.lookup(tabela, "SKU-1")
+# => [{"SKU-1", 19.9}]
+```
+
+`read_concurrency: true` ajusta os locks internos para que leituras paralelas não disputem
+entre si — vale quando o padrão é "lê muito, escreve pouco". Para o caso oposto, existe
+`write_concurrency: true`. Não ligue os dois às cegas: se você tem leituras e escritas em
+rajadas misturadas, medir (sim, de novo `benchee`) é o único jeito de saber o que ajuda.
+
+A escolha mental rápida:
+
+| Cenário | Use |
+|---|---|
+| Lido sempre, escrito ~nunca | `:persistent_term` |
+| Lido muito, escrito às vezes, concorrente | ETS com `read_concurrency: true` |
+| Lido e escrito por muitos, em rajadas | ETS com `write_concurrency: true` |
+| Estado de um único processo (sem compartilhar) | `GenServer`/`Agent` comum |
+
+## 📖 Profiling de queries no Ecto
+
+Na maioria das aplicações web, o gargalo **não** está no seu Elixir — está no **banco**. Uma
+query sem índice ou um N+1 (uma query por item de uma lista) supera qualquer micro-otimização
+de função. Há duas ferramentas essenciais.
+
+Primeiro, a **telemetry de query**: o Ecto emite um evento `[:meu_app, :repo, :query]` com
+tempos detalhados. Ligue um handler para logar queries lentas:
+
+```elixir
+# Em application.ex, no start/2, registre um handler de telemetry.
+:telemetry.attach(
+  "log-queries-lentas",
+  [:meu_app, :repo, :query],
+  &MeuApp.Telemetry.handle_query/4,
+  nil
+)
+
+defmodule MeuApp.Telemetry do
+  require Logger
+
+  # measurements traz tempos na unidade :native (System.convert_time_unit ajusta).
+  def handle_query(_evento, measurements, metadata, _config) do
+    total_ms = System.convert_time_unit(measurements.total_time, :native, :millisecond)
+
+    if total_ms > 50 do
+      Logger.warning("Query lenta (#{total_ms}ms): #{metadata.query}")
+    end
+  end
+end
+```
+
+Os `measurements` separam `query_time` (tempo no banco), `decode_time` (decodificar o
+resultado), `queue_time` (espera por uma conexão livre do pool) e `total_time`. Se o
+`queue_time` é o vilão, o problema não é a query — é o **pool de conexões** pequeno demais.
+
+Segundo, quando uma query específica é lenta, peça ao banco o plano de execução com
+**`EXPLAIN ANALYZE`**. O Ecto tem `Repo.explain/3`:
+
+```elixir
+import Ecto.Query
+
+query = from p in Pedido, where: p.status == "pago", order_by: [desc: p.inserted_at]
+
+# analyze: true EXECUTA a query e mostra tempos reais de cada etapa do plano.
+IO.puts(MeuApp.Repo.explain(:all, query, analyze: true))
+```
+
+A saída mostra se o banco usou **`Index Scan`** (rápido) ou **`Seq Scan`** (varredura da tabela
+inteira — sinal de índice faltando). Com `analyze: true`, cada linha do plano traz **dois**
+blocos de números — aprenda a lê-los:
+
+```text
+Seq Scan on pedidos  (cost=0.00..18584.00 rows=1 width=620)
+                     (actual time=243.918..244.001 rows=12 loops=1)
+Planning Time: 0.142 ms
+Execution Time: 244.073 ms
+```
+
+- **`cost=0.00..18584.00`** — a **estimativa** do planejador (custo de início..custo total, numa
+  unidade abstrata do Postgres). Não é tempo; serve para comparar planos. Um `cost` total alto
+  num `Seq Scan` é o sinal de que o banco vai varrer muita coisa.
+- **`rows=1` (no `cost`) vs `rows=12` (no `actual`)** — o **estimado** vs o **real**. Uma
+  divergência grande entre os dois (ex.: estimou 1, leu 12 mil) indica estatísticas
+  desatualizadas (`ANALYZE` da tabela) e costuma levar o planejador a escolher um plano ruim.
+- **`actual time=243.918..244.001`** — o **tempo real** (ms) daquela etapa. É aqui que mora a
+  verdade: se o `actual time` do `Seq Scan` domina o `Execution Time` total, achou o gargalo.
+
+Se você vê `Seq Scan` numa tabela grande filtrada por uma coluna, com `actual time` alto, a
+otimização certa quase nunca é mexer no Elixir: é **criar um índice** numa migration.
+
+:::tip[Vindo de POO]
+Isso é idêntico ao que você faria com o **EXPLAIN** do JDBC/Hibernate ou do Entity Framework:
+o problema de performance de uma app de banco quase sempre é SQL/índice, não a linguagem de
+aplicação. A diferença boa em Elixir é a **telemetry**: ela é nativa e estruturada, então
+plugar um monitor de queries lentas (ou exportar para o Prometheus) é questão de algumas linhas
+— sem APM proprietário.
+:::
+
+## 🧪 Experimente no IEx
+
+Abra um `iex` e cole estes trechos. O primeiro mostra como uma única medição engana:
+
+```elixir
+# 1. Medir o mesmo trabalho duas vezes — repare como o tempo VARIA.
+iex> {t1, _} = :timer.tc(fn -> Enum.sum(1..1_000_000) end)
+{8011, 500000500000}
+iex> {t2, _} = :timer.tc(fn -> Enum.sum(1..1_000_000) end)
+{6457, 500000500000}
+# t1 e t2 diferem ~25% — por isso UMA medição não decide nada.
+```
+
+```elixir
+# 2. Comparar prepend (O(1)) com append (O(n)) num reduce.
+iex> lista = Enum.to_list(1..50_000)
+iex> {t_prepend, _} = :timer.tc(fn ->
+...>   Enum.reduce(lista, [], fn x, acc -> [x | acc] end)
+...> end)
+iex> {t_append, _} = :timer.tc(fn ->
+...>   Enum.reduce(lista, [], fn x, acc -> acc ++ [x] end)
+...> end)
+iex> t_append / t_prepend
+# => 900.0  (append é centenas de vezes mais lento — O(n²) vs O(n))
+```
+
+```elixir
+# 3. Ler e escrever um :persistent_term direto no shell.
+iex> :persistent_term.put(:saudacao, "olá, mundo")
+:ok
+iex> :persistent_term.get(:saudacao)
+"olá, mundo"
+```
+
+```elixir
+# 4. Criar uma tabela ETS otimizada para leitura e consultá-la.
+iex> t = :ets.new(:demo, [:set, :public, read_concurrency: true])
+iex> :ets.insert(t, {:total, 42})
+true
+iex> :ets.lookup(t, :total)
+[total: 42]
+```
+
+```elixir
+# 5. Profiling rápido com :eprof de um trabalho recursivo.
+iex> :eprof.start()
+iex> :eprof.profile(fn -> Enum.map(1..100_000, &(&1 * &1)) end)
+iex> :eprof.analyze()   # imprime a tabela CALLS / % / TIME (grafia com z!)
+iex> :eprof.stop()
+```
+
+```elixir
+# 6. O mesmo trabalho com :tprof no modo MEMÓRIA — veja quem aloca mais.
+iex> :tprof.profile(fn -> Enum.map(1..100_000, &(&1 * &1)) end, %{type: :call_memory})
+# imprime a tabela FUNCTION / CALLS / WORDS / PER CALL
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Otimizar sem medir.** Você reescreve uma função "lenta" e o app continua igual porque o
+  gargalo era a query do banco. Sempre rode `:eprof`/telemetry **antes** de mexer no código.
+- **Concluir a partir de uma única medição.** `:timer.tc` rodado uma vez é ruído. Para
+  comparar, use `benchee` (milhares de iterações + estatística). Se a diferença for menor que
+  o `deviation`, os cenários são equivalentes — não reescreva nada.
+- **Benchmarkar com entrada minúscula.** Comparar implementações com uma lista de 5 itens não
+  diz nada sobre produção. Use `inputs` com tamanhos realistas; só assim a **complexidade**
+  (O(n) vs O(n²)) aparece.
+- **Abusar de `:persistent_term` como cache.** Toda escrita força um **GC global** que pausa o
+  sistema inteiro. O sintoma é latência que dispara em rajadas sob carga. Se o dado muda, use
+  ETS, não `:persistent_term`.
+- **Rodar `:fprof` em produção.** O overhead pode tornar o código **dezenas a centenas de vezes
+  mais lento**. Use `:fprof` num caso isolado em dev/staging; em produção prefira telemetry ou
+  inspeção leve.
+- **Ignorar o `Seq Scan` no `EXPLAIN ANALYZE`.** Ver `Seq Scan` numa tabela grande filtrada por
+  uma coluna é quase sempre **índice faltando**. A mensagem do Postgres é literal:
+  `Seq Scan on pedidos (cost=0.00..18584.00 rows=1 ...)` — esse `cost` alto com `rows=1` grita
+  "crie um índice". A correção mora na migration, não no Elixir.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução.
+
+**1. 🟢** Use `:timer.tc/1` para medir quanto tempo leva `Enum.map(1..1_000_000, &(&1 + 1))`.
+Rode **três vezes** e anote os três tempos. Eles são iguais? O que isso te ensina sobre
+confiar em uma única medição?
+
+**2. 🟡** Escreva um benchmark com `benchee` que compare duas formas de somar os quadrados de
+`1..10_000`: (a) `Enum.map/2` seguido de `Enum.sum/1`; (b) um único `Enum.reduce/3`. Use
+`time: 2`. Qual vence, e por quê? (Dica: pense em quantas listas intermediárias cada versão
+aloca.)
+
+**3. 🟡** Você suspeita que `:persistent_term` é ruim para dados que mudam muito. Descreva (em
+texto, sem código) **qual sintoma** apareceria numa aplicação web sob carga se alguém usasse
+`:persistent_term.put/2` a cada requisição para guardar um contador. Qual seria a estrutura
+correta?
+
+**4. 🔴** Dada uma query Ecto lenta `from u in Usuario, where: u.email == ^email`, descreva os
+**dois** passos de diagnóstico (qual ferramenta usar em cada um) e qual correção você esperaria
+aplicar se o plano mostrasse `Seq Scan`. Onde, no código, essa correção é feita?
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+{t1, _} = :timer.tc(fn -> Enum.map(1..1_000_000, &(&1 + 1)) end)
+{t2, _} = :timer.tc(fn -> Enum.map(1..1_000_000, &(&1 + 1)) end)
+{t3, _} = :timer.tc(fn -> Enum.map(1..1_000_000, &(&1 + 1)) end)
+{t1, t2, t3}
+# => {12043, 9871, 10502}  (valores variam a cada execução)
+```
+
+Os três tempos **diferem** (facilmente 10-30% entre si) por causa do agendador, do GC e do
+cache da CPU. A lição: uma única medição é ruído. Para decisões reais, use `benchee`, que roda
+milhares de iterações e reporta média **e** desvio padrão.
+
+**2.**
+
+```elixir
+list = Enum.to_list(1..10_000)
+
+Benchee.run(
+  %{
+    "map + sum" => fn -> list |> Enum.map(&(&1 * &1)) |> Enum.sum() end,
+    "reduce"    => fn -> Enum.reduce(list, 0, fn x, acc -> acc + x * x end) end
+  },
+  time: 2
+)
+```
+
+O `reduce` costuma vencer (geralmente é mais rápido e aloca menos memória). Motivo: a versão
+`map + sum` cria uma **lista intermediária** de 10.000 elementos só para somá-la em seguida; o
+`reduce` percorre a lista **uma vez** e mantém apenas o acumulador (um número), sem alocar a
+lista intermediária. Quanto menos alocação, menos trabalho para o GC. Se você ligar
+`memory_time: 2`, verá a diferença de alocação explicitamente.
+
+**3.** O sintoma seria **latência que dispara em rajadas** e cai a vazão (throughput) sob carga,
+mesmo com a CPU não saturada de forma óbvia: cada `:persistent_term.put/2` força um **garbage
+collection global** que varre todos os processos da VM, causando micro-pausas que se acumulam
+quando há muitas requisições por segundo. A estrutura correta para um contador que muda a cada
+requisição é uma **tabela ETS** (com `write_concurrency: true` para muitos escritores, ou
+`:ets.update_counter/3` para contadores atômicos), nunca `:persistent_term`.
+
+**4.** Os dois passos:
+
+1. **Telemetry de query** (handler em `[:meu_app, :repo, :query]`) ou olhar o log para
+   confirmar que **essa** query é mesmo a lenta e medir seu `query_time`. Isso identifica o
+   culpado sob carga real.
+2. **`Repo.explain(:all, query, analyze: true)`** para ver o plano de execução. Se aparecer
+   `Seq Scan` na tabela `usuarios` filtrando por `email`, falta um índice.
+
+A correção é **criar um índice** na coluna `email`, e isso é feito numa **migration**, não no
+código Elixir de aplicação:
+
+```elixir
+def change do
+  create index(:usuarios, [:email])
+  # ou, se email é único:
+  # create unique_index(:usuarios, [:email])
+end
+```
+
+Depois de `mix ecto.migrate`, o `EXPLAIN ANALYZE` deve passar a mostrar `Index Scan`, e o
+`query_time` na telemetry deve cair drasticamente.
+
+</details>
+
+## 📌 Resumo
+
+- **Meça antes de otimizar.** Otimização prematura desperdiça tempo no lugar errado; o
+  profiler/telemetry aponta o gargalo **real**.
+- `:timer.tc/1` mede um trecho rápido e devolve `{microssegundos, resultado}` — mas **uma
+  medição mente**; use só para um palpite inicial.
+- **benchee** compara implementações com estatística. Use `inputs` (tamanhos realistas),
+  `memory_time` (alocação) e `formatters` (console/HTML). Confie quando a diferença supera o
+  `deviation`.
+- Profilers da BEAM: **`:eprof`** mede tempo de execução por função (`:eprof.analyze`, com `z`),
+  **`:fprof`** dá wall clock + árvore de chamadas (`:fprof.analyse`, com `s` — caro, só em caso
+  isolado) e o **`:tprof`** (OTP 27+) unifica **tempo, contagem e memória** num só profiler
+  (`--type memory` para alocação). Forma idiomática: `mix profile.eprof/fprof/tprof`.
+- **`:persistent_term`**: leitura quase de graça, escrita caríssima (GC global). Só para dados
+  lidos sempre e escritos quase nunca.
+- **ETS** com `read_concurrency: true` para estado compartilhado lido por muitos processos;
+  `write_concurrency: true` para muitos escritores.
+- No Ecto, faça profiling com **telemetry de query** (`query_time`/`queue_time`) e
+  **`Repo.explain(..., analyze: true)`**; `Seq Scan` numa tabela grande = índice faltando (a
+  correção é uma migration).
+
+## ➡️ Próximos passos
+
+Você já sabe **medir** desempenho e achar o gargalo em laboratório. Mas e quando o problema só
+aparece **em produção**, com carga real, e você precisa olhar a VM por dentro sem derrubá-la? A
+seguir, vamos ver as ferramentas para inspecionar um sistema vivo: `:observer`, `recon` e
+amigos.
+
+👉 [Inspeção de sistemas em produção](./inspecao-em-producao)

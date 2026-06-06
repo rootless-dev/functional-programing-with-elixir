@@ -1,0 +1,486 @@
+---
+sidebar_position: 8
+title: "Mini-projeto: uma DSL com tipos"
+description: "Junte macros, __using__, before_compile e typespecs construindo uma DSL declarativa de máquina de estados que gera funções com @spec e @type."
+---
+
+# Mini-projeto: uma DSL com tipos
+
+Chegou a hora de costurar o módulo inteiro num projeto só. Neste mini-projeto você vai
+construir uma **DSL** (uma "mini-linguagem" embutida no Elixir) para declarar **máquinas de
+estado**. O resultado é uma macro `transicao/3` que deixa qualquer módulo descrever suas
+regras assim:
+
+```elixir
+estado_inicial :rascunho
+transicao :rascunho, :confirmar, :confirmado
+transicao :confirmado, :pagar, :pago
+```
+
+...e, em troca, **ganha de graça** um punhado de funções (`estados/0`, `eventos/0`,
+`proximo/2`, `permite?/2`) — todas com `@spec` e `@type` gerados automaticamente. Você vai
+usar **tudo** que o módulo ensinou: `__using__` para injetar código, **atributos
+acumuláveis** para coletar as declarações, `@before_compile` para gerar as funções no momento
+certo, e **typespecs** para documentar a API resultante. É um exemplo pequeno o bastante para
+digitar inteiro, e real o bastante para você sentir por que DSLs como as do Ecto e do Phoenix
+existem.
+
+## 🎯 O que você vai aprender
+
+- Como desenhar uma **DSL declarativa** em três peças: `use`, macros de declaração e geração final.
+- Como `__using__/1` **prepara o terreno** (importa macros, registra atributos, agenda o `@before_compile`).
+- Como **acumular** várias chamadas de macro em um **atributo de módulo** (`accumulate: true`).
+- Como `@before_compile` lê tudo o que foi acumulado e **gera funções** a partir disso.
+- Como produzir **`@type` e `@spec`** dinamicamente para a API que você gerou.
+- Como **rodar** e inspecionar a máquina no IEx.
+
+## 📖 1. O desenho: três peças
+
+Quase toda DSL "estilo Ecto/Phoenix" tem a mesma anatomia. Vale fixar o mapa antes de
+escrever código:
+
+1. **`__using__/1`** — roda quando alguém faz `use SuaDSL`. Ele não gera as funções finais;
+   ele **prepara o terreno**: importa as macros de declaração, registra os atributos que vão
+   acumular as declarações e agenda o `@before_compile`.
+2. **Macros de declaração** (`estado_inicial/1`, `transicao/3`) — cada chamada no módulo do
+   usuário apenas **guarda** um dado num atributo acumulável. Elas não geram funções; só
+   anotam "o usuário declarou isto".
+3. **`@before_compile`** — roda **uma vez**, logo antes do módulo fechar. Aí sim ele lê
+   **tudo** o que foi acumulado e **gera** as funções de uma vez, já com `@type` e `@spec`.
+
+A ordem importa: as macros de declaração rodam **durante** a expansão do módulo, acumulando;
+o `@before_compile` roda **no fim**, quando já tem a lista completa em mãos. É essa separação
+"coletar agora, gerar no fim" que permite olhar o conjunto inteiro de transições antes de
+decidir o que gerar.
+
+:::tip[Vindo de POO]
+Em Java/C# você descreveria uma máquina de estados com um `enum`, um `switch` gigante ou o
+padrão *State* (uma classe por estado, com herança e polimorfismo). Aqui a abordagem é
+**declarativa**: você **descreve as regras como dados** e deixa o compilador **gerar o código**
+a partir delas. É o mesmo espírito de anotações como `@Entity`/`@Transactional` — só que, em
+vez de um framework lendo *annotations* por reflexão em tempo de execução, é **uma macro
+gerando funções de verdade em tempo de compilação**. O código gerado é Elixir comum,
+inspecionável e rápido.
+:::
+
+## 📖 2. `__using__`: preparando o terreno
+
+Comece pelo módulo da DSL. O `__using__/1` faz três coisas e nada mais:
+
+```elixir
+defmodule MaquinaDeEstados do
+  @moduledoc "Uma pequena DSL para declarar máquinas de estado."
+
+  defmacro __using__(_opts) do
+    quote do
+      # 1. Disponibiliza as macros de declaração dentro do módulo do usuário.
+      import MaquinaDeEstados, only: [estado_inicial: 1, transicao: 3]
+
+      # 2. Registra os atributos que vão acumular o que for declarado.
+      #    accumulate: true faz cada @transicoes virar item de uma LISTA.
+      Module.register_attribute(__MODULE__, :transicoes, accumulate: true)
+      Module.register_attribute(__MODULE__, :estado_inicial, accumulate: false)
+
+      # 3. Agenda a geração final para o último instante da compilação.
+      @before_compile MaquinaDeEstados
+    end
+  end
+end
+```
+
+Três detalhes que valem ouro:
+
+- O `import ... only:` limita o que vaza para o módulo do usuário — só as duas macros de
+  declaração, nada mais. Evita poluir o *namespace* de quem usa a DSL.
+- `accumulate: true` é o coração da coleta: sem ele, cada `@transicoes {...}` **sobrescreveria**
+  o anterior; com ele, cada atribuição **empilha** um item numa lista. No fim, `@transicoes` é
+  a lista de **todas** as transições declaradas.
+- `@before_compile MaquinaDeEstados` diz "antes de fechar este módulo, chame
+  `MaquinaDeEstados.__before_compile__/1`". É lá que a mágica acontece.
+
+## 📖 3. As macros de declaração
+
+Cada macro de declaração só **anota** um atributo. `estado_inicial/1` guarda um átomo;
+`transicao/3` empilha uma tupla `{de, evento, para}`:
+
+```elixir
+defmacro estado_inicial(nome) when is_atom(nome) do
+  quote do
+    @estado_inicial unquote(nome)
+  end
+end
+
+defmacro transicao(de, evento, para)
+         when is_atom(de) and is_atom(evento) and is_atom(para) do
+  quote do
+    @transicoes {unquote(de), unquote(evento), unquote(para)}
+  end
+end
+```
+
+Repare nas **guards** (`when is_atom(...)`): elas rodam na **expansão da macro** e barram, já
+em tempo de compilação, qualquer declaração que não use átomos. Se alguém escrever
+`transicao "rascunho", :ir, :pago`, o erro aparece na hora de compilar — não vira um bug
+silencioso em produção. É a metaprogramação te dando validação **antes** do programa existir.
+
+O `unquote` injeta o valor literal que o usuário passou dentro do código gerado. Como esses
+três argumentos são átomos conhecidos em tempo de compilação, eles entram "congelados" no
+atributo. Ao final da expansão do módulo do usuário, `@transicoes` será algo como:
+
+```elixir
+[
+  {:confirmado, :cancelar, :cancelado},
+  {:rascunho, :cancelar, :cancelado},
+  {:enviado, :entregar, :entregue},
+  # ... (na ordem inversa da declaração, porque accumulate empilha no topo)
+]
+```
+
+## 📖 4. `@before_compile`: gerando as funções (e os tipos)
+
+Esta é a peça central. `__before_compile__/1` recebe o **ambiente** do módulo (de onde
+lemos os atributos com `Module.get_attribute/2`), calcula os conjuntos de estados e eventos,
+e devolve um bloco `quote` com **todas** as funções — incluindo `@type` e `@spec`.
+
+```elixir
+defmacro __before_compile__(env) do
+  transicoes = Module.get_attribute(env.module, :transicoes)
+  inicial = Module.get_attribute(env.module, :estado_inicial)
+
+  # Conjunto de todos os estados que aparecem (como origem OU destino).
+  estados =
+    transicoes
+    |> Enum.flat_map(fn {de, _evento, para} -> [de, para] end)
+    |> Enum.uniq()
+
+  # Conjunto de todos os eventos declarados.
+  eventos =
+    transicoes
+    |> Enum.map(fn {_de, evento, _para} -> evento end)
+    |> Enum.uniq()
+
+  # Uma cláusula de proximo/2 por transição declarada.
+  clausulas =
+    for {de, evento, para} <- transicoes do
+      quote do
+        def proximo(unquote(de), unquote(evento)), do: {:ok, unquote(para)}
+      end
+    end
+
+  quote do
+    # Tipos gerados: a união de todos os estados / eventos como átomos.
+    @type estado :: unquote(Enum.reduce(estados, &{:|, [], [&1, &2]}))
+    @type evento :: unquote(Enum.reduce(eventos, &{:|, [], [&1, &2]}))
+
+    @spec estado_inicial() :: estado()
+    def estado_inicial, do: unquote(inicial)
+
+    @spec estados() :: [estado()]
+    def estados, do: unquote(estados)
+
+    @spec eventos() :: [evento()]
+    def eventos, do: unquote(eventos)
+
+    # As cláusulas específicas (sucesso) vêm primeiro...
+    unquote(clausulas)
+
+    # ...e o "catch-all" por último: qualquer par não declarado é inválido.
+    @spec proximo(estado(), evento()) :: {:ok, estado()} | {:error, :transicao_invalida}
+    def proximo(_estado, _evento), do: {:error, :transicao_invalida}
+
+    @spec permite?(estado(), evento()) :: boolean()
+    def permite?(estado, evento) do
+      match?({:ok, _}, proximo(estado, evento))
+    end
+  end
+end
+```
+
+Há três ideias quentes aqui:
+
+- **Geração de cláusulas com `for`.** A comprehension produz uma **lista de fragmentos de
+  AST** (uma `def proximo/2` por transição). Quando interpolamos essa lista com `unquote` no
+  `quote` final, o Elixir cola todas as cláusulas no módulo. A ordem é o que faz funcionar: as
+  cláusulas específicas vêm antes do `catch-all` `proximo(_estado, _evento)`, que captura
+  qualquer par sem regra e devolve `{:error, :transicao_invalida}`.
+- **`@type` gerado dinamicamente.** `Enum.reduce(estados, &{:|, [], [&1, &2]})` constrói, na
+  marra, o nó de AST de uma **união de tipos** (`:rascunho | :confirmado | ...`). A tupla
+  `{:|, [], [esq, dir]}` é literalmente como o Elixir representa o operador `|` na árvore
+  sintática — estamos montando o tipo à mão. Resultado: o `@type estado` reflete exatamente os
+  estados que **você** declarou.
+- **`@spec` na API gerada.** Cada função pública sai com seu contrato de tipos. Ferramentas
+  como o Dialyzer passam a entender a forma da sua máquina, mesmo ela tendo nascido de uma DSL.
+
+:::note Por que `@before_compile` e não gerar tudo no `__using__`?
+Quando `use MaquinaDeEstados` roda, **nenhuma** transição foi declarada ainda — elas vêm
+**depois**, nas linhas seguintes do módulo. Se tentássemos gerar `proximo/2` dentro do
+`__using__`, a lista de transições estaria **vazia**. O `@before_compile` existe justamente
+para rodar **no fim**, quando todas as macros de declaração já empilharam seus dados. "Coletar
+durante, gerar no fim" é o padrão.
+:::
+
+## 📖 5. Usando a DSL
+
+Com as três peças prontas, declarar uma máquina vira quase prosa. Um pedido de e-commerce, por
+exemplo:
+
+```elixir
+defmodule Pedido do
+  use MaquinaDeEstados
+
+  estado_inicial :rascunho
+
+  transicao :rascunho,   :confirmar, :confirmado
+  transicao :confirmado, :pagar,     :pago
+  transicao :pago,       :enviar,    :enviado
+  transicao :enviado,    :entregar,  :entregue
+  transicao :rascunho,   :cancelar,  :cancelado
+  transicao :confirmado, :cancelar,  :cancelado
+end
+```
+
+Nenhuma função foi escrita à mão no `Pedido`. Todas — `estado_inicial/0`, `estados/0`,
+`eventos/0`, `proximo/2`, `permite?/2` — foram **geradas** pela DSL a partir daquelas seis
+linhas declarativas. Adicionar uma transição nova é adicionar **uma linha**; o resto se ajusta
+sozinho na próxima compilação.
+
+## 🧪 Experimente no IEx
+
+Coloque os dois módulos (`MaquinaDeEstados` inteiro e o `Pedido`) num arquivo
+`maquina.exs` e carregue com `iex maquina.exs`. Depois explore:
+
+```elixir
+# 1. O estado inicial e os conjuntos descobertos pela DSL
+iex> Pedido.estado_inicial()
+:rascunho
+
+iex> Pedido.estados()
+[:confirmado, :cancelado, :rascunho, :enviado, :entregue, :pago]
+
+iex> Pedido.eventos()
+[:cancelar, :entregar, :enviar, :pagar, :confirmar]
+
+# 2. Uma transição válida devolve {:ok, novo_estado}
+iex> Pedido.proximo(:rascunho, :confirmar)
+{:ok, :confirmado}
+
+iex> Pedido.proximo(:confirmado, :pagar)
+{:ok, :pago}
+
+# 3. Uma transição inexistente cai no catch-all
+iex> Pedido.proximo(:rascunho, :enviar)
+{:error, :transicao_invalida}
+
+# 4. permite?/2 responde sim/não sem te dar o destino
+iex> Pedido.permite?(:pago, :enviar)
+true
+
+iex> Pedido.permite?(:entregue, :cancelar)
+false
+```
+
+Quer **ver** o código que a DSL gerou? O `Pedido` é um módulo comum, então a introspecção
+funciona:
+
+```elixir
+# Lista as funções que a DSL criou para você
+iex> Pedido.__info__(:functions)
+[
+  estado_inicial: 0,
+  estados: 0,
+  eventos: 0,
+  permite?: 2,
+  proximo: 2
+]
+```
+
+Não há mágica escondida: a DSL apenas escreveu funções Elixir normais — você só economizou a
+digitação.
+
+## ⚠️ Erros comuns
+
+:::warning
+
+- **Esquecer o `accumulate: true`.** Sem ele, cada `transicao/3` **sobrescreve** a anterior e
+  só a **última** sobrevive. O sintoma é cruel: a máquina compila, mas `Pedido.estados()`
+  devolve só dois estados. Sempre registre atributos de coleta com `accumulate: true`.
+- **Gerar `proximo/2` na ordem errada.** Se o `catch-all` `proximo(_estado, _evento)` for
+  emitido **antes** das cláusulas específicas, ele captura tudo e a máquina sempre devolve
+  `{:error, :transicao_invalida}`. O Elixir até avisa:
+  `warning: this clause for proximo/2 cannot match because a previous clause always matches`.
+  No `@before_compile`, coloque `unquote(clausulas)` **antes** da cláusula genérica.
+- **`@type estado :: ...` com a lista vazia.** Se um módulo fizer `use MaquinaDeEstados` mas
+  **não** declarar nenhuma `transicao`, `Enum.reduce([], ...)` estoura
+  `** (Enum.EmptyError) empty error`. Em uma DSL de verdade você trataria isso no
+  `@before_compile` (ex.: `if estados == [], do: raise "declare ao menos uma transicao"`).
+  Falha cedo é melhor que silêncio.
+- **Passar valores que não são átomos.** Graças às guards (`when is_atom(...)`), escrever
+  `transicao "rascunho", :ir, :pago` falha na compilação com
+  `** (FunctionClauseError) no function clause matching in MaquinaDeEstados.transicao/3` na
+  macro — exatamente onde você quer o erro: cedo.
+- **Confundir o tempo de execução.** Tudo isto — coleta, geração, tipos — acontece em **tempo
+  de compilação**. Em **runtime**, `Pedido.proximo/2` é só uma função rápida com pattern
+  matching. Não há reflexão nem custo de DSL na hora de rodar.
+
+:::
+
+## ✏️ Exercícios
+
+Os blocos acima já formam um projeto que roda. Agora estenda a DSL. Tente cada desafio antes
+de abrir a solução.
+
+**1. 🟢** Adicione à API gerada uma função `transicoes/0` que devolva a **lista de tuplas**
+`{de, evento, para}` exatamente como foram declaradas. Dica: você já tem `transicoes` no
+`__before_compile__` — basta gerar `def transicoes, do: unquote(...)` com o `@spec` adequado.
+
+**2. 🟡** Acrescente `executar/2` à API gerada: ela recebe um estado e uma **lista de eventos**
+e aplica as transições em sequência, devolvendo `{:ok, estado_final}` ou
+`{:error, {:transicao_invalida, estado, evento}}` no primeiro passo que falhar. Dica:
+`Enum.reduce_while/3`.
+
+**3. 🟡** Gere uma função `estados_terminais/0` que devolva os estados **sem nenhuma transição
+de saída** (no `Pedido`, devem ser `:entregue` e `:cancelado`). Dica: estados terminais são
+`todos_os_estados -- estados_que_aparecem_como_origem`.
+
+**4. 🔴** Faça a DSL **validar** no `@before_compile` que o `estado_inicial` declarado é um dos
+estados que aparecem nas transições. Se não for, **aborte a compilação** com uma mensagem
+clara usando `raise CompileError`. Teste declarando `estado_inicial :inexistente` e confirme
+que o módulo **não compila**.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Como `transicoes` já está disponível, é só emitir a função (e o `@spec`) no `quote`
+final do `__before_compile__`:
+
+```elixir
+@spec transicoes() :: [{estado(), evento(), estado()}]
+def transicoes, do: unquote(Macro.escape(transicoes))
+```
+
+Usamos `Macro.escape/1` para transformar a **lista de tuplas** num literal de AST seguro de
+injetar. Aí no IEx:
+
+```elixir
+iex> Pedido.transicoes()
+[
+  {:confirmado, :cancelar, :cancelado},
+  {:rascunho, :cancelar, :cancelado},
+  {:enviado, :entregar, :entregue},
+  {:pago, :enviar, :enviado},
+  {:confirmado, :pagar, :pago},
+  {:rascunho, :confirmar, :confirmado}
+]
+```
+
+**2.** `reduce_while/3` para no primeiro erro, propagando o estado e o evento culpados. Adicione
+ao `quote` do `__before_compile__`:
+
+```elixir
+@spec executar(estado(), [evento()]) ::
+        {:ok, estado()} | {:error, {:transicao_invalida, estado(), evento()}}
+def executar(estado, eventos) do
+  Enum.reduce_while(eventos, {:ok, estado}, fn evento, {:ok, atual} ->
+    case proximo(atual, evento) do
+      {:ok, novo} -> {:cont, {:ok, novo}}
+      {:error, _} -> {:halt, {:error, {:transicao_invalida, atual, evento}}}
+    end
+  end)
+end
+```
+
+```elixir
+iex> Pedido.executar(:rascunho, [:confirmar, :pagar, :enviar, :entregar])
+{:ok, :entregue}
+
+iex> Pedido.executar(:rascunho, [:confirmar, :enviar])
+{:error, {:transicao_invalida, :confirmado, :enviar}}
+```
+
+**3.** Calcule os terminais **em tempo de compilação** (no corpo do `__before_compile__`,
+antes do `quote`) e emita o resultado já pronto:
+
+```elixir
+com_saida =
+  transicoes
+  |> Enum.map(fn {de, _evento, _para} -> de end)
+  |> Enum.uniq()
+
+terminais = estados -- com_saida
+```
+
+E no `quote` final:
+
+```elixir
+@spec estados_terminais() :: [estado()]
+def estados_terminais, do: unquote(terminais)
+```
+
+```elixir
+iex> Pedido.estados_terminais()
+[:cancelado, :entregue]
+```
+
+**4.** A validação roda no `__before_compile__`, **antes** do `quote`. Se o estado inicial não
+estiver entre os estados conhecidos, abortamos a compilação:
+
+```elixir
+defmacro __before_compile__(env) do
+  transicoes = Module.get_attribute(env.module, :transicoes)
+  inicial = Module.get_attribute(env.module, :estado_inicial)
+
+  estados =
+    transicoes
+    |> Enum.flat_map(fn {de, _evento, para} -> [de, para] end)
+    |> Enum.uniq()
+
+  unless inicial in estados do
+    raise CompileError,
+      description:
+        "estado_inicial #{inspect(inicial)} não aparece em nenhuma transição. " <>
+          "Estados conhecidos: #{inspect(estados)}"
+  end
+
+  # ... segue normalmente com o quote de geração
+end
+```
+
+Agora, declarar `estado_inicial :inexistente` faz a compilação **falhar** com a mensagem que
+você escreveu — exatamente o tipo de erro que você quer descobrir em tempo de compilação, não
+em produção:
+
+```
+** (CompileError) estado_inicial :inexistente não aparece em nenhuma transição.
+Estados conhecidos: [:confirmado, :cancelado, :rascunho, :enviado, :entregue, :pago]
+```
+
+</details>
+
+## 📌 Resumo
+
+- Uma **DSL declarativa** tem três peças: `__using__` (prepara o terreno), **macros de
+  declaração** (acumulam dados) e `@before_compile` (gera funções no fim).
+- `Module.register_attribute(..., accumulate: true)` faz cada chamada de macro **empilhar** um
+  item — é assim que a DSL **coleta** todas as declarações antes de gerar qualquer código.
+- `@before_compile` roda **uma vez, no fim** da compilação do módulo, com a lista completa em
+  mãos — o lugar certo para **gerar** funções a partir do que foi declarado.
+- Dá para **gerar tipos**: montamos a união `:a | :b | :c` como AST (`{:|, [], [...]}`) para
+  emitir `@type`, e anexamos `@spec` a cada função gerada.
+- O código gerado é **Elixir comum**: funções com pattern matching, inspecionáveis com
+  `__info__(:functions)`, rápidas em runtime, sem custo de reflexão.
+
+| Peça | Papel | Quando roda |
+|---|---|---|
+| `__using__/1` | importa macros, registra atributos, agenda geração | em `use SuaDSL` |
+| `transicao/3` (macro) | empilha `{de, evento, para}` no atributo | a cada declaração |
+| `@before_compile` | lê o acumulado e gera `def`s + `@type`/`@spec` | uma vez, no fim |
+
+## ➡️ Próximos passos
+
+Parabéns — você levou uma DSL de ponta a ponta: do `use` à geração de funções tipadas, passando
+por atributos acumuláveis e `@before_compile`. Esse é exatamente o maquinário por trás de
+`Ecto.Schema`, `Phoenix.Router` e tantas outras bibliotecas que você vai usar adiante. Com
+metaprogramação e tipos no bolso, é hora de encarar o que faz o Elixir ser **Elixir**:
+**processos**, **mensagens** e **supervisão**. O próximo módulo é onde a BEAM mostra a que veio.
+
+👉 [Concorrência & OTP](/docs/concorrencia-otp)

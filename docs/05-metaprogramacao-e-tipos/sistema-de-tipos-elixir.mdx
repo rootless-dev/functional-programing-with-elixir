@@ -1,0 +1,454 @@
+---
+sidebar_position: 7
+title: "O sistema de tipos do Elixir"
+description: "O novo sistema de tipos set-theoretic integrado ao compilador desde a 1.17: tipos como conjuntos, gradual typing e como ele coexiste com typespecs e Dialyzer."
+---
+
+# O sistema de tipos do Elixir
+
+Você provavelmente espera de uma linguagem ou um compilador "burro" que aceita qualquer coisa
+e quebra em produção, ou um compilador "rígido" que te obriga a anotar o tipo de cada variável
+antes de rodar uma linha. Elixir está construindo um **terceiro caminho**: um sistema de tipos
+que vive **dentro do compilador**, te avisa quando vê um erro óbvio, mas **não** te obriga a
+anotar nada. Ele vem sendo incorporado de forma **incremental**: a **1.17** trouxe a fundação
+_set-theoretic_ (tipos como conjuntos); a **1.18** amadureceu a **inferência de tipos de
+structs** e a **checagem de padrões/guards**; a **1.19** ampliou a **inferência** para mais
+expressões e casos. Se você vem de Java ou C#, onde o tipo é uma obrigação cerimoniosa,
+prepare-se para uma mentalidade diferente.
+
+## 🎯 O que você vai aprender
+
+- A ideia central de **tipos como conjuntos** (set-theoretic): união, interseção e negação.
+- O que é **gradual typing** e por que ele combina com a natureza dinâmica do Elixir.
+- Que esse sistema é **integrado ao compilador** — diferente de typespecs (anotações) e do
+  Dialyzer (ferramenta externa).
+- O que o compilador **já pega hoje**: pattern matches impossíveis, chamadas obviamente
+  incompatíveis e acesso a campo inexistente de struct.
+- Como **ler os warnings** de tipo que aparecem ao compilar.
+- O **escopo honesto**: o que já é estável e o que ainda está por vir.
+
+## 📖 Tipos como conjuntos: a ideia central
+
+A maioria das linguagens estáticas que você já viu trata tipos como **caixas rígidas**: uma
+variável é `int` **ou** `String`, e ponto. O sistema do Elixir parte de outra base, chamada
+**set-theoretic types** (tipos da teoria dos conjuntos). A ideia: **um tipo é um conjunto de
+valores**, e podemos combinar conjuntos com as três operações clássicas.
+
+- **União**: "isto é um inteiro **ou** um átomo".
+- **Interseção**: "isto é, ao mesmo tempo, um número par **e** positivo".
+- **Negação**: "isto é qualquer coisa **menos** `nil`".
+
+:::warning `or`/`and`/`not` são conceitos, não sintaxe que você digita
+União, interseção e negação são as **operações internas** do verificador de tipos — a forma como
+ele **raciocina** sobre conjuntos de valores. Elas **não** são uma sintaxe que você escreve nos
+seus typespecs. Quando **você** anota um tipo, a união se escreve com `|`, como em
+`integer() | atom()` (você verá isso em [Typespecs e Dialyzer](./typespecs-e-dialyzer)).
+Interseção e negação nem têm sintaxe de usuário hoje: existem dentro do compilador, não no
+`@spec` que você digita.
+:::
+
+```elixir
+# O tipo de um booleano é a UNIÃO de dois conjuntos com um único valor cada:
+#   true   -> o conjunto {true}
+#   false  -> o conjunto {false}
+# Conceitualmente: boolean() é a união de {true} com {false}.
+# (Num typespec que VOCÊ escreve, a união se grafa com "|": true | false.)
+```
+
+Por que isso importa? Porque código Elixir idiomático já é cheio de uniões. Pense numa função
+que devolve `{:ok, valor}` **ou** `{:error, motivo}` — o tipo de retorno é, literalmente, a
+**união** desses dois formatos. Um pattern match com `nil` e "outra coisa" também é uma união.
+O sistema de tipos do Elixir foi desenhado **a partir** desses padrões reais, em vez de tentar
+encaixar Elixir num modelo emprestado de outra linguagem.
+
+```elixir
+# Uma função que devolve uma união de duas formas possíveis:
+def buscar(id) do
+  case repo_lookup(id) do
+    nil    -> {:error, :nao_encontrado}   # forma 1
+    objeto -> {:ok, objeto}               # forma 2
+  end
+end
+# O tipo de retorno é, conceitualmente, a união dessas duas formas.
+# Num @spec você escreveria: {:ok, term()} | {:error, :nao_encontrado}
+```
+
+O conjunto "vazio" também tem nome: `none()`. Ele representa "nenhum valor possível" — e é o
+que o compilador deduz quando vê um pattern match que **nunca** pode dar certo. Se o tipo de
+algo vira `none()`, você tem código morto ou um bug.
+
+## 📖 Gradual typing: o compilador ajuda sem te obrigar
+
+Elixir é uma linguagem **dinâmica**: variáveis não têm declaração de tipo, e o tipo de um valor
+só "existe" em tempo de execução. O sistema novo **não** muda isso. Ele adota **gradual
+typing**: partes do seu código têm tipo conhecido, partes não têm, e o compilador trabalha com
+o que tem.
+
+A peça-chave é um tipo especial chamado `dynamic()`. Pense nele como "ainda não sei, confio em
+você". Quando o compilador não consegue inferir o tipo de algo, ele marca como `dynamic()` e
+**não reclama**. Mas quando ele **sabe** o tipo — porque você fez pattern match, porque chamou
+uma função conhecida, porque acessou um campo de struct — aí ele verifica de verdade.
+
+```elixir
+# Aqui o compilador NÃO sabe o que `entrada` é: fica dynamic(), tudo liberado.
+def processar(entrada) do
+  String.upcase(entrada)
+end
+
+# Aqui ele SABE que `n` é um inteiro (veio do pattern match com is_integer):
+def dobrar(n) when is_integer(n) do
+  n * 2          # ok: multiplicar inteiro por inteiro
+end
+```
+
+O ganho é gradual e **sem custo de entrada**: você não precisa anotar nada, não precisa mudar
+seu código, não precisa aprender uma sintaxe nova. Você simplesmente atualiza o Elixir e o
+compilador começa a pegar mais bugs sozinho, à medida que consegue inferir mais tipos.
+
+:::tip[Vindo de POO]
+Em Java/C# a tipagem é **estática e obrigatória**: você declara `int x` antes de usar, e o
+compilador recusa o programa se um tipo não bate. É seguro, mas cerimonioso — todo método pede
+anotação. Em Python/JS clássico é o oposto: **nada** é checado até quebrar em runtime.
+
+O gradual typing do Elixir fica **no meio**, e a inversão de mentalidade é esta: o tipo não é
+uma **obrigação sua**, é uma **inferência do compilador**. Você escreve código dinâmico normal,
+e o compilador deduz o que pode e te avisa do que está obviamente errado. Não existe `TypeError`
+em runtime "domesticado" por declaração; existe um compilador que, de graça, vai pegando cada
+vez mais erros antes de você rodar. Você ganha rede de segurança sem pagar o pedágio das
+anotações.
+:::
+
+## 📖 Três coisas diferentes: typespecs, Dialyzer e o sistema novo
+
+É fácil confundir três ferramentas que falam de "tipos" em Elixir. Elas **coexistem** e fazem
+coisas distintas:
+
+| Ferramenta | O que é | Quando age | Você precisa escrever? |
+|---|---|---|---|
+| **Typespecs** (`@spec`, `@type`) | **Anotações** de documentação no código | Não roda nada sozinho | Sim, à mão |
+| **Dialyzer** | **Ferramenta externa** (do Erlang) que analisa o `.beam` | Você roda separado (ex.: `mix dialyzer`) | Não obrigatório, mas usa typespecs |
+| **Sistema set-theoretic** | **Integrado ao compilador** | A cada `mix compile`, automático | Não — ele infere sozinho |
+
+A diferença mais importante: o sistema novo **é o compilador**. Não há passo extra, não há
+dependência para instalar, não há cache lento para gerar como o PLT do Dialyzer. Toda vez que
+você compila, a checagem acontece.
+
+```elixir
+# TYPESPEC: uma anotação. Não verifica nada por si só — documenta a intenção
+# e alimenta o Dialyzer e ferramentas de doc.
+@spec saudar(String.t()) :: String.t()
+def saudar(nome), do: "Olá, #{nome}"
+```
+
+As três se complementam. Os typespecs continuam úteis (documentação, contratos públicos de
+bibliotecas, e o compilador novo passou a **usá-los** como dica). O Dialyzer ainda pega coisas
+que o compilador novo ainda não pega (ele é maduro, tem décadas). E o sistema novo cobre o
+caminho mais comum: erros óbvios, na hora da compilação, sem você fazer nada.
+
+:::note
+Você **não precisa parar** de escrever `@spec`. Eles continuam valiosos como documentação e
+contrato, e o compilador set-theoretic está cada vez mais capaz de **ler** essas anotações para
+melhorar a inferência. Pense neles como "dicas opcionais" que tornam a checagem automática mais
+esperta, não como trabalho jogado fora.
+:::
+
+## 📖 O que o compilador já pega hoje
+
+Vamos ao concreto: que erros o compilador de hoje (1.19) já detecta sozinho, sem nenhuma
+anotação sua? Três famílias se destacam.
+
+### 1. Pattern match que nunca casa
+
+Se você faz um match contra um valor cujo tipo o compilador já conhece, e o padrão é
+**impossível**, ele avisa. O tipo daquela cláusula vira `none()` — o conjunto vazio.
+
+```elixir
+def classificar(:ok), do: "deu certo"
+
+def usar do
+  # Estamos passando um inteiro para uma função que só casa com o átomo :ok.
+  classificar(42)
+end
+```
+
+O compilador percebe que `42` (um `integer()`) jamais será o átomo `:ok` e emite um warning de
+incompatibilidade — antes de você rodar.
+
+### 2. Chamada de função com tipo obviamente incompatível
+
+Quando o compilador conhece o tipo de um argumento e ele é incompatível com a operação, ele
+reclama. Operadores aritméticos e funções de biblioteca com contrato conhecido são bons
+exemplos.
+
+```elixir
+def somar_um do
+  # O compilador SABE que x é o átomo :foo (veio de uma atribuição literal).
+  # Mas + só funciona com números.
+  x = :foo
+  x + 1
+end
+```
+
+Aqui a atribuição `x = :foo` fixa o tipo de `x` como o átomo `:foo`, e o compilador sabe que
+`atom() + integer()` não existe — warning na compilação. A mensagem mostra os tipos dados
+(`:foo, integer()`) e os esperados por `Kernel.+/2` (pares de `integer()`/`float()`).
+
+:::info
+Hoje (1.19) o compilador deduz o tipo a partir de **atribuições a valores conhecidos** e de
+**literais**, mas ainda **não** refina o tipo de um parâmetro a partir de um guard como
+`when is_atom(x)` para esse tipo de checagem aritmética. Por isso o exemplo usa `x = :foo` em
+vez de um guard — é o que dispara o warning na versão atual.
+:::
+
+### 3. Acesso a campo inexistente de struct
+
+Este é talvez o mais útil no dia a dia. Quando você acessa `struct.campo`, o compilador conhece
+os campos declarados no `defstruct` e avisa se você pedir um que **não existe** — normalmente um
+erro de digitação.
+
+```elixir
+defmodule Usuario do
+  defstruct [:nome, :email]
+end
+
+def saudacao(%Usuario{} = u) do
+  # Digitamos "nme" em vez de "nome".
+  "Olá, #{u.nme}"
+end
+```
+
+O compilador sabe que `%Usuario{}` só tem `:nome` e `:email`, então `u.nme` gera um warning de
+campo desconhecido — em vez de um `KeyError` surpresa em produção. Isso vale também na
+**construção**: `%Usuario{nme: "Ana"}` é pego na hora.
+
+## 🧪 Experimente no IEx
+
+Salve o módulo abaixo num arquivo `tipos.exs` e carregue com `iex tipos.exs`. Observe os
+**warnings** que aparecem na compilação — é aí que o sistema de tipos fala com você.
+
+```elixir
+defmodule Pessoa do
+  defstruct [:nome, :idade]
+end
+
+defmodule ExemploTipos do
+  # Caso 1: pattern match impossível.
+  # O compilador sabe que :ok nunca é um inteiro.
+  def so_ok(:ok), do: "ok!"
+
+  # Caso 2: campo inexistente de struct (erro de digitação).
+  def descrever(%Pessoa{} = p) do
+    "#{p.nome} tem #{p.idadee} anos"
+  end
+end
+```
+
+Ao carregar, você verá algo como (mensagens reais podem variar de versão):
+
+```elixir
+# warning: unknown key .idadee in expression:
+#
+#     p.idadee
+#
+# the given type does not have the given key:
+#
+#     %Pessoa{nome: term(), idade: term()}
+```
+
+Agora teste a inferência por guards no próprio prompt:
+
+```elixir
+# 1. Construir uma struct válida funciona normalmente:
+iex> %Pessoa{nome: "Ana", idade: 30}
+%Pessoa{nome: "Ana", idade: 30}
+
+# 2. Construir com um campo inexistente: erro IMEDIATO (KeyError em runtime),
+#    e em código compilado teria sido um warning antes:
+iex> %Pessoa{nome: "Ana", idadee: 30}
+** (KeyError) key :idadee not found
+
+# 3. Acessar um campo existente:
+iex> p = %Pessoa{nome: "Bia", idade: 25}
+iex> p.nome
+"Bia"
+```
+
+:::info
+No IEx, expressões avulsas são compiladas uma a uma, então nem todo warning aparece igualzinho
+ao de um arquivo `.ex` num projeto Mix. Para ver o sistema de tipos brilhando de verdade, rode
+`mix compile` num projeto: é lá que ele analisa funções inteiras e seus tipos inferidos.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Achar que é "tipagem estática obrigatória" agora.** Não é. Elixir continua **dinâmico** e
+  gradual: você não precisa anotar nada, e código sem tipo conhecido vira `dynamic()` e passa.
+  Ninguém vai te forçar a escrever `@spec`.
+
+- **Confundir warning de tipo com erro de compilação.** Quase tudo que o sistema de tipos
+  reporta hoje é **warning**, não erro — o código ainda compila e roda. A mensagem típica começa
+  com `warning:` e costuma mostrar o tipo inferido. Leia-a: ela diz **qual tipo** ele esperava e
+  **qual** encontrou. Exemplo real de incompatibilidade:
+  `warning: incompatible types given to ...` seguido do tipo deduzido. Trate como erro, mas saiba
+  que o build não falha por isso (a menos que você configure para falhar).
+
+- **Esperar que ele pegue TUDO que o Dialyzer pega.** Ainda não. O sistema é **incremental**: ele
+  cobre cada vez mais casos a cada versão, mas o Dialyzer continua mais abrangente em certas
+  análises. Eles **coexistem** — não desinstale seu Dialyzer achando que virou redundante.
+
+- **Ignorar o warning de campo de struct.** `u.nme` parece bobo, mas é exatamente o tipo de bug
+  que vira `KeyError` em produção num caminho de código raramente exercitado. O warning é seu
+  amigo: corrija o nome do campo.
+
+- **Confundir o tipo `dynamic()` com "qualquer coisa, sempre".** `dynamic()` significa "o
+  compilador ainda não sabe", não "desligado para sempre". Conforme você fizer pattern match ou
+  chamar funções de tipo conhecido, partes desse `dynamic()` viram tipos concretos e passam a ser
+  verificadas.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Para os que pedem para "ver o warning", crie um projeto
+com `mix new tipos_lab`, cole o código em `lib/`, e rode `mix compile`.
+
+**1. 🟢** Em uma frase, explique a diferença entre a **união** "inteiro **ou** átomo" (que num
+typespec você escreveria `integer() | atom()`) e a **interseção** "par **e** positivo". Dê um
+valor que pertença ao primeiro mas não ao segundo.
+
+**2. 🟢** Defina uma struct `Produto` com os campos `:nome` e `:preco`. Depois escreva uma
+função que acesse, **de propósito**, um campo digitado errado (ex.: `:prceo`). Compile e copie o
+warning que o compilador exibe.
+
+**3. 🟡** O sistema de tipos é **integrado ao compilador**, o Dialyzer é uma **ferramenta
+externa** e os typespecs são **anotações**. Para cada um dos três, responda: (a) ele roda
+automaticamente a cada `mix compile`? (b) ele precisa de algum código escrito por você para
+funcionar?
+
+**4. 🟡** Escreva uma função `meia/0` que faça `n = 5` e em seguida tente `n <> "!"`
+(concatenação de string). Compile. Por que o compilador reclama? Qual operação ele sabe que é
+impossível, e por quê?
+
+**5. 🔴** Explique, com suas palavras, por que o conceito de **`none()` (conjunto vazio)** é
+útil para o compilador. Dê um exemplo de código em que uma cláusula de função teria o tipo
+`none()` e diga o que isso revela sobre o código.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+A **união** "inteiro ou átomo" (que você escreveria `integer() | atom()` num typespec) é o
+conjunto de valores que são inteiros **ou** átomos — basta pertencer a **um** dos conjuntos. A
+**interseção** "par e positivo" exige pertencer aos
+**dois** conjuntos ao mesmo tempo. Um valor que está na união mas não na interseção: o átomo
+`:foo` (é um átomo, então está na união; mas não é "par e positivo", logo está fora da
+interseção). Outro: o inteiro `-3` (está na união por ser inteiro; fora da interseção por não
+ser positivo nem par).
+
+**2.**
+
+```elixir
+defmodule Produto do
+  defstruct [:nome, :preco]
+end
+
+defmodule Loja do
+  def etiqueta(%Produto{} = p) do
+    # Erro de digitação proposital: prceo
+    "#{p.nome}: R$ #{p.prceo}"
+  end
+end
+```
+
+O warning exibido tem a forma:
+
+```
+warning: unknown key .prceo in expression:
+
+    p.prceo
+
+the given type does not have the given key:
+
+    %Produto{nome: term(), preco: term()}
+```
+
+O compilador conhece os campos declarados no `defstruct` e detecta que `:prceo` não existe.
+
+**3.**
+
+| | (a) roda a cada `mix compile`? | (b) precisa de código seu? |
+|---|---|---|
+| **Sistema set-theoretic** | **Sim**, é o próprio compilador | **Não** — infere sozinho |
+| **Dialyzer** | **Não** — você roda à parte (ex.: `mix dialyzer`) | Não obrigatório, mas se aproveita de typespecs |
+| **Typespecs** (`@spec`) | Não "rodam" — são anotações lidas por outras ferramentas | **Sim**, você escreve à mão |
+
+**4.**
+
+```elixir
+defmodule Texto do
+  def meia do
+    n = 5
+    n <> "!"
+  end
+end
+```
+
+A atribuição `n = 5` **fixa** o tipo de `n` como `integer()`. O operador `<>` é concatenação
+de **binários/strings** — ele exige `binary()` dos dois lados. O compilador sabe que
+`integer()` não é um `binary()`, logo a operação é impossível e ele emite um warning de
+construção de binário com tipos incompatíveis (`got type: integer() / but expected type:
+binary()`). É o caso "chamada com tipo obviamente incompatível": o compilador conhece o
+contrato de `<>` e o tipo do valor, e vê o conflito antes de rodar.
+
+**5.**
+
+`none()` é o conjunto vazio: "nenhum valor possível". Ele é útil porque sinaliza
+**impossibilidade**. Quando o compilador analisa uma cláusula e conclui que o tipo de entrada
+que chegaria ali é `none()`, isso significa que **nenhum valor jamais** ativará aquela cláusula
+— ou seja, é **código morto** ou um **bug de lógica**. Exemplo:
+
+```elixir
+defmodule Status do
+  def texto(:ativo), do: "ativo"
+
+  def usar do
+    # Chamamos com um inteiro, mas texto/1 só casa com o átomo :ativo.
+    texto(99)
+  end
+end
+```
+
+Em `usar/0`, o compilador deduz que `texto(99)` nunca casará com `texto(:ativo)`: o tipo do
+match efetivo é `none()`. Isso revela que a chamada está errada — passamos um valor que aquela
+função simplesmente não aceita. Sem `none()`, o compilador não teria como "nomear" essa
+contradição.
+
+</details>
+
+## 📌 Resumo
+
+- O Elixir tem, desde a **1.17** (fundação _set-theoretic_), um sistema de tipos incorporado de
+  forma **incremental** ao compilador: a **1.18** amadureceu inferência de structs e checagem de
+  padrões; a **1.19** ampliou a inferência; e mais virá nas próximas versões.
+- **Tipos são conjuntos**: o verificador os combina por **união**, **interseção** e **negação**
+  (operações **internas** dele, não sintaxe que você digita). Nos seus typespecs, a união se
+  escreve com `|`. `none()` é o conjunto vazio; `dynamic()` é "ainda não sei".
+- É **gradual typing**: nada de anotação obrigatória. Código sem tipo conhecido vira `dynamic()`
+  e passa; código com tipo conhecido é verificado de verdade.
+- É **integrado ao compilador** — diferente de **typespecs** (anotações que você escreve) e do
+  **Dialyzer** (ferramenta externa que você roda à parte). Os três **coexistem**.
+- Hoje o compilador já pega: **pattern matches impossíveis**, **chamadas com tipos obviamente
+  incompatíveis** e **acesso/escrita de campo inexistente de struct**.
+- Quase tudo aparece como **warning** (o código ainda compila). Leia a mensagem: ela mostra o
+  tipo esperado e o encontrado.
+- **Honestidade de escopo:** é estável para esses casos, mas **em evolução** — ainda não cobre
+  tudo que o Dialyzer cobre, e mais capacidades estão por vir a cada versão.
+
+## ➡️ Próximos passos
+
+Você já entende como o Elixir pensa em tipos como conjuntos e como o compilador te protege sem
+te obrigar a anotar nada. Agora vamos juntar tudo deste módulo — macros, AST, `use` e tipos —
+construindo uma **DSL** de verdade, com suas próprias regras e verificações.
+
+👉 [Mini-projeto: uma DSL com tipos](./mini-projeto)

@@ -1,0 +1,510 @@
+---
+sidebar_position: 5
+title: "Mini-projeto: explore o ecossistema"
+description: "Encerre o curso colocando a mão na massa: conecte um Livebook ao TaskFlow, brinque com Explorer/Nx num CSV ou esboce a migração para umbrella. Escolha sua trilha."
+---
+
+# Mini-projeto: explore o ecossistema
+
+Chegamos ao **último** mini-projeto do curso. Em vez de mais um exercício fechado, este é um
+convite: o ecossistema BEAM é grande, e a melhor forma de fixá-lo é **mexendo** nele. Você
+não precisa fazer os três — **escolha uma trilha** (ou faça as três se estiver empolgado) e
+toque um pedaço real do ecossistema com as próprias mãos.
+
+Você já tem tudo o que precisa: viu Elixir do zero, OTP, Ecto, Phoenix, LiveView, GraphQL,
+mensageria, observabilidade e deploy, e construiu o **TaskFlow** de ponta a ponta. Agora vamos
+usar esse projeto como laboratório.
+
+## 🎯 O que você vai aprender
+
+- A instalar o **Livebook** e usá-lo como um "IEx visual" conectado a um nó BEAM em execução.
+- A inspecionar e **disparar funções do domínio** do TaskFlow ao vivo, de fora do servidor.
+- A ler um **CSV** e fazer estatísticas com **Explorer** (DataFrames) e **Nx** (tensores).
+- A esboçar a migração de uma parte do TaskFlow para uma **aplicação umbrella**.
+- A escolher seus **próximos passos** depois que o curso acabar.
+
+:::info Escolha sua trilha
+- **Trilha A — Livebook + TaskFlow ao vivo.** Mais "operacional": observar um sistema rodando.
+- **Trilha B — Explorer/Nx com um CSV.** Mais "dados": transformar e medir.
+- **Trilha C — Esboço de umbrella.** Mais "arquitetura": pensar fronteiras de aplicação.
+
+Não há trilha "certa". Faça a que mais te chamou ao longo deste módulo.
+:::
+
+## 📖 Trilha A — Livebook conectado ao TaskFlow
+
+A ideia: subir o TaskFlow normalmente, abrir um **notebook** Livebook e **conectar** esse
+notebook ao nó BEAM do TaskFlow. A partir daí você roda código Elixir que enxerga os **mesmos
+módulos, dados e processos** do servidor — como se tivesse um IEx remoto com células.
+
+### Passo 1 — Instalar e abrir o Livebook
+
+A forma mais simples é via `escript` (um binário gerado a partir de um pacote Hex):
+
+```bash
+# Instala o Livebook como um comando global
+mix escript.install hex livebook
+
+# Sobe o servidor do Livebook (abre no navegador em http://localhost:8080)
+livebook server
+```
+
+:::note
+Se preferir não instalar nada, há a imagem Docker oficial (`ghcr.io/livebook-dev/livebook`)
+e o app de desktop. Para este mini-projeto, o `escript` é o caminho mais curto.
+:::
+
+### Passo 2 — Subir o TaskFlow com um nome de nó e um cookie
+
+Para um notebook se conectar a um nó BEAM, esse nó precisa de um **nome** e de um **cookie**
+(um segredo compartilhado que autoriza a conexão). Na pasta do TaskFlow:
+
+```bash
+# --sname dá um nome curto ao nó; --cookie define o segredo de conexão
+iex --sname taskflow --cookie segredo-do-curso -S mix phx.server
+```
+
+Anote dois valores: o **nome do nó** (algo como `taskflow@suamaquina`) e o **cookie**
+(`segredo-do-curso`). Você os usará na conexão.
+
+### Passo 3 — Conectar o notebook ao nó
+
+No Livebook, abra um notebook novo e, no painel lateral (ícone de **Runtime / Execução**),
+escolha **"Attached node"** (nó anexado). Preencha:
+
+- **Name:** `taskflow@suamaquina` (o nome exato que apareceu no IEx)
+- **Cookie:** `segredo-do-curso`
+
+Clique em **Connect**. Agora o notebook **roda dentro do nó do TaskFlow** — ele compartilha o
+código já carregado e o estado vivo.
+
+### Passo 4 — Inspecionar e disparar o domínio ao vivo
+
+Numa célula Elixir do notebook, chame funções do **contexto** do TaskFlow exatamente como
+faria no IEx. Os nomes abaixo são ilustrativos — use os contextos reais que você construiu:
+
+```elixir
+# Listar projetos diretamente pelo contexto de domínio
+TaskFlow.Projetos.listar_projetos()
+# => [%TaskFlow.Projetos.Projeto{id: 1, nome: "Lançamento", ...}, ...]
+
+# Criar uma tarefa disparando a mesma função que o controller usa
+{:ok, tarefa} =
+  TaskFlow.Tarefas.criar_tarefa(%{
+    titulo: "Tarefa criada do Livebook",
+    projeto_id: 1
+  })
+
+tarefa.titulo
+# => "Tarefa criada do Livebook"
+```
+
+Como o notebook está **dentro** do nó, você também enxerga os **processos OTP** em execução —
+ótimo para depurar:
+
+```elixir
+# Quantos processos existem no nó agora?
+length(Process.list())
+# => 312  (varia)
+
+# Ver o estado de um GenServer registrado (ex.: um cache do TaskFlow)
+:sys.get_state(TaskFlow.Cache)
+# => %{...}  (o estado real, ao vivo)
+```
+
+O Livebook tem o **Kino**, uma biblioteca de saídas ricas. Renderize uma tabela a partir de
+dados do domínio:
+
+```elixir
+# Mix.install não é necessário aqui: o Kino já vem com o Livebook.
+TaskFlow.Projetos.listar_projetos()
+|> Enum.map(fn p -> %{id: p.id, nome: p.nome} end)
+|> Kino.DataTable.new()
+```
+
+:::tip[Vindo de POO]
+Em muitas stacks OO, "olhar o sistema rodando" significa anexar um **debugger** e pausar
+threads, ou abrir um console administrativo limitado. Aqui o modelo é outro: o nó BEAM é um
+**ambiente vivo e avaliável**. Conectar um notebook é como abrir um terminal `psql` num banco
+em produção — só que a "consulta" é **qualquer função Elixir do seu domínio**. Nada de pausar
+threads; você apenas avalia expressões contra o estado que já existe.
+:::
+
+## 📖 Trilha B — Explorer e Nx num CSV pequeno
+
+Aqui você não precisa do TaskFlow rodando. Um **notebook Livebook** (ou um script `.exs`) já
+basta. A graça é sentir como o Elixir lida com **dados tabulares** via **Explorer** (a
+biblioteca de DataFrames, no espírito do pandas) e com **tensores** via **Nx**.
+
+### Passo 1 — Criar um CSV de exemplo
+
+Salve este conteúdo como `tarefas.csv`:
+
+```text
+titulo,prioridade,horas,concluida
+Escrever docs,alta,8,true
+Revisar PR,media,2,false
+Deploy,alta,3,false
+Reuniao,baixa,1,true
+Testes,media,5,true
+```
+
+### Passo 2 — Instalar as dependências no notebook
+
+Numa célula de setup do Livebook, declare as deps com `Mix.install`:
+
+```elixir
+Mix.install([
+  {:explorer, "~> 0.10"},
+  {:nx, "~> 0.9"}
+])
+```
+
+```elixir
+require Explorer.DataFrame, as: DF
+alias Explorer.Series
+```
+
+### Passo 3 — Ler, transformar e filtrar
+
+```elixir
+# Ler o CSV num DataFrame
+df = DF.from_csv!("tarefas.csv")
+
+# Quantas linhas e colunas?
+DF.shape(df)
+# => {5, 4}
+
+# Filtrar só as tarefas de prioridade alta (API "lazy-ish" com macro)
+altas =
+  df
+  |> DF.filter(prioridade == "alta")
+  |> DF.select(["titulo", "horas"])
+
+DF.to_rows(altas)
+# => [%{"titulo" => "Escrever docs", "horas" => 8},
+#     %{"titulo" => "Deploy", "horas" => 3}]
+```
+
+### Passo 4 — Estatísticas
+
+```elixir
+# Total e média de horas usando o módulo Series
+horas = df["horas"]
+
+Series.sum(horas)
+# => 19
+
+Series.mean(horas)
+# => 3.8
+
+# Agrupar por prioridade e somar as horas de cada grupo
+df
+|> DF.group_by("prioridade")
+|> DF.summarise(total_horas: sum(horas))
+|> DF.to_rows()
+# => [%{"prioridade" => "alta", "total_horas" => 11},
+#     %{"prioridade" => "baixa", "total_horas" => 1},
+#     %{"prioridade" => "media", "total_horas" => 7}]
+```
+
+### Passo 5 — Levar para o Nx (tensores)
+
+Quando você precisa de **álgebra numérica** (médias, normalização, modelos), converte a
+coluna num **tensor** do Nx:
+
+```elixir
+# Uma Series numérica vira um tensor 1-D
+t = Series.to_tensor(df["horas"])
+# => #Nx.Tensor<s64[5] [8, 2, 3, 1, 5]>
+
+# Média via Nx
+Nx.mean(t)
+# => #Nx.Tensor<f32 3.8>
+
+# Normalizar para o intervalo 0..1 (min-max), tudo vetorizado
+min = Nx.reduce_min(t)
+max = Nx.reduce_max(t)
+Nx.divide(Nx.subtract(t, min), Nx.subtract(max, min))
+# => #Nx.Tensor<f32[5] [1.0, 0.142..., 0.285..., 0.0, 0.571...]>
+```
+
+:::tip[Vindo de POO]
+Em Python você usaria pandas (DataFrames) e NumPy (arrays) — duas bibliotecas centrais de
+mutação no lugar. Aqui o **Explorer** devolve um **novo DataFrame** a cada operação (o
+original `df` continua intacto), e o **Nx** trabalha com tensores **imutáveis**. É o mesmo
+princípio que você viu no curso inteiro: nada muta no lugar; cada transformação produz um
+**novo** valor. O bônus é que o Nx pode rodar a mesma expressão na CPU ou na GPU sem você
+reescrever nada.
+:::
+
+## 📖 Trilha C — Esboço de migração para umbrella
+
+Uma **aplicação umbrella** é um único repositório Mix que agrupa **várias aplicações OTP**
+irmãs, cada uma com fronteira e dependências próprias, compartilhando config e build. Não é
+obrigatório nem sempre recomendado — mas é um bom exercício de **arquitetura** separar o
+**domínio puro** (regras de negócio, Ecto) da **camada web** (Phoenix).
+
+### Passo 1 — Criar o esqueleto umbrella
+
+```bash
+# Gera a estrutura umbrella: cria a pasta apps/ vazia
+mix new taskflow_umbrella --umbrella
+```
+
+A estrutura nasce assim:
+
+```text
+taskflow_umbrella/
+├── apps/            # cada subaplicação mora aqui
+├── config/          # config compartilhada entre as apps
+└── mix.exs          # define apps_path: "apps"
+```
+
+### Passo 2 — Criar as duas apps irmãs
+
+Dentro de `apps/`, gere uma app **de domínio** (sem web) e uma app **web** (Phoenix):
+
+```bash
+# A app de domínio: contextos, schemas Ecto, regras de negócio. Sem Phoenix.
+mix new taskflow --sup
+
+# A app web: só endpoint, router, controllers, LiveView. Depende da app de domínio.
+mix phx.new taskflow_web --no-ecto
+```
+
+A regra mental: **`taskflow_web` depende de `taskflow`, nunca o contrário.** A web chama o
+domínio; o domínio não sabe que existe uma web.
+
+### Passo 3 — Declarar a dependência entre as apps
+
+No `mix.exs` de `taskflow_web`, aponte para a app irmã via `in_umbrella`:
+
+```elixir
+defp deps do
+  [
+    # ... outras deps do Phoenix ...
+    # A app web usa o domínio; o caminho relativo é resolvido pelo umbrella.
+    {:taskflow, in_umbrella: true}
+  ]
+end
+```
+
+### Passo 4 — Mover o domínio e ajustar as chamadas
+
+Mova os contextos (`TaskFlow.Projetos`, `TaskFlow.Tarefas`, schemas, o `Repo`) para
+`apps/taskflow/lib/`. Os controllers e LiveViews em `taskflow_web` passam a **chamar** esses
+contextos exatamente como antes — a fronteira de contexto que você desenhou no projeto final
+já era o ponto de corte natural:
+
+```elixir
+# Em taskflow_web, um controller continua chamando o domínio assim:
+defmodule TaskFlowWeb.ProjetoController do
+  use TaskFlowWeb, :controller
+
+  def index(conn, _params) do
+    # TaskFlow.Projetos vive agora na app irmã, mas a chamada é idêntica.
+    projetos = TaskFlow.Projetos.listar_projetos()
+    render(conn, :index, projetos: projetos)
+  end
+end
+```
+
+:::note Não migre por moda
+Umbrella **não** é "melhor" por padrão. Ele compensa quando você tem fronteiras claras que
+ganham com **builds e deploys independentes** ou times separados. Para muitos projetos, um
+único app Phoenix com contextos bem desenhados é mais simples e suficiente. O valor deste
+esboço é perceber que, **se** você desenhou bons contextos, a migração é quase mecânica.
+:::
+
+## 🧪 Experimente no IEx
+
+Se você escolheu a **Trilha B**, dá para sentir o gosto de Explorer/Nx sem Livebook nenhum.
+Crie o `tarefas.csv` da Trilha B na pasta atual e rode um script:
+
+```bash
+# Cria um script que instala as deps e roda na hora
+iex tarefas.exs
+```
+
+Conteúdo de `tarefas.exs`:
+
+```elixir
+Mix.install([{:explorer, "~> 0.10"}])
+
+# Num script de arquivo único usamos alias (não require): como o módulo só é
+# carregado pelo Mix.install em tempo de execução, o require — que age em tempo
+# de compilação — falharia. Aqui só chamamos funções (from_csv!, shape, sum, mean).
+alias Explorer.DataFrame, as: DF
+alias Explorer.Series
+
+df = DF.from_csv!("tarefas.csv")
+IO.inspect(DF.shape(df), label: "shape")
+# shape: {5, 4}
+
+IO.inspect(Series.sum(df["horas"]), label: "total de horas")
+# total de horas: 19
+
+IO.inspect(Series.mean(df["horas"]), label: "media de horas")
+# media de horas: 3.8
+```
+
+E uma checagem rápida para a **Trilha A**: descubra o nome e o cookie do nó atual direto no
+IEx (útil antes de conectar o Livebook):
+
+```elixir
+# Qual é o nome deste nó? (precisa ter subido com --sname)
+iex> node()
+:taskflow@suamaquina
+
+# Qual o cookie deste nó?
+iex> Node.get_cookie()
+:"segredo-do-curso"
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Conectar o Livebook sem nomear o nó.** Se você subir o TaskFlow com `iex -S mix` (sem
+  `--sname` nem `--cookie`), o nó é **anônimo** e a conexão falha. A pista é `node()` devolver
+  `:nonode@nohost` no IEx. Suba sempre com `--sname` **e** `--cookie` para a Trilha A.
+- **Cookies diferentes.** Se o cookie do Livebook não bate com o do TaskFlow, a conexão é
+  rejeitada silenciosamente ou com um erro de `Connection attempt ... rejected`. O cookie é um
+  **segredo compartilhado**: tem que ser idêntico nos dois lados.
+- **`DF.from_csv!` com cabeçalho ausente.** Se o CSV não tiver a linha de cabeçalho, o Explorer
+  trata a primeira linha de dados como nomes de coluna e você verá colunas com nomes estranhos.
+  O erro típico de arquivo inexistente é
+  `** (RuntimeError) from_csv failed: Polars Error: No such file or directory (os error 2)` —
+  confira o caminho relativo.
+- **Misturar tipos numa Series.** `Series.sum/1` numa coluna que o Explorer inferiu como texto
+  estoura algo como
+  `** (ArgumentError) Explorer.Series.sum/1 not implemented for dtype :string`. Verifique o tipo
+  com `Explorer.Series.dtype(df["horas"])` antes de somar.
+- **Esperar que a app web umbrella enxergue o domínio sem declarar a dep.** Sem
+  `{:taskflow, in_umbrella: true}` no `mix.exs` de `taskflow_web`, qualquer chamada a
+  `TaskFlow.Projetos` falha com `** (UndefinedFunctionError) function ... is undefined (module
+  ... is not available)` — o compilador não conhece a app irmã até você declarar a dependência.
+:::
+
+## ✏️ Exercícios
+
+Escolha os exercícios da **trilha** que você seguiu (ou misture, se fez mais de uma).
+
+**1. 🟢 (Trilha A)** Suba o TaskFlow com `--sname` e `--cookie`. No IEx do servidor, confirme
+o nome do nó com `node()` e o cookie com `Node.get_cookie()`. Anote os dois valores — são
+exatamente o que o Livebook pede.
+
+**2. 🟡 (Trilha B)** No `tarefas.csv` da lição, calcule **quantas tarefas estão concluídas**
+(coluna `concluida == true`) usando Explorer. Dica: filtre com `DF.filter/2` e use
+`DF.n_rows/1`.
+
+**3. 🟡 (Trilha B)** Converta a coluna `horas` num tensor Nx e calcule o **desvio em torno da
+média** (cada valor menos a média), tudo vetorizado, sem `Enum.map`.
+
+**4. 🔴 (Trilha C)** Liste **quais contextos** do seu TaskFlow iriam para a app de domínio
+(`apps/taskflow`) e **quais módulos** ficariam na app web (`apps/taskflow_web`). Para cada
+módulo web, aponte **qual função de contexto** ele chama — isso revela a fronteira real entre
+as duas apps.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** No IEx do TaskFlow (subido com, por exemplo,
+`iex --sname taskflow --cookie segredo-do-curso -S mix phx.server`):
+
+```elixir
+node()
+# => :taskflow@suamaquina
+
+Node.get_cookie()
+# => :"segredo-do-curso"
+```
+
+No Livebook, em **Runtime → Attached node**, use `taskflow@suamaquina` como *Name* e
+`segredo-do-curso` como *Cookie*. Se `node()` devolver `:nonode@nohost`, você esqueceu o
+`--sname`.
+
+**2.**
+
+```elixir
+require Explorer.DataFrame, as: DF
+
+df = DF.from_csv!("tarefas.csv")
+
+concluidas =
+  df
+  |> DF.filter(concluida == true)
+
+DF.n_rows(concluidas)
+# => 3
+```
+
+São 3 tarefas concluídas (`Escrever docs`, `Reuniao`, `Testes`).
+
+**3.**
+
+```elixir
+alias Explorer.Series
+
+t = Series.to_tensor(df["horas"])
+# => #Nx.Tensor<s64[5] [8, 2, 3, 1, 5]>
+
+# Subtrai a média de cada elemento — operação vetorizada do Nx
+Nx.subtract(t, Nx.mean(t))
+# => #Nx.Tensor<f32[5] [4.2, -1.8, -0.8, -2.8, 1.2]>
+```
+
+Repare que não há laço: o Nx aplica a subtração a todos os elementos de uma vez (broadcasting
+do escalar `Nx.mean(t)` sobre o tensor).
+
+**4.** Um corte plausível para o TaskFlow:
+
+```text
+apps/taskflow (domínio, sem web):
+  - TaskFlow.Repo
+  - TaskFlow.Projetos        (+ schema Projeto)
+  - TaskFlow.Tarefas         (+ schema Tarefa)
+  - TaskFlow.Contas          (+ schema Usuario)
+
+apps/taskflow_web (web, depende de :taskflow):
+  - TaskFlowWeb.Endpoint / Router
+  - TaskFlowWeb.ProjetoController   -> chama TaskFlow.Projetos.listar_projetos/0
+  - TaskFlowWeb.TarefaController    -> chama TaskFlow.Tarefas.criar_tarefa/1
+  - TaskFlowWeb.ProjetoLive         -> chama TaskFlow.Projetos.listar_projetos/0
+```
+
+A regra de ouro fica visível: **toda seta aponta de `taskflow_web` para `taskflow`** — a web
+depende do domínio, e o domínio não menciona a web. Se algum módulo de domínio precisasse
+chamar algo da web, isso seria um cheiro de fronteira mal desenhada.
+
+</details>
+
+## 📌 Resumo
+
+| Trilha | Ferramenta | O que você praticou | Roda com |
+|---|---|---|---|
+| **A** | Livebook + Kino | Conectar a um nó vivo, inspecionar e disparar o domínio do TaskFlow | `livebook server` + `iex --sname ... --cookie ...` |
+| **B** | Explorer + Nx | Ler CSV, filtrar, agrupar, estatísticas e tensores | `Mix.install` num notebook ou `.exs` |
+| **C** | Umbrella (Mix) | Separar domínio puro da camada web em apps OTP irmãs | `mix new ... --umbrella` |
+
+- Para conectar um notebook a um nó BEAM: o nó precisa de **`--sname`** (nome) e
+  **`--cookie`** (segredo), e o Livebook usa **"Attached node"** com esses dois valores.
+- **Explorer** dá DataFrames imutáveis; **Nx** dá tensores imutáveis — a mesma mentalidade
+  funcional do curso, aplicada a dados.
+- **Umbrella** agrupa várias apps OTP num repositório; a app web depende do domínio, nunca o
+  contrário. Bons contextos tornam a migração quase mecânica.
+
+## ➡️ Próximos passos
+
+E é isso. 🎉 Você foi de "nunca escrevi uma linha de Elixir" até **construir e operar** um
+sistema completo na BEAM — passando por funções puras, pattern matching, OTP, Ecto, Phoenix,
+LiveView, GraphQL, mensageria, observabilidade, deploy e, agora, o ecossistema ao redor. Esse
+é o fim da trilha planejada, mas é só o começo do que você pode construir.
+
+Guarde três hábitos do curso: **pense em transformações, não em mutações**; **deixe o
+processo morrer e o supervisor reerguer**; e **rode o código no IEx antes de acreditar nele**.
+Quando bater a dúvida, volte às lições — elas são sua referência.
+
+Obrigado por chegar até aqui, Carlos. Bons projetos na BEAM! 🚀
+
+👉 [Voltar ao início do curso](/docs/introducao)

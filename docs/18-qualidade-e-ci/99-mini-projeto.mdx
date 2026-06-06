@@ -1,0 +1,705 @@
+---
+sidebar_position: 4
+title: "Mini-projeto: pipeline de CI completo"
+description: "Adicione um portão de qualidade de ponta a ponta a um projeto real: Credo, format check, Dialyzer, testes com cobertura e um ci.yml do GitHub Actions rodando tudo, com badge no README."
+---
+
+# Mini-projeto: pipeline de CI completo
+
+Até aqui você montou o portão de qualidade peça por peça e viu como o GitHub Actions roda
+tudo na nuvem. Agora é hora de juntar tudo num **projeto de verdade** e deixá-lo blindado:
+um único comando local que valida formatação, estilo, tipos, testes e cobertura — e um
+pipeline de CI que repete exatamente isso a cada `push`, terminando com um **badge verde** no
+README. Vamos partir de um projeto que você já conhece (o cliente HTTP do módulo 17 ou o
+TaskFlow do projeto final) e, em poucos passos guiados, transformá-lo num repositório que
+**não aceita** código fora do padrão.
+
+## 🎯 O que você vai aprender
+
+- Como **adicionar** as dependências de qualidade (`credo`, `dialyxir`, `excoveralls`,
+  `sobelow`, `mix_audit`) a um projeto existente, no ambiente certo.
+- Como escrever um **`.credo.exs`** calibrado e um **`.formatter.exs`** que valem para o time
+  inteiro.
+- Como configurar **cobertura mínima** com `excoveralls` e fazer o build **falhar** se cair
+  abaixo do limite.
+- Como criar um **alias do Mix** (`mix ci`) que roda o portão inteiro — incluindo segurança
+  (`sobelow` + `deps.audit`) — com um comando só.
+- Como escrever o **`ci.yml`** do GitHub Actions com cache de deps e da PLT do Dialyzer (em
+  dois níveis) e um **Postgres** efêmero para os testes do TaskFlow.
+- Como adicionar um **badge** de status do CI ao README.
+
+## 📖 Passo 0 — O ponto de partida
+
+Você não precisa de um projeto novo: o objetivo é blindar algo que **já existe**. Pegue o
+cliente do módulo de [Integração, resiliência & cache](/docs/integracao-resiliencia-cache) —
+ou, se preferir, o **TaskFlow** do projeto final. O importante é ter um projeto Mix com pelo
+menos alguns módulos, `@spec` em algumas funções e uma suíte de testes que passa.
+
+Confirme que o básico está verde antes de começar — não dá para construir um portão sobre um
+projeto que já está quebrado:
+
+```bash
+# A partir da raiz do projeto:
+mix deps.get
+mix test
+```
+
+Se `mix test` já falha, **conserte isso primeiro**. O portão de qualidade pressupõe um chão
+firme.
+
+:::tip[Vindo de POO]
+No mundo Java/C#/JS, "adicionar CI a um projeto" costuma envolver montar um Maven/Gradle
+plugin de Jacoco, um Checkstyle, um SpotBugs, um `.editorconfig`, um Prettier, cada um com seu
+arquivo e sua versão — e rezar para que todos concordem. No Elixir o conjunto é **pequeno e
+convergente**: `mix format` (de fábrica), `credo`, `dialyxir` e `excoveralls`. São três
+dependências de dev e dois arquivos de config. A mentalidade é a mesma de sempre no
+ecossistema: menos "qual ferramenta", mais "configurar a ferramenta canônica e seguir". Aqui
+acrescentamos ainda `sobelow` e `mix_audit` para fechar a parte de **segurança** do portão.
+:::
+
+## 📖 Passo 1 — As dependências de qualidade
+
+Abra o `mix.exs` e adicione as três bibliotecas ao bloco `deps`. Repare em dois detalhes
+importantes: todas ficam **só** nos ambientes `:dev` e `:test` (não vão para produção), e o
+`runtime: false` diz ao Mix para **não iniciá-las** junto da aplicação — são ferramentas de
+linha de comando, não parte do app.
+
+```elixir
+defp deps do
+  [
+    # ... suas dependências existentes ...
+    {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+    {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+    {:excoveralls, "~> 0.18", only: :test},
+    # Segurança (o alias `mix ci` e o ci.yml vão executá-las):
+    {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false},
+    {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
+  ]
+end
+```
+
+:::note `:sobelow` é para apps Phoenix
+Se o seu alvo é o **TaskFlow** (Phoenix/Ecto), mantenha o `:sobelow`. Se você escolher um
+projeto **sem** web (uma lib pura), pode omitir o `:sobelow` e a etapa `sobelow` do `mix ci` —
+mas **mantenha** o `:mix_audit`, que vale para qualquer projeto.
+:::
+
+Ainda no `mix.exs`, ligue o `excoveralls` como a ferramenta de cobertura do projeto. No
+`project/0` basta o `test_coverage`:
+
+```elixir
+def project do
+  [
+    app: :meu_app,
+    version: "0.1.0",
+    elixir: "~> 1.19",
+    deps: deps(),
+    # Liga o excoveralls como motor de cobertura:
+    test_coverage: [tool: ExCoveralls]
+  ]
+end
+```
+
+Agora diga ao Mix que as tasks de cobertura devem rodar em `MIX_ENV=test`. No Elixir 1.19
+isso vai numa função `cli/0` (a antiga `preferred_cli_env` dentro de `project/0` foi
+descontinuada e emite aviso de depreciação):
+
+```elixir
+def cli do
+  [
+    preferred_envs: [
+      coveralls: :test,
+      "coveralls.html": :test,
+      "coveralls.json": :test
+    ]
+  ]
+end
+```
+
+Agora baixe as novas dependências:
+
+```bash
+mix deps.get
+```
+
+## 📖 Passo 2 — Formatação para o time inteiro
+
+A formatação é a etapa mais barata e a que mais economiza brigas. O `mix format` lê o
+`.formatter.exs` na raiz; se o seu projeto foi criado com `mix new`, o arquivo já existe.
+Garanta que ele cobre todos os diretórios de código e fixe a versão da linguagem:
+
+```elixir
+# .formatter.exs
+[
+  inputs: ["{mix,.formatter}.exs", "{config,lib,test}/**/*.{ex,exs}"]
+]
+```
+
+O segredo do portão é a flag `--check-formatted`: ela **não altera** nenhum arquivo, apenas
+verifica e **falha** (código de saída diferente de zero) se algo estiver fora do padrão. É
+exatamente isso que o CI vai rodar:
+
+```bash
+# Formata de fato (use na sua máquina):
+mix format
+
+# Só verifica, sem mexer em nada (é o que o CI roda):
+mix format --check-formatted
+```
+
+## 📖 Passo 3 — Credo calibrado (`.credo.exs`)
+
+O Credo é o linter. Ele já vem com regras sensatas, mas todo time gosta de calibrar uma ou
+outra. Gere o arquivo de configuração padrão e depois ajuste:
+
+```bash
+mix credo gen.config
+```
+
+Isso cria um `.credo.exs` grande e bem comentado. Abaixo está uma versão **enxuta e completa**
+que você pode usar diretamente — ela liga o modo estrito e mostra como ativar/ajustar checks:
+
+```elixir
+# .credo.exs
+%{
+  configs: [
+    %{
+      name: "default",
+      # Quais arquivos o Credo analisa (e quais ignora):
+      files: %{
+        included: ["lib/", "src/", "test/", "config/"],
+        excluded: [~r"/_build/", ~r"/deps/"]
+      },
+      # strict: true faz o Credo reportar também avisos de baixa prioridade.
+      # No CI, qualquer issue derruba o build (graças à flag --strict no passo 6).
+      strict: true,
+      checks: [
+        # Exige @moduledoc em módulos públicos — bom para libs, chato para apps.
+        # Desligue com `false` se preferir:
+        {Credo.Check.Readability.ModuleDoc, false},
+        # Reclama de linhas muito longas; 98 colunas é um teto confortável:
+        {Credo.Check.Readability.MaxLineLength, max_length: 98},
+        # Pega TODO/FIXME esquecidos (ficam como aviso, não erro):
+        {Credo.Check.Design.TagTODO, exit_status: 0}
+        # ...os demais checks padrão seguem ativos automaticamente.
+      ]
+    }
+  ]
+}
+```
+
+Rode o Credo e leia o que ele aponta:
+
+```bash
+mix credo --strict
+```
+
+A flag `--strict` faz o Credo retornar **status de erro** quando encontra qualquer issue — é o
+que transforma o linter num portão de verdade. Corrija o que ele apontar (ou ajuste o
+`.credo.exs` quando discordar, com critério).
+
+## 📖 Passo 4 — Dialyzer e a PLT
+
+O Dialyzer faz a análise estática de tipos a partir das suas `@spec`. A primeira execução é
+lenta porque ele constrói uma **PLT** (_Persistent Lookup Table_) — uma tabela com os tipos da
+sua aplicação e de todas as dependências. Depois disso, fica rápido. Configure no `mix.exs`
+onde a PLT mora e quais apps incluir, para o cache funcionar bem no CI:
+
+```elixir
+# Dentro de project/0, adicione:
+dialyzer: [
+  # Guardar a PLT em priv/plts (e NÃO em _build) deixa o cache do CI estável.
+  # Dois diretórios separados, para o cache de 2 níveis do ci.yml (Passo 7):
+  #   core  -> stdlib OTP/Elixir (muda só com a versão da BEAM)
+  #   local -> suas dependências (muda com o mix.lock)
+  plt_core_path: "priv/plts/core",
+  plt_local_path: "priv/plts/local",
+  # Inclua apps usados em tempo de execução que valem analisar:
+  plt_add_apps: [:ex_unit, :mix]
+]
+```
+
+Construa a PLT uma vez e rode a análise:
+
+```bash
+# Constrói a PLT (lento na 1ª vez, minutos):
+mix dialyzer --plt
+
+# Roda a análise de fato:
+mix dialyzer
+```
+
+:::note Por que cachear a PLT é tão importante
+Sem cache, **toda** execução do CI gastaria vários minutos só reconstruindo a PLT — antes
+mesmo de analisar uma linha do seu código. Por isso, no Passo 7, o `ci.yml` guarda
+`priv/plts` entre execuções em **dois caches separados**: o `core` (stdlib, com chave estável
+que muda só com a versão da BEAM) e o `local` (suas deps, com chave baseada no `mix.lock`).
+Assim, trocar uma dependência reconstrói só o PLT local — o core, mais pesado, continua vindo
+do cache. Com isso, o Dialyzer no CI passa de "minutos" para "segundos" na maioria dos pushes.
+:::
+
+## 📖 Passo 5 — Cobertura com piso mínimo
+
+Medir cobertura sem um **piso** é decoração: ninguém olha o número. O truque é fazer o build
+**falhar** quando a cobertura cai abaixo de um limite. O `excoveralls` lê um `coveralls.json`
+na raiz:
+
+```json
+{
+  "coverage_options": {
+    "minimum_coverage": 80
+  },
+  "skip_files": [
+    "test/",
+    "lib/meu_app_web/telemetry.ex"
+  ]
+}
+```
+
+A chave `minimum_coverage: 80` diz "se menos de 80% das linhas executáveis forem exercitadas
+pelos testes, retorne erro". O `skip_files` exclui da conta arquivos que não fazem sentido
+medir (os próprios testes, código gerado, boilerplate). Rode localmente:
+
+```bash
+# Cobertura no terminal, falha se ficar abaixo do mínimo:
+mix coveralls
+
+# Relatório HTML navegável em cover/excoveralls.html:
+mix coveralls.html
+```
+
+:::warning Escolha um piso honesto
+Não comece exigindo 100% — isso empurra o time a escrever testes-fantasma só para subir o
+número, e a cobertura vira teatro. Um piso entre **80% e 90%** costuma ser saudável: alto o
+bastante para pegar regressões, baixo o bastante para não punir código defensivo legítimo
+(cláusulas de erro raras, por exemplo). Suba o piso aos poucos, à medida que a suíte amadurece.
+:::
+
+## 📖 Passo 6 — Um comando para reger tudo: `mix ci`
+
+Rodar cinco comandos na ordem certa, toda vez, é convite ao esquecimento. Crie um **alias** do
+Mix que encadeia o portão inteiro. No `mix.exs`, dentro de `project/0`, adicione `aliases:
+aliases()` e defina a função:
+
+```elixir
+def project do
+  [
+    # ... resto da config ...
+    aliases: aliases()
+  ]
+end
+
+defp aliases do
+  [
+    # `mix ci` roda o portão inteiro, na ordem do mais barato ao mais caro.
+    # Se qualquer etapa falhar, a cadeia para ali (fail fast).
+    ci: [
+      "format --check-formatted",
+      "deps.unlock --check-unused",
+      "credo --strict",
+      "dialyzer",
+      "sobelow --exit low",
+      "deps.audit",
+      "coveralls"
+    ]
+  ]
+end
+```
+
+A partir de agora, um comando só roda o portão completo:
+
+```bash
+mix ci
+```
+
+Repare na ordem: `format` (instantâneo) primeiro, depois `deps.unlock --check-unused` (pega
+dependências órfãs no `mix.lock`), `credo`, `dialyzer`, as travas de **segurança** (`sobelow`
+por confiança e `deps.audit` para CVEs nas deps) e, por fim, `coveralls` (que roda a suíte e
+mede cobertura **com piso**). É a mesma sequência _fail fast_ que o CI vai executar — o que
+você roda local é **idêntico** ao que a nuvem roda, sem surpresas.
+
+:::tip[Vindo de POO]
+Esse `mix ci` é o equivalente ao seu `gradle check` ou ao alvo `verify` do Maven: um único
+ponto de entrada que agrega format, lint, tipos, testes e cobertura. A diferença é que aqui
+ele é só uma lista de strings num `aliases/0` — nada de XML, plugins ou ciclos de vida
+implícitos. O que você vê é o que roda, na ordem que você escreveu.
+:::
+
+## 📖 Passo 7 — O `ci.yml` do GitHub Actions
+
+Agora o pipeline na nuvem. Crie o arquivo `.github/workflows/ci.yml`. Ele faz o mesmo `mix ci`,
+mas com **cache** de dependências e da PLT para ser rápido. Como o alvo é um app **Phoenix/Ecto**
+(o TaskFlow), o workflow sobe um **Postgres** efêmero e cria/migra o banco antes de `mix ci`
+(que roda `coveralls`, ou seja, a suíte de testes). Cole o conteúdo abaixo, ajustando as versões
+de Elixir/OTP para casar com o seu projeto (Elixir 1.19 / OTP 28):
+
+```yaml
+name: CI
+
+# Roda a cada push na main e em todo pull request:
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Mesmo padrão da lição 3: mínimo necessário + escrita p/ as annotations do
+# `mix dialyzer --format github` (caso você troque o alias para usá-lo).
+permissions:
+  contents: read
+  checks: write
+  pull-requests: write
+
+# Cancela execuções antigas da mesma branch quando chega um push novo:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualidade:
+    name: Portão de qualidade
+    runs-on: ubuntu-latest
+
+    env:
+      MIX_ENV: test
+      # A app de teste lê DATABASE_URL em config/test.exs.
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/taskflow_test
+
+    # Postgres efêmero para os testes do TaskFlow (Phoenix/Ecto):
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: taskflow_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Instalar Erlang e Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.19"
+          otp-version: "28.0"
+
+      # Cache das dependências e do _build, com chave pelo mix.lock:
+      - name: Cache de deps e _build
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-mix-${{ hashFiles('**/mix.lock') }}
+          restore-keys: ${{ runner.os }}-mix-
+
+      # Cache do PLT core (stdlib): chave estável, sem o mix.lock.
+      - name: Cache do PLT core (OTP/Elixir)
+        uses: actions/cache@v4
+        with:
+          path: priv/plts/core
+          key: ${{ runner.os }}-plt-core
+
+      # Cache do PLT local (deps): chave pelo mix.lock.
+      - name: Cache do PLT local (deps)
+        uses: actions/cache@v4
+        with:
+          path: priv/plts/local
+          key: ${{ runner.os }}-plt-local-${{ hashFiles('**/mix.lock') }}
+          restore-keys: ${{ runner.os }}-plt-local-
+
+      - name: Baixar dependências
+        run: mix deps.get
+
+      - name: Compilar (avisos viram erros)
+        run: mix compile --warnings-as-errors
+
+      - name: Construir a PLT do Dialyzer
+        run: mix dialyzer --plt
+
+      # Cria e migra o banco de teste ANTES do `mix ci` (que roda coveralls).
+      - name: Preparar banco de teste
+        run: mix ecto.create && mix ecto.migrate
+
+      - name: Rodar o portão de qualidade
+        run: mix ci
+```
+
+:::tip A app precisa honrar a `DATABASE_URL`
+Para o Postgres do CI funcionar, o `config/test.exs` do TaskFlow precisa ler `DATABASE_URL` (com
+um _fallback_ local), exatamente como na lição [CI com GitHub Actions](./ci-github-actions). Sem
+isso, `mix ecto.create` no runner não encontra o banco do _service container_. Se o seu alvo é um
+projeto **sem** banco (uma lib pura), remova o bloco `services:`, o `DATABASE_URL` e o passo
+"Preparar banco de teste" — o `mix ci` roda igual.
+:::
+
+Faça o commit e o push (inclua o `config/test.exs` se você o ajustou e o `dependabot.yml`):
+
+```bash
+git add .github/workflows/ci.yml .github/dependabot.yml mix.exs \
+  .credo.exs .formatter.exs coveralls.json config/test.exs
+git commit -m "Adiciona portão de qualidade e CI"
+git push
+```
+
+Abra a aba **Actions** do repositório no GitHub e acompanhe o job rodar. A primeira execução é
+mais lenta (sem cache ainda); as seguintes voam.
+
+:::tip Ative o Dependabot enquanto está nisso
+Como o `mix deps.audit` só **avisa** sobre CVEs, vale deixar o **Dependabot** abrindo PRs de
+atualização automaticamente. Crie o `.github/dependabot.yml` (ecossistemas `mix` e
+`github-actions`) — o arquivo completo está na lição
+[CI com GitHub Actions](./ci-github-actions). Cada PR do Dependabot já dispara este `ci.yml`.
+:::
+
+:::note `--warnings-as-errors` é política do CI, não da sua máquina
+Repare no passo "Compilar": no CI usamos `mix compile --warnings-as-errors`, que transforma
+**qualquer** aviso do compilador em falha do build. Isso é ótimo para a nuvem — força o time a
+não acumular avisos — mas seria irritante no dia a dia, onde você quer iterar com avisos
+temporários. Por isso a regra (única em todo o módulo) é: a flag mora no **`ci.yml`**; o `mix ci`
+local **pode** espelhá-la (acrescentando `--warnings-as-errors` à etapa `coveralls` do alias) se
+o time quiser rigor máximo, mas por padrão não a usa. O CI é a fonte da verdade que ninguém pula.
+:::
+
+## 📖 Passo 8 — O badge no README
+
+Falta a cereja: o **badge** que mostra, na página do repositório, se o CI está verde. O GitHub
+gera um automaticamente para cada workflow. A URL segue este padrão (troque `USUARIO`, `REPO`
+e o nome do workflow, que aqui é `CI`):
+
+```markdown
+# Meu App
+
+![CI](https://github.com/USUARIO/REPO/actions/workflows/ci.yml/badge.svg)
+
+Descrição do projeto aqui...
+```
+
+Coloque essa linha no topo do `README.md`, logo abaixo do título. A imagem fica **verde**
+quando o último build da `main` passou e **vermelha** quando falhou — um sinal honesto e
+público da saúde do projeto. Commite e veja o badge aparecer:
+
+```bash
+git add README.md
+git commit -m "Adiciona badge de CI ao README"
+git push
+```
+
+## 🧪 Experimente no IEx
+
+O portão é tudo na linha de comando, mas você pode **inspecionar** as tasks que ele usa de
+dentro do IEx, para entender o que cada uma faz:
+
+```elixir
+# Liste todos os aliases do projeto e confira que `ci` existe:
+iex> Mix.Project.config()[:aliases][:ci]
+# => ["format --check-formatted", "deps.unlock --check-unused",
+#     "credo --strict", "dialyzer", "sobelow --exit low", "deps.audit",
+#     "coveralls"]
+
+# Confira a config de cobertura que você ligou:
+iex> Mix.Project.config()[:test_coverage]
+# => [tool: ExCoveralls]
+
+# Veja as dependências que viraram parte do projeto:
+iex> Mix.Project.config()[:deps] |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+# => [:credo, :dialyxir, :excoveralls, :mix_audit, :sobelow, ...]
+```
+
+E, no terminal, force cada etapa a falhar de propósito para ver o portão funcionando:
+
+```bash
+# Estrague a formatação de um arquivo de propósito e rode:
+mix format --check-formatted
+# => ** (Mix) mix format failed due to --check-formatted.
+#    The following files are not formatted: ...
+
+# O comando inteiro, do jeito que o CI roda:
+mix ci
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **PLT não cacheada (CI lento eterno).** Se você esquecer os passos de cache da PLT, todo build
+  reconstrói a tabela do zero e gasta minutos. Sintoma: o passo "Construir a PLT" demora o
+  mesmo tempo em **toda** execução. Confira que os `path:` dos caches (`priv/plts/core` e
+  `priv/plts/local`) batem **exatamente** com `plt_core_path`/`plt_local_path` do `mix.exs`.
+- **`coveralls` rodando no ambiente errado.** Sem o `preferred_envs: [coveralls: :test]` na
+  função `cli/0`, a task tenta rodar em `:dev` e você vê
+  `** (Mix) "mix coveralls" can only be run inside MIX_ENV=test`. A correção é a config do
+  Passo 1 — ou rodar com `MIX_ENV=test mix coveralls`.
+- **Dialyzer reclamando da própria ausência de specs.** A mensagem
+  `Function ... has no local return` quase nunca é "sem spec": geralmente é uma função que o
+  Dialyzer provou que **nunca retorna normalmente** (um `case` sem ramo que casa, um
+  `raise` sempre). Leia o aviso como "há um caminho impossível aqui", não como "faltou
+  `@spec`".
+- **Esquecer `runtime: false` no Credo/Dialyxir.** Sem isso, o Mix tenta **iniciar** essas
+  apps junto da sua, o que não faz sentido (são ferramentas de CLI). Pode gerar avisos
+  estranhos no boot. Sempre `only: [:dev, :test], runtime: false` para elas.
+- **Badge sempre cinza/`no status`.** Se o badge não fica verde nem vermelho, quase sempre o
+  nome do workflow na URL não bate com o `name:` do `ci.yml`, ou o workflow ainda não rodou na
+  `main`. A URL usa o **nome do arquivo** (`ci.yml`), não o `name:` interno.
+:::
+
+## ✏️ Exercícios
+
+Use o seu projeto (cliente do módulo 17 ou TaskFlow) para cada exercício.
+
+**1. 🟢** Adicione as dependências de qualidade ao `mix.exs` (comece por `credo`, `dialyxir` e
+`excoveralls`; depois acrescente `sobelow` e `mix_audit`), rode `mix deps.get` e crie o alias
+`mix ci` com apenas duas etapas por enquanto: `format --check-formatted` e `credo --strict`.
+Rode `mix ci` e corrija o que ele apontar.
+
+**2. 🟡** Configure o `excoveralls` com `minimum_coverage: 75` no `coveralls.json`. Rode
+`mix coveralls` e anote a cobertura atual. Em seguida, **suba** o piso para um valor 5 pontos
+acima da cobertura atual e rode de novo — confirme que o comando agora **falha**. Depois,
+escreva um teste novo que cubra alguma função ainda não testada e veja a cobertura subir.
+
+**3. 🟡** Estrague de propósito a formatação de um arquivo (apague uma linha em branco, por
+exemplo) e rode `mix format --check-formatted`. Leia a mensagem de erro com atenção: qual
+arquivo ela aponta? Depois rode `mix format` (sem a flag) e confirme que ele conserta.
+
+**4. 🔴** Escreva o `.github/workflows/ci.yml` completo (com cache de deps e da PLT) e faça o
+push numa branch nova. Abra um _pull request_ contra a `main` e confirme que o CI roda no PR.
+Por fim, em **Settings → Branches**, adicione uma regra de proteção que **exija** o job de CI
+passar antes de permitir o merge. Descreva o que acontece quando você tenta mergear um PR com
+o CI vermelho.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** No `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+    {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+    {:excoveralls, "~> 0.18", only: :test}
+  ]
+end
+
+defp aliases do
+  [
+    ci: ["format --check-formatted", "credo --strict"]
+  ]
+end
+```
+
+Não esqueça de ligar `aliases: aliases()` em `project/0`. Depois:
+
+```bash
+mix deps.get
+mix ci
+```
+
+Se `mix ci` falhar na formatação, rode `mix format` e tente de novo. Se o Credo reclamar,
+leia cada issue: ou corrija o código, ou (com critério) ajuste o check no `.credo.exs`.
+
+**2.** No `coveralls.json`:
+
+```json
+{
+  "coverage_options": {
+    "minimum_coverage": 75
+  }
+}
+```
+
+```bash
+mix coveralls
+# Anote a porcentagem, por exemplo 82.4%.
+```
+
+Agora suba o piso para acima da cobertura atual (por exemplo, 88) e rode de novo:
+
+```json
+{ "coverage_options": { "minimum_coverage": 88 } }
+```
+
+```bash
+mix coveralls
+# => FAILED: Expected minimum coverage of 88%, got 82.4%
+#    (status de saída diferente de zero — o build falharia no CI)
+```
+
+Escreva um teste para uma função descoberta e veja a porcentagem subir. Quando ela cruzar o
+piso, o comando volta a passar — essa é exatamente a dinâmica que protege a `main`.
+
+**3.**
+
+```bash
+# Estrague um arquivo (apague uma linha em branco), depois:
+mix format --check-formatted
+# => ** (Mix) mix format failed due to --check-formatted.
+#    The following files are not formatted:
+#      * lib/meu_app/algum_modulo.ex
+
+# Conserta de fato:
+mix format
+mix format --check-formatted   # => agora passa, sem saída
+```
+
+A mensagem lista, em `The following files are not formatted`, **exatamente** os arquivos fora
+do padrão — é por isso que o CI roda com `--check-formatted` em vez de `mix format`: ele
+**acusa** o problema sem mascará-lo reformatando silenciosamente.
+
+**4.** O `ci.yml` é o do Passo 7. Depois de criar a branch e abrir o PR:
+
+```bash
+git checkout -b adiciona-ci
+git add .github/workflows/ci.yml
+git commit -m "Adiciona CI"
+git push -u origin adiciona-ci
+# Abra o PR pela interface do GitHub ou com `gh pr create`.
+```
+
+Na proteção de branch (**Settings → Branches → Add rule** na `main`), marque **Require status
+checks to pass before merging** e selecione o job `Portão de qualidade`. A partir daí, um PR
+com o CI **vermelho** mostra o botão de merge **bloqueado** ("Required statuses must pass"):
+o GitHub simplesmente não deixa mergear até o pipeline ficar verde. É assim que o portão deixa
+de ser opcional e vira uma garantia do repositório, não da boa vontade de quem revisa.
+
+</details>
+
+## 📌 Resumo
+
+| Peça | Arquivo / comando | Para quê |
+|---|---|---|
+| Deps de qualidade | `mix.exs` (`credo`, `dialyxir`, `excoveralls`, `sobelow`, `mix_audit`) | Linter, tipos, cobertura, segurança |
+| Formatação | `.formatter.exs` + `mix format --check-formatted` | Estilo canônico, sem brigas |
+| Lint | `.credo.exs` + `mix credo --strict` | Pegar cheiros de código |
+| Tipos | `mix.exs` (`dialyzer:`) + `mix dialyzer` | Análise estática via `@spec` |
+| Segurança | `mix sobelow --exit low` + `mix deps.audit` | Vulnerabilidades no código e nas deps |
+| Cobertura | `coveralls.json` (`minimum_coverage`) + `mix coveralls` | Piso de testes que **falha** o build |
+| Comando único | alias `ci:` no `mix.exs` → `mix ci` | Roda o portão inteiro, _fail fast_ |
+| CI na nuvem | `.github/workflows/ci.yml` (com Postgres) | Repete `mix ci` a cada push/PR, com cache |
+| Badge | `README.md` (`badge.svg` do workflow) | Saúde do projeto, pública e honesta |
+
+- O segredo é a **paridade**: o que `mix ci` roda local (incluindo Sobelow, `deps.audit` e
+  `coveralls`) é **idêntico** ao que o `ci.yml` roda na nuvem. Sem surpresas entre "passou na
+  minha máquina" e o pipeline.
+- Como o TaskFlow usa **Ecto/Postgres**, o `ci.yml` sobe um **service container** de Postgres e
+  roda `mix ecto.create/migrate` antes dos testes — senão `mix ci` quebraria por falta de banco.
+- **Cachear** deps e a PLT do Dialyzer (em **dois níveis**: core + local) é o que mantém o CI
+  rápido — sem isso, cada build desperdiça minutos.
+- Uma **regra de proteção de branch** transforma o portão de "recomendação" em "garantia": a
+  `main` só aceita código que passou por tudo.
+
+## ➡️ Próximos passos
+
+Seu projeto agora tem um portão de qualidade automatizado e um CI verde protegendo a `main` —
+a base está blindada. O próximo passo é olhar para o que acontece **quando o código já está
+correto, mas precisa ser rápido e suportar carga real**: medir gargalos, otimizar pontos
+quentes, ajustar a BEAM e preparar a aplicação para rodar em produção sob pressão.
+
+👉 [Performance & produção](/docs/performance-e-producao)

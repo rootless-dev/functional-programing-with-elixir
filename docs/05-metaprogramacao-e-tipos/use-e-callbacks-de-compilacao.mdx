@@ -1,0 +1,640 @@
+---
+sidebar_position: 4
+title: "use e callbacks de compilação"
+description: "Como use M é açúcar para require + __using__/1, e como gerar código no fim da compilação com @before_compile e @after_compile."
+---
+
+# `use` e callbacks de compilação
+
+Você já escreveu `use GenServer`, `use ExUnit.Case` ou `use Ecto.Schema` sem pensar muito no
+que acontece ali. Parecia mágica: depois daquela linha, seu módulo "ganhava" funções e
+comportamentos que você nunca digitou. Agora que você entende **macros** e **AST**, está na
+hora de abrir a caixa-preta. Spoiler: não há mágica nenhuma — `use M` é apenas uma macro que
+**injeta código** no seu módulo em tempo de compilação. E você pode escrever a sua própria.
+
+## 🎯 O que você vai aprender
+
+- Que `use M, opts` é **açúcar** para `require M; M.__using__(opts)`.
+- Que `__using__/1` é uma **macro** que normalmente devolve um `quote` com código a injetar.
+- Como escrever o seu próprio `__using__/1` para criar uma abstração reutilizável.
+- Atributos de módulo **acumuladores** (`Module.register_attribute` com `accumulate: true`).
+- Os callbacks de compilação `@before_compile` e `@after_compile` para gerar/inspecionar
+  funções no fim da compilação.
+- A diferença entre `__CALLER__` (ambiente de quem chamou) e `__ENV__` (ambiente da macro).
+- Conceitualmente, o que `use GenServer`, `use Ecto.Schema` e `use Phoenix.Controller` injetam.
+
+## 📖 O que `use` realmente faz
+
+Comece pela definição mais importante da lição. Quando você escreve:
+
+```elixir
+defmodule MeuModulo do
+  use MinhaBiblioteca, alguma: :opcao
+end
+```
+
+o compilador traduz aquela linha para **exatamente** isto:
+
+```elixir
+defmodule MeuModulo do
+  require MinhaBiblioteca
+  MinhaBiblioteca.__using__(alguma: :opcao)
+end
+```
+
+Ou seja: `use` faz duas coisas. Primeiro garante que o módulo esteja `require`-d (necessário
+para chamar macros dele). Depois **chama a macro `__using__/1`** desse módulo, passando as
+opções como um único argumento (uma keyword list, ou `[]` se você não passou nada).
+
+E por que `__using__` precisa ser uma macro? Porque o que ela devolve é **código** (uma AST,
+via `quote`) que será **injetado** no corpo do módulo que chamou `use`. Não é uma chamada de
+função em tempo de execução — é uma expansão em tempo de compilação. O retorno da macro toma
+o lugar daquela linha.
+
+:::note O nome é uma convenção, não uma regra
+`__using__` segue o padrão de nomes "duplo underscore" do Elixir (como `__MODULE__`,
+`__struct__`, `__info__`). O compilador procura **literalmente** por uma macro chamada
+`__using__/1` quando você escreve `use`. Se ela não existir, você recebe um erro de função
+indefinida na compilação.
+:::
+
+## 📖 Escrevendo o seu primeiro `__using__/1`
+
+Vamos criar uma pequena biblioteca `Cumprimentavel` que injeta uma função `cumprimentar/0`
+em qualquer módulo que fizer `use Cumprimentavel`. A peça central é o `quote`: tudo que está
+dentro dele é o código que será **colado** no módulo do usuário.
+
+```elixir
+defmodule Cumprimentavel do
+  # __using__ é uma MACRO. O `opts` recebe a keyword list passada no `use`.
+  defmacro __using__(_opts) do
+    quote do
+      # Este código será INJETADO no módulo que chamou `use Cumprimentavel`.
+      def cumprimentar do
+        "Olá! Eu sou o módulo #{inspect(__MODULE__)}."
+      end
+    end
+  end
+end
+```
+
+Repare no `__MODULE__` dentro do `quote`. Ele **não** se refere a `Cumprimentavel`. Como o
+código é injetado no módulo do usuário, `__MODULE__` será resolvido lá — ele aponta para o
+módulo onde o código termina morando. Isso é fundamental: o `quote` é avaliado no **contexto
+de quem usa**, não no contexto de quem definiu a macro.
+
+Agora um módulo qualquer pode "ganhar" essa função:
+
+```elixir
+defmodule Recepcao do
+  use Cumprimentavel
+end
+
+defmodule Cozinha do
+  use Cumprimentavel
+end
+
+Recepcao.cumprimentar()
+# => "Olá! Eu sou o módulo Recepcao."
+
+Cozinha.cumprimentar()
+# => "Olá! Eu sou o módulo Cozinha."
+```
+
+Mesma macro, dois módulos diferentes, e cada um relata o **seu próprio** nome. A função
+`cumprimentar/0` foi gerada nos dois — você escreveu a definição **uma vez** e ela foi
+injetada onde quer que `use Cumprimentavel` apareça.
+
+:::tip[Vindo de POO]
+Isto **parece** herança ou mixin (`class Recepcao extends Base` em Java, ou um mixin de
+Ruby/Python), mas a mecânica é fundamentalmente diferente. Não há **despacho dinâmico** em
+tempo de execução, nem uma cadeia de "classe pai" consultada quando você chama o método. O
+que `use` faz é **copiar e colar código** (via AST) dentro do seu módulo no momento da
+compilação. Depois disso, `cumprimentar/0` é uma função tão sua quanto qualquer outra que
+você tivesse digitado à mão — não há "superclasse" em lugar nenhum. Pense em `use` como um
+gerador de código, não como uma relação de herança. Por isso, em Elixir não existe `super`
+nem `instanceof`: não há hierarquia para consultar.
+:::
+
+## 📖 Usando as opções (`opts`)
+
+O `opts` que `__using__/1` recebe é o que torna a abstração configurável. Como `__using__` é
+uma macro, você pode **decidir qual código gerar** com base nessas opções. Vamos parametrizar
+o nosso cumprimento:
+
+```elixir
+defmodule Cumprimentavel do
+  defmacro __using__(opts) do
+    # `opts` é uma keyword list. Lemos um valor com default.
+    saudacao = Keyword.get(opts, :saudacao, "Olá")
+
+    quote do
+      # `unquote` injeta o VALOR de `saudacao` no código gerado.
+      def cumprimentar do
+        "#{unquote(saudacao)}! Eu sou o módulo #{inspect(__MODULE__)}."
+      end
+    end
+  end
+end
+
+defmodule Bar do
+  use Cumprimentavel, saudacao: "E aí"
+end
+
+Bar.cumprimentar()
+# => "E aí! Eu sou o módulo Bar."
+```
+
+A diferença sutil mas crucial: `saudacao` é uma variável que existe em **tempo de
+compilação** (dentro da macro). Para que o valor dela apareça no código injetado, usamos
+`unquote(saudacao)`. Sem o `unquote`, o `quote` injetaria a variável literalmente, e ela não
+existiria no módulo do usuário.
+
+## 📖 Atributos acumuladores: coletando dados na compilação
+
+Bibliotecas como Ecto e Phoenix precisam **acumular** declarações ao longo do módulo: cada
+`field` de um schema, cada `route` de um router. O mecanismo por trás disso são os **atributos
+de módulo acumuladores**.
+
+Normalmente, redefinir um atributo de módulo **sobrescreve** o valor anterior:
+
+```elixir
+defmodule Normal do
+  @cor :azul
+  @cor :verde
+  def cor, do: @cor
+end
+
+Normal.cor()
+# => :verde   (só o último valor sobrevive)
+```
+
+Mas se você registrar o atributo como acumulador, cada `@atributo valor` **adiciona** à lista
+em vez de sobrescrever:
+
+```elixir
+defmodule Acumulador do
+  # Registra @evento como acumulador. Precisa vir ANTES dos usos.
+  Module.register_attribute(__MODULE__, :evento, accumulate: true)
+
+  @evento :criado
+  @evento :atualizado
+  @evento :removido
+
+  # Ao LER, recebemos a lista — na ordem inversa de inserção.
+  def eventos, do: @evento
+end
+
+Acumulador.eventos()
+# => [:removido, :atualizado, :criado]
+```
+
+Isso é o coração de muitas DSLs: você expõe uma macro (digamos, `field`) que, a cada chamada,
+faz `@campos {nome, tipo}` num atributo acumulador. No fim, outra peça lê `@campos` e gera o
+struct, as funções de validação, etc. Repare que a lista vem em ordem **inversa** — por isso
+bibliotecas costumam fazer `Enum.reverse/1` antes de gerar o código final.
+
+## 📖 `@before_compile`: gerando código no fim da compilação
+
+Há um problema com o atributo acumulador: no momento em que o módulo está sendo compilado
+linha a linha, o atributo **ainda não terminou de acumular**. Se você tentar gerar funções no
+meio do módulo, vai pegar uma lista incompleta. A solução é o callback **`@before_compile`**:
+ele permite injetar código **depois** que o corpo inteiro do módulo já foi processado, mas
+**antes** de a compilação terminar.
+
+Você registra um hook `@before_compile NomeDoModulo` (ou `{Modulo, :nome_da_macro}`), e o
+Elixir chama uma macro `__before_compile__/1` daquele módulo passando o _environment_. O que
+ela devolver é injetado ao final do módulo. Veja uma mini-DSL completa:
+
+```elixir
+defmodule MiniSchema do
+  defmacro __using__(_opts) do
+    quote do
+      # Atributo acumulador para coletar os campos declarados.
+      Module.register_attribute(__MODULE__, :campos, accumulate: true)
+
+      # Importa a macro `campo/1` para o módulo do usuário poder chamá-la.
+      import MiniSchema, only: [campo: 1]
+
+      # Agenda a geração final para o fim da compilação.
+      @before_compile MiniSchema
+    end
+  end
+
+  # Cada chamada de `campo/1` empilha o nome no atributo acumulador.
+  defmacro campo(nome) do
+    quote do
+      @campos unquote(nome)
+    end
+  end
+
+  # Roda DEPOIS que o corpo do módulo terminou — aqui @campos está completo.
+  defmacro __before_compile__(env) do
+    # Lê o atributo acumulado no módulo que está compilando.
+    campos = Module.get_attribute(env.module, :campos) |> Enum.reverse()
+
+    quote do
+      # Gera uma função que devolve a lista de campos declarados.
+      def __campos__, do: unquote(campos)
+    end
+  end
+end
+```
+
+Agora um módulo de usuário fica declarativo, no melhor estilo "DSL":
+
+```elixir
+defmodule Usuario do
+  use MiniSchema
+
+  campo :nome
+  campo :email
+  campo :idade
+end
+
+Usuario.__campos__()
+# => [:nome, :email, :idade]
+```
+
+Você escreveu três linhas declarativas (`campo :nome` ...) e a biblioteca gerou a função
+`__campos__/0` com a lista na ordem correta. Esse é, em miniatura, o mesmo mecanismo que
+`use Ecto.Schema` usa para transformar `field :email, :string` em todo o maquinário de um
+schema.
+
+## 📖 `@after_compile`: inspecionando o módulo já pronto
+
+Enquanto `@before_compile` **injeta** código, `@after_compile` é chamado **depois** que o
+módulo já foi compilado e carregado — útil para **validar** ou **inspecionar**, não para
+gerar funções (já é tarde para isso). O callback recebe o _environment_ e o _bytecode_:
+
+```elixir
+defmodule ValidaModulo do
+  defmacro __using__(_opts) do
+    quote do
+      @after_compile ValidaModulo
+    end
+  end
+
+  # Note: é uma FUNÇÃO comum (não macro). Roda após o módulo estar pronto.
+  def __after_compile__(env, _bytecode) do
+    unless function_exported?(env.module, :run, 0) do
+      IO.warn("#{inspect(env.module)} deveria definir run/0")
+    end
+  end
+end
+
+defmodule Tarefa do
+  use ValidaModulo
+  # esqueci de definir run/0...
+end
+# => warning: Tarefa deveria definir run/0
+```
+
+Use `@after_compile` para **checagens de sanidade** ("o usuário implementou o que prometi
+exigir?"). Como o módulo já está carregado, você pode até chamar funções dele ali.
+
+:::note `__before_compile__` é macro, `__after_compile__` é função
+Faz sentido: `__before_compile__` precisa **injetar AST** (logo, macro), enquanto
+`__after_compile__` só **observa** o resultado (logo, uma função comum). Trocar um pelo outro
+é um erro comum de quem está aprendendo.
+:::
+
+## 📖 `__CALLER__` vs `__ENV__`: dois "ambientes" numa macro
+
+Tanto `__before_compile__` quanto `__after_compile__` recebem um `env` — um `Macro.Env`, a
+"fotografia" do contexto de compilação (módulo atual, linha, imports, aliases…). Dentro de uma
+macro qualquer você tem **dois** acessos a esse tipo de informação, e confundi-los gera bugs
+sutis:
+
+- `__ENV__` — o ambiente **onde a macro está sendo definida/expandida** (o módulo da **macro**).
+- `__CALLER__` — o ambiente **de quem chamou** a macro (o módulo do **usuário**). Só existe
+  dentro de uma macro.
+
+```elixir
+defmodule Diagnostico do
+  defmacro quem_sou do
+    quote do
+      # __MODULE__ aqui dentro do quote resolve no módulo do CHAMADOR.
+      {__MODULE__, unquote(__CALLER__.module), unquote(__CALLER__.line)}
+    end
+  end
+end
+```
+
+A regra prática: quando a macro precisa saber **quem a chamou** — o módulo do usuário, a linha
+da chamada, os aliases disponíveis lá — use `__CALLER__`. É assim que `Logger.info` captura a
+linha e o módulo do **seu** código (e não do módulo `Logger`). Para inspecionar o próprio
+contexto da macro, use `__ENV__`. (Os callbacks `__before_compile__`/`__after_compile__` já
+recebem o `env` do **usuário** pronto no argumento, então ali você não precisa de `__CALLER__`.)
+
+## 📖 A realidade: o que `use X` injeta de verdade
+
+Agora você consegue ler a documentação da OTP e do Phoenix com outros olhos. Conceitualmente:
+
+- **`use GenServer`** — seu `__using__/1` faz `@behaviour GenServer` (adota o contrato) e
+  **injeta implementações padrão** de `init/1`, `handle_call/3`, etc. (todas marcadas
+  `defoverridable`, para você sobrescrever as que quiser). É por isso que um GenServer
+  "funciona" mesmo se você só implementar `handle_call/3`: o resto veio injetado.
+
+- **`use Ecto.Schema`** — injeta a macro `schema/2` e os atributos acumuladores que coletam
+  cada `field`, `belongs_to`, etc. No `@before_compile`, lê tudo isso e gera o `defstruct`, a
+  função `__schema__/1` (introspecção) e o changeset base. Aquele bloco `schema "users" do
+  ... end` é puro acúmulo de atributos seguido de geração no fim.
+
+- **`use Phoenix.Controller`** — injeta `import`s e `alias`es de conveniência (para você ter
+  `render/2`, `json/2`, `conn` etc. à mão) e configura o módulo como um controller Phoenix,
+  ligando-o ao maquinário de plugs e views.
+
+Em todos os casos, a fórmula é a mesma: `require M; M.__using__(opts)` → uma macro devolve um
+`quote` → o código é injetado no seu módulo. Nada além disso.
+
+## 🧪 Experimente no IEx
+
+Salve os módulos abaixo num arquivo `mini_schema.exs` e carregue com `iex mini_schema.exs`:
+
+```elixir
+defmodule MiniSchema do
+  defmacro __using__(_opts) do
+    quote do
+      Module.register_attribute(__MODULE__, :campos, accumulate: true)
+      import MiniSchema, only: [campo: 1]
+      @before_compile MiniSchema
+    end
+  end
+
+  defmacro campo(nome) do
+    quote do
+      @campos unquote(nome)
+    end
+  end
+
+  defmacro __before_compile__(env) do
+    campos = Module.get_attribute(env.module, :campos) |> Enum.reverse()
+
+    quote do
+      def __campos__, do: unquote(campos)
+    end
+  end
+end
+
+defmodule Produto do
+  use MiniSchema
+  campo :nome
+  campo :preco
+end
+```
+
+Agora explore no prompt:
+
+```elixir
+# 1. A função gerada pelo @before_compile devolve os campos na ordem certa
+iex> Produto.__campos__()
+[:nome, :preco]
+
+# 2. Veja a expansão de `use MiniSchema` (o que realmente é injetado)
+iex> quote do: use MiniSchema
+{:use, [...], [{:__aliases__, [...], [:MiniSchema]}]}
+
+# 3. Confirme: `use` vira `require` + chamada de __using__
+iex> Macro.expand(quote(do: use MiniSchema), __ENV__)
+# => mostra a AST com require MiniSchema e MiniSchema.__using__([])
+
+# 4. Atributo acumulador em ação, isoladamente
+iex> defmodule Cores do
+...>   Module.register_attribute(__MODULE__, :cor, accumulate: true)
+...>   @cor :azul
+...>   @cor :verde
+...>   def cores, do: @cor
+...> end
+iex> Cores.cores()
+[:verde, :azul]
+```
+
+O passo 3 é o mais revelador: `Macro.expand/2` mostra `use` se desdobrando em `require` mais a
+chamada de `__using__`. É a prova de que `use` não tem nada de mágico — é uma expansão de macro.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Pôr lógica pesada ou efeitos colaterais dentro do `quote` do `__using__`.** Lembre-se: o
+  código do `quote` roda no módulo do usuário, e a macro roda **em toda compilação**. Se você
+  fizer `IO.puts`, abrir um arquivo ou uma conexão dentro do `quote`, isso vira código que
+  executa quando o módulo do usuário **inicia** (ou na compilação). Mantenha `__using__`
+  enxuto: o ideal é só `use`/`import`/`@behaviour` e definições de função.
+
+- **Esquecer o `defmacro` (escrever `def __using__`).** Se você definir `def __using__`, ela é
+  uma **função** comum, não uma macro. No Elixir 1.19, `use` ainda chama `__using__/1` em tempo de
+  compilação, mas como ela é função o `quote` que você devolve é tratado como um **valor de
+  retorno qualquer** — não como código a injetar. O sintoma típico **não é um erro chamativo**:
+  o módulo compila normalmente e as funções que você esperava ver injetadas **simplesmente não
+  aparecem** (`function_exported?/3` devolve `false`). `__using__` **tem** que ser `defmacro`.
+
+- **Importar demais e poluir o módulo do usuário.** Um `import MinhaLib` sem `only:` joga
+  **todas** as funções da sua biblioteca no namespace do usuário. Isso causa conflitos de nome
+  e o aviso
+  `warning: function foo/1 imported from both MinhaLib and ... ; call is ambiguous`.
+  Prefira sempre `import MinhaLib, only: [campo: 1]` — injete só o necessário.
+
+- **Confundir `@before_compile` com `@after_compile`.** Se você tentar `def nova_funcao` dentro
+  de `__after_compile__`, nada acontece: o módulo já está compilado. Geração de função é sempre
+  `@before_compile` (que é macro). `@after_compile` é só para inspeção/validação.
+
+- **Ler o atributo acumulador cedo demais.** Se você ler `@campos` no meio do módulo (e não no
+  `@before_compile`), pega uma lista **incompleta**, porque as próximas chamadas de `campo`
+  ainda nem rodaram. Sempre colete no `@before_compile`.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução.
+
+**1. 🟢** Crie um módulo `Identificavel` cujo `__using__/1` injete uma função `id/0` que
+devolva o nome do módulo do usuário como string (dica: `inspect(__MODULE__)` dentro do
+`quote`). Teste com dois módulos diferentes e confirme que cada um relata o próprio nome.
+
+**2. 🟡** Estenda `Cumprimentavel` para aceitar a opção `:idioma` (`:pt` ou `:en`). Quando
+`:en`, `cumprimentar/0` deve devolver `"Hello! ..."`; quando `:pt` (default), `"Olá! ..."`.
+Decida o texto **na macro**, com base em `opts`, e injete o resultado com `unquote`.
+
+**3. 🟡** Construa uma mini-DSL `Roteador` com uma macro `rota(caminho)` que acumule cada
+caminho num atributo acumulador, e um `@before_compile` que gere a função `rotas/0`
+devolvendo a lista de rotas **na ordem em que foram declaradas**.
+
+**4. 🔴** Crie um `ContratoRun` que, via `use`, faça duas coisas: (a) registre um
+`@after_compile` que **avise** se o módulo do usuário **não** definir `run/0`; e (b) injete,
+via `__using__`, uma função `descricao/0` que devolva `"Tarefa: <NomeDoModulo>"`. Teste com um
+módulo que **tem** `run/0` (sem aviso) e outro que **não tem** (com aviso).
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Identificavel do
+  defmacro __using__(_opts) do
+    quote do
+      def id, do: inspect(__MODULE__)
+    end
+  end
+end
+
+defmodule Pedido do
+  use Identificavel
+end
+
+defmodule Cliente do
+  use Identificavel
+end
+
+Pedido.id()  # => "Pedido"
+Cliente.id() # => "Cliente"
+```
+
+`__MODULE__` dentro do `quote` é resolvido no módulo que faz `use`, por isso cada um relata o
+próprio nome.
+
+**2.**
+
+```elixir
+defmodule Cumprimentavel do
+  defmacro __using__(opts) do
+    idioma = Keyword.get(opts, :idioma, :pt)
+
+    # Decidimos o texto EM TEMPO DE COMPILAÇÃO, dentro da macro.
+    saudacao =
+      case idioma do
+        :en -> "Hello"
+        _ -> "Olá"
+      end
+
+    quote do
+      def cumprimentar do
+        "#{unquote(saudacao)}! Eu sou o módulo #{inspect(__MODULE__)}."
+      end
+    end
+  end
+end
+
+defmodule Ingles do
+  use Cumprimentavel, idioma: :en
+end
+
+defmodule Portugues do
+  use Cumprimentavel
+end
+
+Ingles.cumprimentar()    # => "Hello! Eu sou o módulo Ingles."
+Portugues.cumprimentar() # => "Olá! Eu sou o módulo Portugues."
+```
+
+**3.**
+
+```elixir
+defmodule Roteador do
+  defmacro __using__(_opts) do
+    quote do
+      Module.register_attribute(__MODULE__, :rotas, accumulate: true)
+      import Roteador, only: [rota: 1]
+      @before_compile Roteador
+    end
+  end
+
+  defmacro rota(caminho) do
+    quote do
+      @rotas unquote(caminho)
+    end
+  end
+
+  defmacro __before_compile__(env) do
+    # reverse para devolver na ordem de declaração
+    rotas = Module.get_attribute(env.module, :rotas) |> Enum.reverse()
+
+    quote do
+      def rotas, do: unquote(rotas)
+    end
+  end
+end
+
+defmodule MeuApp do
+  use Roteador
+
+  rota "/home"
+  rota "/sobre"
+  rota "/contato"
+end
+
+MeuApp.rotas()
+# => ["/home", "/sobre", "/contato"]
+```
+
+**4.**
+
+```elixir
+defmodule ContratoRun do
+  defmacro __using__(_opts) do
+    quote do
+      @after_compile ContratoRun
+
+      def descricao, do: "Tarefa: #{inspect(__MODULE__)}"
+    end
+  end
+
+  # função comum: só inspeciona o módulo já compilado
+  def __after_compile__(env, _bytecode) do
+    unless function_exported?(env.module, :run, 0) do
+      IO.warn("#{inspect(env.module)} deveria definir run/0")
+    end
+  end
+end
+
+defmodule TarefaOk do
+  use ContratoRun
+  def run, do: :feito
+end
+# (sem aviso)
+
+defmodule TarefaQuebrada do
+  use ContratoRun
+  # faltou run/0
+end
+# => warning: TarefaQuebrada deveria definir run/0
+
+TarefaOk.descricao()       # => "Tarefa: TarefaOk"
+TarefaQuebrada.descricao() # => "Tarefa: TarefaQuebrada"
+```
+
+Note a divisão de papéis: o `descricao/0` é **injetado** via `__using__` (precisa virar código
+no módulo), enquanto a validação fica no `__after_compile__`, que é uma **função** que só
+observa o resultado.
+
+</details>
+
+## 📌 Resumo
+
+| Conceito | O que é | Macro ou função? |
+|---|---|---|
+| `use M, opts` | açúcar para `require M; M.__using__(opts)` | — (forma especial) |
+| `__using__/1` | injeta código (devolve `quote`) no módulo do usuário | **macro** |
+| `Module.register_attribute(.., accumulate: true)` | faz `@attr` empilhar em vez de sobrescrever | — |
+| `@before_compile M` | gera código no **fim** da compilação (lê atributos completos) | **macro** (`__before_compile__/1`) |
+| `@after_compile M` | inspeciona/valida o módulo **já compilado** | **função** (`__after_compile__/2`) |
+
+- `use` **não** é herança: é **injeção de código** em tempo de compilação, sem despacho dinâmico.
+- O `quote` de `__using__` é avaliado no **contexto do usuário** — por isso `__MODULE__` aponta
+  para o módulo que fez `use`.
+- Atributos acumuladores guardam a lista em ordem **inversa**; faça `Enum.reverse/1` ao ler.
+- Leia atributos acumulados **só** no `@before_compile`, quando já estão completos.
+- Mantenha `__using__` enxuto: `import`/`@behaviour`/definições, **sem** efeitos colaterais.
+- Numa macro, `__CALLER__` é o ambiente de **quem chamou** (módulo do usuário); `__ENV__` é o da
+  própria macro. É com `__CALLER__` que `Logger.info` captura a linha do seu código.
+- É exatamente assim que `use GenServer`, `use Ecto.Schema` e `use Phoenix.Controller` funcionam.
+
+## ➡️ Próximos passos
+
+Você já tem todas as peças: macros, AST, `quote`/`unquote`, `__using__`, atributos
+acumuladores e os callbacks de compilação. É a caixa de ferramentas completa para construir
+uma **DSL** — aquelas linguagenzinhas declarativas como o `schema ... do` do Ecto ou o
+`scope ... do` do Phoenix. A seguir, vamos juntar tudo e construir uma de verdade.
+
+👉 [Construindo uma DSL na prática](./dsl-na-pratica)

@@ -235,15 +235,20 @@ desafios — tente cada um **antes** de abrir a solução.
 Lembre-se: `ola/1` e `ola/2` convivem no mesmo módulo. Mantenha a `ola/1` (e seu `@moduledoc`
 / `@doc`) que você já escreveu — apenas **acrescente** a nova cláusula.
 
-**2. 🟡** Crie um módulo `SaudacaoHorario` com uma função `ola(nome, hora)` que varia
-conforme a `hora` (um número de 0 a 23): `"Bom dia"` das 5 às 11, `"Boa tarde"` das 12 às 17
-e `"Boa noite"` no resto. Use **guards** (`when`) para isso.
+**2. 🟡** Escreva um script `grito.exs` que gere uma saudação com `Saudacao.ola/1`, deixe-a
+**toda em maiúsculas** com `String.upcase/1` e imprima — tudo encadeado com o **pipe** `|>`.
+Rode com `mix run grito.exs`.
 
-**3. 🟡** Escreva um script `lista.exs` que saúde uma **lista** de nomes de uma vez. Dado
-`["Ana", "Bruno", "Carla"]`, ele deve imprimir uma linha de saudação para cada nome. Use
-`Enum.map/2` para transformar a lista e `Enum.each/2` (ou `IO.puts`) para imprimir.
+**3. 🟡** No IEx (com o projeto carregado via `iex -S mix`), defina uma **função anônima**
+`saudar` que receba um `nome` e devolva `Saudacao.ola(nome)`. Chame-a para dois nomes —
+lembrando do **ponto**: `saudar.("Ana")`. Em uma frase, explique por que `saudar("Ana")`
+(sem o ponto) dá erro.
 
-**4. 🔴** Sem rodar, **preveja** o que cada bloco imprime e depois confira:
+**4. 🟡** Escreva um script `varios.exs` que imprima uma saudação para **três** pessoas
+diferentes — uma linha para cada. Chame `Saudacao.ola/1` uma vez por pessoa e imprima cada
+resultado com `IO.puts` (use o **pipe**). Rode com `mix run varios.exs`.
+
+**5. 🔴** Sem rodar, **preveja** o que cada bloco imprime e depois confira:
 
 ```elixir
 nome = "Ana"
@@ -312,43 +317,52 @@ para obter o mesmo resultado. Em Elixir os argumentos são **posicionais**: quem
 respeitar a ordem que a função declarou.
 :::
 
-**2.** Um módulo novo, usando guards para escolher o período:
+**2.** Crie `grito.exs` na raiz do projeto e encadeie tudo com o pipe:
 
 ```elixir
-defmodule SaudacaoHorario do
-  def periodo(hora) when hora >= 5 and hora < 12, do: "Bom dia"
-  def periodo(hora) when hora >= 12 and hora < 18, do: "Boa tarde"
-  def periodo(_hora), do: "Boa noite"
+nome = "Carlos"
 
-  def ola(nome, hora) do
-    "#{periodo(hora)}, #{nome}!"
-  end
-end
+nome
+|> Saudacao.ola()
+|> String.upcase()
+|> IO.puts()
 ```
+
+Rode com `mix run grito.exs`. Saída:
+
+```bash
+OLÁ, CARLOS! BEM-VINDO AO MUNDO FUNCIONAL. 🎉
+```
+
+O pipe passa o valor da esquerda como **primeiro argumento** da próxima função: o `nome` entra
+em `Saudacao.ola/1`, o resultado segue para `String.upcase/1` e, por fim, para `IO.puts/1`.
+Lê-se de cima para baixo: "pegue o nome, gere a saudação, deixe em maiúsculas, **então**
+imprima".
+
+**3.** No IEx, guarde uma função anônima numa variável e chame-a com o **ponto**:
 
 ```elixir
-iex> SaudacaoHorario.ola("Carlos", 9)
-"Bom dia, Carlos!"
-iex> SaudacaoHorario.ola("Carlos", 15)
-"Boa tarde, Carlos!"
-iex> SaudacaoHorario.ola("Carlos", 22)
-"Boa noite, Carlos!"
+iex> saudar = fn nome -> Saudacao.ola(nome) end
+#Function<...>
+iex> saudar.("Ana")
+"Olá, Ana! Bem-vindo ao mundo funcional. 🎉"
+iex> saudar.("Bruno")
+"Olá, Bruno! Bem-vindo ao mundo funcional. 🎉"
 ```
 
-A última cláusula (`periodo(_hora)`) funciona como "caso padrão": ela casa com qualquer hora
-que não tenha caído nos guards anteriores.
+`saudar` é uma **função anônima** guardada numa variável; por isso a chamada leva o ponto:
+`saudar.("Ana")`. Sem o ponto, `saudar("Ana")` faz o Elixir procurar uma função **nomeada**
+`saudar/1` em algum módulo — que não existe —, e aparece o erro `undefined function saudar/1`.
 
-**3.** Crie `lista.exs` na raiz do projeto:
+**4.** Crie `varios.exs` na raiz do projeto, com uma linha de impressão por pessoa:
 
 ```elixir
-nomes = ["Ana", "Bruno", "Carla"]
-
-nomes
-|> Enum.map(fn nome -> Saudacao.ola(nome) end)
-|> Enum.each(&IO.puts/1)
+Saudacao.ola("Ana")   |> IO.puts()
+Saudacao.ola("Bruno") |> IO.puts()
+Saudacao.ola("Carla") |> IO.puts()
 ```
 
-Rode com `mix run lista.exs`. Saída:
+Rode com `mix run varios.exs`. Saída:
 
 ```bash
 Olá, Ana! Bem-vindo ao mundo funcional. 🎉
@@ -356,11 +370,16 @@ Olá, Bruno! Bem-vindo ao mundo funcional. 🎉
 Olá, Carla! Bem-vindo ao mundo funcional. 🎉
 ```
 
-Aqui `Enum.map/2` **transforma** a lista de nomes numa lista de saudações, e `Enum.each/2`
-percorre essa nova lista imprimindo cada uma. O `&IO.puts/1` é uma forma curta de escrever
-`fn linha -> IO.puts(linha) end`.
+O script roda **de cima para baixo**: cada linha gera uma saudação e a imprime com `IO.puts`.
+Como num script nada aparece sozinho, cada pessoa precisa da sua própria linha de impressão.
 
-**4.** No bloco A (IEx), o REPL **avalia cada expressão e exibe o valor de retorno**
+:::tip[Mais adiante]
+Repetir uma chamada por pessoa funciona para três nomes, mas e se fossem cem? No módulo de
+**pensar funcional** você vai conhecer o `Enum`, que percorre uma **lista** inteira de nomes
+de uma vez só — sem repetição. Por ora, uma linha por pessoa já cumpre o papel.
+:::
+
+**5.** No bloco A (IEx), o REPL **avalia cada expressão e exibe o valor de retorno**
 automaticamente — por isso a saudação aparece. No bloco B (script), a string é calculada mas
 **ninguém manda imprimir**: sem `IO.puts`, o valor é descartado silenciosamente e nada surge
 na tela.

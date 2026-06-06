@@ -1,0 +1,169 @@
+---
+sidebar_position: 1
+title: "Metaprogramação & tipos"
+description: "Visão geral: código que escreve código (macros, AST, DSLs) e o sistema de tipos do Elixir (typespecs e Dialyzer)."
+---
+
+# Metaprogramação & tipos
+
+Você já modelou dados com structs e protocols, criou contratos com behaviours e domou os
+erros com `with`. Agora vamos abrir uma porta que parece "mágica" à primeira vista, mas que
+está por trás de **praticamente toda biblioteca grande** do ecossistema: a
+**metaprogramação**. Se em POO você já viu reflection, anotações ou geração de código por
+templates, a ideia de "código que mexe em código" não é nova — o que muda é **quando** e
+**como** isso acontece em Elixir.
+
+Este módulo tem duas faces que se complementam. A primeira é **metaprogramação**: escrever
+código que **escreve outro código** em tempo de compilação (macros, AST, DSLs). A segunda é
+o **sistema de tipos** do Elixir: como **descrever** e **verificar** os tipos dos seus dados
+com `typespecs`, Dialyzer e o novo verificador de tipos da linguagem. Juntas, elas explicam
+como ferramentas como Phoenix e Ecto conseguem ser ao mesmo tempo tão expressivas e tão
+seguras.
+
+## 🎯 O que você vai aprender
+
+- O que é **metaprogramação** e por que, em Elixir, ela acontece em **tempo de compilação** —
+  não em runtime como o reflection da maioria das linguagens OO.
+- Que **todo código Elixir é uma estrutura de dados** (a AST), e que `quote`/`unquote` são as
+  ferramentas para enxergá-la e construí-la.
+- Como **macros** transformam essa AST e como `use` engata callbacks de compilação para
+  **injetar** código num módulo.
+- Como bibliotecas como **Phoenix**, **Ecto** e **Absinthe** usam macros para oferecer
+  **DSLs** (linguagens de domínio) — e como ler o código delas sem se assustar.
+- Como **descrever os tipos** das suas funções com `@spec`/`@type` e **verificá-los** com o
+  Dialyzer e com o sistema de tipos que está chegando ao Elixir.
+
+## 📖 O que é metaprogramação?
+
+**Metaprogramação** é escrever código cuja saída é **mais código**. Em vez de o programa só
+manipular números, strings e listas, ele manipula **a si próprio** — pega um pedaço de
+programa, transforma e devolve um pedaço de programa diferente, que é então compilado e
+executado normalmente.
+
+Em Elixir isso é possível por um motivo simples e profundo: **todo código Elixir é
+representado por dados que o próprio Elixir sabe manipular**. Aquele `if`, aquele `def`,
+aquela chamada de função — antes de virar bytecode da BEAM, tudo passa por uma representação
+intermediária chamada **AST** (_Abstract Syntax Tree_, árvore de sintaxe abstrata). E a AST,
+no Elixir, é só uma combinação de tuplas, átomos e listas — estruturas que você já conhece.
+
+```elixir
+# Este pedaço de código...
+1 + 2
+
+# ...é, internamente, representado por esta tupla (a AST):
+{:+, [], [1, 2]}
+# {operador, metadados, argumentos}
+```
+
+Macros são funções especiais que rodam **durante a compilação**, recebem AST e devolvem AST.
+É assim que você "ensina" sintaxe nova ao compilador.
+
+## 📖 Por que isto importa de verdade
+
+É tentador pensar que metaprogramação é um tópico "avançado e raro", coisa de quem escreve
+biblioteca. Em Elixir, é o **oposto**: você já usa macros o tempo todo, mesmo sem perceber.
+`if`, `unless`, `defmodule`, `def`, `|>`, `case` — boa parte do que parece "palavra-chave da
+linguagem" é, na verdade, **macro** definida em Elixir comum.
+
+E o ponto que muda o jogo para você como pessoa desenvolvedora: as **bibliotecas que você vai
+usar todo dia são construídas com macros**. Veja três que você encontrará neste curso:
+
+- **Phoenix** — o `router` com `get "/users", UserController, :index`, os `plug`, os
+  `controllers`: tudo isso são macros que geram funções por baixo.
+- **Ecto** — `schema "users" do ... end`, `field :name, :string` e a `query` com
+  `from u in User, where: u.age maior que 18` são macros que constroem structs e expressões
+  de consulta em tempo de compilação.
+- **Absinthe** (GraphQL) — `object :user do field :name, :string end` é uma DSL inteira feita
+  de macros.
+
+Entender metaprogramação **tira a "mágica"** dessas bibliotecas. Em vez de decorar a sintaxe
+de cada uma como se fosse um dialeto misterioso, você passa a **ler o código-fonte delas** e
+entender o que cada macro expande. Isso é o que separa "saber usar" de "saber o que está
+acontecendo".
+
+:::tip[Vindo de POO]
+No mundo OO, "metaprogramação" geralmente significa **reflection** e **anotações** que agem
+em **tempo de execução**: `Class.forName(...)`, `getMethod(...)`, anotações do Spring/Hibernate
+lidas por um framework via _proxy_ em runtime, ou AOP (programação orientada a aspectos)
+interceptando chamadas enquanto o programa roda. É poderoso, mas tem um custo: parte do
+"comportamento real" só se revela em produção, e o compilador pouco ajuda.
+
+Em Elixir, a metaprogramação acontece em **tempo de compilação**. A macro roda, gera o
+código, e a partir daí **é código normal** — sem proxies, sem reflection no caminho quente,
+sem surpresa em runtime. Quando o programa começa a rodar, **não há mais "mágica"**: tudo já
+virou funções comuns da BEAM. É reflection trocado por **geração de código**, e o melhor:
+você pode inspecionar exatamente o que foi gerado.
+:::
+
+## 📖 Pré-requisitos
+
+Este módulo assume que você já passou pelos módulos anteriores. Em especial, você vai precisar
+estar confortável com:
+
+- **Módulo 02 — Fundamentos**: átomos, tuplas, listas e, sobretudo, **pattern matching** (a
+  AST é só tuplas e átomos, e você vai casar padrões nela o tempo todo).
+- **Módulo 03 — Pensar funcional**: funções como valores e transformação de dados — uma macro
+  é, no fundo, uma função que transforma dados (a AST).
+- **Módulo 04 — Estruturas & abstrações**: structs, protocols e **behaviours**. O `use` que
+  veremos aqui é exatamente o mecanismo por trás de `use GenServer` e companhia.
+
+Se algum desses pontos estiver nebuloso, vale uma revisão rápida antes de seguir — o resto do
+módulo fica bem mais leve com essa base firme.
+
+## 📖 Roteiro do módulo
+
+Siga as lições nesta ordem — cada uma assume a anterior:
+
+- **[Código como dados: quote e unquote](./ast-quote-unquote)** — a fundação de tudo: a AST.
+  Você vai ver, com `quote` e `unquote`, que código Elixir **é** dado, e vai aprender a ler e
+  montar essa árvore.
+- **[Macros](./macros)** — `defmacro`, a diferença crucial entre macro e função, **higiene**
+  de variáveis e como expandir uma macro para ver o que ela gera.
+- **[`use` e callbacks de compilação](./use-e-callbacks-de-compilacao)** — como `use`,
+  `__using__/1`, `@before_compile` e amigos **injetam** código num módulo. É o segredo por
+  trás de `use GenServer` e `use Ecto.Schema`.
+- **[DSLs na prática](./dsl-na-pratica)** — juntando tudo para construir uma pequena
+  _linguagem de domínio_, do mesmo jeito que Phoenix, Ecto e Absinthe fazem.
+- **[Typespecs e Dialyzer](./typespecs-e-dialyzer)** — descrever os tipos das funções com
+  `@spec`/`@type` e usar o Dialyzer para encontrar inconsistências sem rodar o código.
+- **[O sistema de tipos do Elixir](./sistema-de-tipos-elixir)** — o novo verificador de tipos
+  embutido na linguagem (_set-theoretic types_): o que ele já pega hoje e para onde caminha.
+- **[Mini-projeto](./mini-projeto)** — você constrói uma DSL de validação com macros e a
+  documenta com typespecs, costurando metaprogramação e tipos de ponta a ponta.
+
+## 📖 Como aproveitar
+
+Metaprogramação é um tema em que **ver é entender**. Sempre que uma macro aparecer, rode-a no
+IEx e use `Macro.expand_once/2` ou `Macro.to_string/1` para **ver o código que ela gera** —
+essa é a forma mais rápida de tirar o "mistério". E não tenha pressa: este é, provavelmente,
+o módulo mais "viramento de chave" do curso. A recompensa é grande, porque depois dele o
+código-fonte do Phoenix e do Ecto deixa de ser uma caixa-preta.
+
+:::note A regra de ouro das macros
+Uma frase que você vai ouvir muito na comunidade: **"não escreva uma macro quando uma função
+resolve"**. Macros são poderosas, mas tornam o código mais difícil de ler e depurar. Neste
+módulo você vai aprender a escrevê-las justamente para **entender as bibliotecas** que as
+usam — e para saber a hora certa (rara) de criar a sua.
+:::
+
+## 📌 Resumo
+
+- **Metaprogramação** é código que escreve código; em Elixir, isso acontece em **tempo de
+  compilação**, não em runtime como o reflection de POO.
+- Todo código Elixir é representado por uma **AST** feita de tuplas, átomos e listas — dados
+  que você já sabe manipular.
+- **Macros** recebem AST e devolvem AST; `if`, `def`, `|>` e muito da "linguagem" são macros.
+- **Phoenix, Ecto e Absinthe** são construídos com macros — entender isso te deixa **ler** o
+  código das libs, não só usá-lo.
+- A segunda metade do módulo cobre **tipos**: descrever com `@spec`/`@type`, verificar com o
+  **Dialyzer** e com o novo sistema de tipos do Elixir.
+- Pré-requisitos: módulos **02** (pattern matching), **03** (funções como dados) e **04**
+  (behaviours e `use`).
+
+## ➡️ Próximos passos
+
+Antes de escrever qualquer macro, você precisa enxergar a matéria-prima delas: a AST. Vamos
+começar provando que, em Elixir, **código é dado** — e que `quote` e `unquote` são as lentes
+para vê-lo e construí-lo.
+
+👉 [Código como dados: quote e unquote](./ast-quote-unquote)

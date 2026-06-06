@@ -1,0 +1,739 @@
+---
+sidebar_position: 9
+title: "Mini-projeto: autenticação no TaskFlow"
+description: "Adicione login e proteção de acesso ao TaskFlow, e prepare o gancho para login via OIDC."
+---
+
+# Mini-projeto: autenticação no TaskFlow
+
+Até aqui o **TaskFlow** — o gerenciador de tarefas que nos acompanha desde o módulo de Ecto —
+era uma app **escancarada**: qualquer visitante via e editava qualquer projeto. Neste
+mini-projeto vamos fechar essa porta. Adicionamos um sistema de **contas** com login, exigimos
+**usuário logado** para mexer em projetos e tarefas, fazemos cada projeto pertencer a um **dono**
+(e só o dono o enxerga e edita) e estendemos essa proteção às **três portas** do TaskFlow: as
+páginas tradicionais, a **API GraphQL** (módulo 13) e o **board em LiveView** (módulo 11).
+
+Este é o mini-projeto da **Onda 3**: nada de teoria nova. Vamos usar o gerador
+`mix phx.gen.auth`, os _plugs_ e _hooks_, a regra `authorize/3` no contexto e o `on_mount` —
+tudo o que você viu nas lições anteriores — agora juntos, ponta a ponta, no mesmo projeto.
+
+:::note[Pré-requisitos]
+Os exemplos assumem o **TaskFlow** dos módulos 09 a 12: um projeto **Phoenix 1.8** com
+**Ecto/PostgreSQL** configurado, os contextos `TaskFlow.Projects` e `TaskFlow.Tasks`, a API
+GraphQL com Absinthe e o board em LiveView. Precisamos do **PostgreSQL rodando** (o gerador
+cria tabelas e roda migrations).
+:::
+
+## 🎯 O que você vai aprender
+
+- Gerar o sistema de **contas** do TaskFlow com `mix phx.gen.auth` (contexto `Accounts`, schema
+  `User`).
+- **Proteger** as rotas de projetos e tarefas para que só usuários logados acessem.
+- Associar cada projeto ao seu **dono** (`user_id`) e escrever a **autorização** "cada um vê e
+  edita os seus" — uma vez, no contexto.
+- Aplicar essa mesma regra na **API GraphQL** (via _context_ + _middleware_) e no **board
+  LiveView** (via `on_mount` e revalidação nos eventos).
+- Deixar o **gancho** pronto para, depois, plugar login via **OIDC**.
+
+## 📖 O que vamos construir
+
+Partimos do modelo de sempre — `User 1 ──< Project 1 ──< Task` — mas agora a relação
+`User ──< Project` ganha **dono de verdade**: um projeto pertence a um usuário, e ninguém mais
+pode vê-lo nem editá-lo.
+
+- **Contas**: cadastro, login e logout, gerados pelo `phx.gen.auth`.
+- **Autenticação na borda**: páginas, GraphQL e LiveView exigem usuário logado.
+- **Autorização perto do domínio**: a função `TaskFlow.Projects.authorize/3` decide "pode ou não
+  pode", e as três camadas só **traduzem** o erro.
+- **Escopo por dono**: as consultas passam a filtrar por `user_id`, de modo que cada um só
+  enxerga os próprios projetos.
+
+:::tip[Vindo de POO]
+Em um framework de POO você plugaria um pacote de autenticação (Devise, ASP.NET Identity) e
+espalharia anotações `[Authorize]` por controllers e _services_. Aqui a diferença é que o
+gerador **deposita o código no seu projeto** (nada de _black box_) e a autorização não é uma
+anotação por endpoint: é **uma função** `authorize/3` que mora no contexto e que **as três
+portas chamam**. Uma regra, uma verdade — em vez de uma anotação por método que cedo ou tarde
+diverge.
+:::
+
+## 🛠️ Na prática — passo 1: gerar as contas
+
+Antes de tudo, um commit limpo, para o `git diff` mostrar exatamente o que o gerador mexeu:
+
+```bash
+git add . && git commit -m "antes do phx.gen.auth"
+```
+
+Agora geramos o sistema de contas no contexto `Accounts`, schema `User`, tabela `users`:
+
+```bash
+mix phx.gen.auth Accounts User users
+```
+
+O gerador pergunta se você quer a versão **LiveView** (padrão) ou só **controllers**. Para o
+TaskFlow, escolha a padrão — combina com o board que já é LiveView. Em seguida, baixe a nova
+dependência (`bcrypt_elixir`) e crie as tabelas:
+
+```bash
+mix deps.get
+mix ecto.migrate
+```
+
+Pronto: você ganhou o contexto `TaskFlow.Accounts`, os schemas `User`/`UserToken`, as páginas de
+cadastro/login e o módulo `TaskFlowWeb.UserAuth` com os _plugs_ e _hooks_. O gerador também
+ajustou o `router.ex`, adicionando o `plug :fetch_current_user` ao `pipeline :browser` — é ele
+que carrega o `current_user` em cada requisição. Suba o servidor e crie sua conta:
+
+```bash
+mix phx.server
+# cadastre-se em  http://localhost:4000/users/register
+# pegue o email de confirmação em  http://localhost:4000/dev/mailbox
+```
+
+## 📖 Passo 2: o projeto agora tem dono
+
+Hoje o schema `Project` tem `title` e uma associação com `Task`, mas **não** sabe de quem ele é.
+Vamos adicionar o dono. Primeiro, uma migration para a coluna `user_id`:
+
+```bash
+mix ecto.gen.migration add_user_id_to_projects
+```
+
+```elixir
+# priv/repo/migrations/XXXXXX_add_user_id_to_projects.exs
+defmodule TaskFlow.Repo.Migrations.AddUserIdToProjects do
+  use Ecto.Migration
+
+  def change do
+    alter table(:projects) do
+      add :user_id, references(:users, on_delete: :delete_all), null: false
+    end
+
+    create index(:projects, [:user_id])
+  end
+end
+```
+
+O `references(:users, on_delete: :delete_all)` cria a chave estrangeira; o `null: false` garante
+que **todo** projeto tenha dono; e o `index` deixa rápida a consulta "projetos deste usuário".
+Rode a migration:
+
+```bash
+mix ecto.migrate
+```
+
+:::warning
+Se a tabela `projects` **já tiver dados** sem dono, a migration acima falha por causa do
+`null: false`. Em desenvolvimento, o caminho mais simples é `mix ecto.reset` para recriar o
+banco limpo. Em um banco com dados de verdade, você faria a coluna em duas etapas: primeiro
+permitindo nulos, depois preenchendo o `user_id` de cada linha, e só então um `ALTER` para
+torná-la obrigatória.
+:::
+
+Agora declaramos a associação no schema `Project`. Do lado do `User`, declaramos o `has_many`:
+
+```elixir
+# lib/task_flow/projects/project.ex
+defmodule TaskFlow.Projects.Project do
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  schema "projects" do
+    field :title, :string
+
+    belongs_to :user, TaskFlow.Accounts.User
+    has_many :tasks, TaskFlow.Tasks.Task
+
+    timestamps(type: :utc_datetime)
+  end
+
+  @doc false
+  def changeset(project, attrs) do
+    project
+    |> cast(attrs, [:title])
+    |> validate_required([:title])
+    # o dono não vem do formulário: é colocado pelo contexto (veja a seguir)
+  end
+end
+```
+
+```elixir
+# lib/task_flow/accounts/user.ex (acrescente ao schema gerado)
+has_many :projects, TaskFlow.Projects.Project
+```
+
+Repare que o changeset **não** faz `cast` do `:user_id`. Isso é proposital e importante para a
+segurança: o dono **nunca** deve vir do formulário (alguém poderia forjar o `user_id` de outra
+pessoa). Quem define o dono é o **contexto**, com o usuário que veio da sessão. É o que faremos a
+seguir.
+
+## 📖 Passo 3: a autorização que mora no contexto
+
+Aqui está o coração do mini-projeto. Em vez de espalhar `if projeto.user_id == usuario.id` por
+controllers, resolvers e LiveViews, escrevemos a regra **uma vez**, no contexto
+`TaskFlow.Projects`, e fazemos todas as consultas já nascerem **escopadas** pelo dono.
+
+Começamos pelas funções de leitura, que passam a **filtrar por usuário**:
+
+```elixir
+# lib/task_flow/projects.ex
+defmodule TaskFlow.Projects do
+  import Ecto.Query
+
+  alias TaskFlow.Repo
+  alias TaskFlow.Accounts.User
+  alias TaskFlow.Projects.Project
+
+  @doc "Lista apenas os projetos do `user`, ordenados por título."
+  def list_projects(%User{id: user_id}) do
+    Project
+    |> where([p], p.user_id == ^user_id)
+    |> order_by([p], asc: p.title)
+    |> Repo.all()
+  end
+
+  @doc """
+  Busca um projeto do `user` por id.
+  Devolve `{:ok, project}`, ou `{:error, :not_found}` se não existir
+  ou não pertencer a ele.
+  """
+  def fetch_project(%User{id: user_id}, id) do
+    case Repo.get_by(Project, id: id, user_id: user_id) do
+      %Project{} = project -> {:ok, project}
+      nil -> {:error, :not_found}
+    end
+  end
+end
+```
+
+Veja a sutileza de `fetch_project/2`: ele busca por `id` **e** `user_id` de uma vez. Se o
+projeto é de outra pessoa, o `Repo.get_by` devolve `nil` e respondemos `{:error, :not_found}` —
+e não `{:error, :unauthorized}`. Em leitura, é mais seguro fingir que o recurso **não existe** do
+que confirmar "existe, mas você não pode": evita vazar a informação de que aquele id está em uso.
+
+Para a **criação**, o dono entra a partir do usuário, nunca do formulário:
+
+```elixir
+# lib/task_flow/projects.ex (continua)
+
+@doc "Cria um projeto já pertencente ao `user`."
+def create_project(%User{} = user, attrs) do
+  %Project{}
+  |> Project.changeset(attrs)
+  |> Ecto.Changeset.put_assoc(:user, user)
+  |> Repo.insert()
+end
+```
+
+O `put_assoc(:user, user)` grava o `user_id` a partir do usuário **autenticado** — o atacante não
+tem como interferir. E para **atualizar** ou **excluir**, escrevemos a regra `authorize/3` e a
+embutimos na operação com `with`, de modo que seja **impossível** mexer num projeto sem passar
+pela checagem:
+
+```elixir
+# lib/task_flow/projects.ex (continua)
+
+@doc """
+Decide se `user` pode `action` sobre `project`.
+Devolve `:ok` ou `{:error, :unauthorized}`.
+"""
+def authorize(:manage_project, %User{id: user_id}, %Project{user_id: user_id}), do: :ok
+def authorize(:manage_project, %User{role: :admin}, %Project{}), do: :ok
+def authorize(:manage_project, _user, _project), do: {:error, :unauthorized}
+
+def update_project(%User{} = user, %Project{} = project, attrs) do
+  with :ok <- authorize(:manage_project, user, project) do
+    project
+    |> Project.changeset(attrs)
+    |> Repo.update()
+  end
+end
+
+def delete_project(%User{} = user, %Project{} = project) do
+  with :ok <- authorize(:manage_project, user, project) do
+    Repo.delete(project)
+  end
+end
+```
+
+Repare no **pattern matching** na cabeça de `authorize/3`: a primeira cláusula só casa quando o
+`id` do usuário é **o mesmo** `user_id` do projeto (o dono); a segunda libera `:admin` (vamos
+ligar isso no desafio extra); a última, mais genérica, nega o resto. É o trio
+`:ok` / `{:error, motivo}` de sempre. Como a checagem está **dentro** de `update_project/3`,
+qualquer camada — página, GraphQL, LiveView — que chamar essas funções herda a mesma regra
+automaticamente.
+
+:::tip[Vindo de POO]
+Embutir a autorização na operação com `with` é o equivalente funcional de um _guard_ no início
+de um método de serviço, mas sem exceções e sem _aspectos_ (AOP). Em Java você talvez lançasse
+`AccessDeniedException` e deixasse um _handler_ global traduzir para 403. Aqui, a função
+**devolve** `{:error, :unauthorized}` como um valor comum, e cada camada decide como traduzir —
+um 403 na página, um erro no GraphQL, um _flash_ no LiveView. O fluxo é explícito: dá para ler de
+cima a baixo sem caçar anotações nem _interceptors_.
+:::
+
+## 📖 Passo 4: protegendo as páginas (router + controller)
+
+Com o domínio escopado, falta **autenticar na borda**. O `phx.gen.auth` já deixou prontos o
+`plug :require_authenticated_user` e o `on_mount`. Basta colocar as rotas de projetos e tarefas
+dentro de um `scope` protegido no `router.ex`:
+
+```elixir
+# lib/task_flow_web/router.ex
+scope "/", TaskFlowWeb do
+  pipe_through [:browser, :require_authenticated_user]
+
+  resources "/projects", ProjectController
+  resources "/projects/:project_id/tasks", TaskController
+end
+```
+
+O `require_authenticated_user` é o plug que verifica se há `current_user` na conexão; se não
+houver, ele guarda a página de destino, mostra um _flash_ e redireciona para o login com
+`halt()`. Ninguém sem login sequer toca no controller.
+
+No controller, **autenticado** o usuário, sempre passamos o `current_user` para o contexto — é
+ele quem aplica a autorização e o escopo por dono:
+
+```elixir
+# lib/task_flow_web/controllers/project_controller.ex
+defmodule TaskFlowWeb.ProjectController do
+  use TaskFlowWeb, :controller
+
+  alias TaskFlow.Projects
+
+  def index(conn, _params) do
+    projects = Projects.list_projects(conn.assigns.current_user)
+    render(conn, :index, projects: projects)
+  end
+
+  def create(conn, %{"project" => project_params}) do
+    case Projects.create_project(conn.assigns.current_user, project_params) do
+      {:ok, project} ->
+        conn
+        |> put_flash(:info, "Projeto criado.")
+        |> redirect(to: ~p"/projects/#{project}")
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        render(conn, :new, changeset: changeset)
+    end
+  end
+
+  def update(conn, %{"id" => id, "project" => project_params}) do
+    user = conn.assigns.current_user
+
+    with {:ok, project} <- Projects.fetch_project(user, id),
+         {:ok, project} <- Projects.update_project(user, project, project_params) do
+      conn
+      |> put_flash(:info, "Projeto atualizado.")
+      |> redirect(to: ~p"/projects/#{project}")
+    else
+      {:error, :not_found} ->
+        conn |> put_status(:not_found) |> put_view(TaskFlowWeb.ErrorHTML) |> render(:"404")
+
+      {:error, :unauthorized} ->
+        conn |> put_status(:forbidden) |> put_view(TaskFlowWeb.ErrorHTML) |> render(:"403")
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        # Recarrega via leitura escopada por user_id (mesma de fetch_project/2),
+        # nunca uma busca global não escopada.
+        {:ok, project} = Projects.fetch_project(user, id)
+        render(conn, :edit, project: project, changeset: changeset)
+    end
+  end
+end
+```
+
+Toda a cadeia usa `with`: se `fetch_project/2` não achar (id de outra pessoa), devolvemos
+**404**; se `update_project/3` negar, devolvemos **403**; se o changeset falhar, mostramos o
+formulário de novo. O controller só **traduz** os erros que o contexto devolve — a regra de
+verdade está no domínio.
+
+## 📖 Passo 5: protegendo a API GraphQL
+
+No GraphQL existe **um único endpoint**, então não dá para proteger por rota. A autenticação na
+borda significa **pôr o usuário no _context_ do Absinthe** (com um plug), e a autorização vem do
+contexto, exatamente como na página. Primeiro, o plug que injeta o `current_user` — reaproveitando
+a sessão que o `phx.gen.auth` já montou:
+
+```elixir
+# lib/task_flow_web/plugs/absinthe_context.ex
+defmodule TaskFlowWeb.Plugs.AbsintheContext do
+  @behaviour Plug
+  import Plug.Conn
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    Absinthe.Plug.put_options(conn, context: build_context(conn))
+  end
+
+  defp build_context(conn) do
+    case conn.assigns[:current_user] do
+      %TaskFlow.Accounts.User{} = user -> %{current_user: user}
+      _ -> %{}
+    end
+  end
+end
+```
+
+O `:fetch_current_user` (do `phx.gen.auth`) já roda no `pipeline :browser` e deixou o usuário em
+`conn.assigns`. Para a API, ponha esse plug **antes** do `Absinthe.Plug` no router:
+
+```elixir
+# lib/task_flow_web/router.ex
+scope "/api" do
+  pipe_through [:browser, TaskFlowWeb.Plugs.AbsintheContext]
+
+  forward "/graphql", Absinthe.Plug, schema: TaskFlowWeb.Schema
+end
+```
+
+:::warning[Sessão + cookie exige proteção CSRF]
+Repare que aqui o GraphQL passa pelo `pipe_through [:browser, ...]` — ou seja, ele reaproveita a
+**sessão por cookie** do `phx.gen.auth`. Isso é prático (mesma identidade da web), mas tem uma
+consequência de segurança: como o navegador **anexa o cookie automaticamente** em toda requisição
+ao seu domínio, um site malicioso poderia disparar uma mutation em nome do usuário logado. É o
+ataque **CSRF** (_Cross-Site Request Forgery_). Por isso o `pipeline :browser` inclui
+`plug :protect_from_forgery`, que exige um **token CSRF** nas requisições que mudam estado — o seu
+cliente precisa enviá-lo (por exemplo, no header `x-csrf-token`).
+
+A alternativa comum para uma **API stateless** (app mobile, integração entre serviços, SPA em
+outro domínio) é **não** usar cookie/sessão: o cliente envia um **Bearer token** no header
+`Authorization: Bearer <token>` e a rota passa por um `pipeline :api` (sem `:fetch_session`, sem
+`:protect_from_forgery`). Sem cookie, não há ataque CSRF a mitigar — porque o navegador não anexa
+o token sozinho; é o seu código JavaScript que decide enviá-lo. Em troca, você passa a ser
+responsável por guardar e proteger esse token no cliente. A regra prática: **sessão + cookie**
+combina com a web tradicional e **exige CSRF**; **Bearer token + `pipeline :api`** combina com
+APIs stateless e dispensa CSRF. Veja como verificar um Bearer token na lição
+[Tokens e JWT](./tokens-e-jwt).
+:::
+
+Note que o plug **não** rejeita visitantes: ele só deixa o contexto vazio quando não há login.
+Quem decide o que exige autenticação é cada campo, com um **middleware**:
+
+```elixir
+# lib/task_flow_web/middleware/require_auth.ex
+defmodule TaskFlowWeb.Middleware.RequireAuth do
+  @behaviour Absinthe.Middleware
+
+  def call(resolution, _config) do
+    case resolution.context do
+      %{current_user: %TaskFlow.Accounts.User{}} ->
+        resolution
+
+      _ ->
+        Absinthe.Resolution.put_result(resolution, {:error, "unauthorized"})
+    end
+  end
+end
+```
+
+No schema, aplicamos o middleware aos campos que precisam de login. E o **escopo por dono** já
+vem de graça, porque o resolver chama as mesmas funções de contexto:
+
+```elixir
+# lib/task_flow_web/schema.ex (trechos)
+query do
+  field :projects, list_of(:project) do
+    middleware TaskFlowWeb.Middleware.RequireAuth
+    resolve &TaskFlowWeb.Resolvers.Projects.list_projects/3
+  end
+end
+
+mutation do
+  field :create_project, :project do
+    arg :title, non_null(:string)
+
+    middleware TaskFlowWeb.Middleware.RequireAuth
+    resolve &TaskFlowWeb.Resolvers.Projects.create_project/3
+  end
+end
+```
+
+```elixir
+# lib/task_flow_web/resolvers/projects.ex
+defmodule TaskFlowWeb.Resolvers.Projects do
+  alias TaskFlow.Projects
+
+  def list_projects(_parent, _args, %{context: %{current_user: user}}) do
+    {:ok, Projects.list_projects(user)}
+  end
+
+  def create_project(_parent, args, %{context: %{current_user: user}}) do
+    case Projects.create_project(user, args) do
+      {:ok, project} -> {:ok, project}
+      # changeset_to_message/1: helper privado (a cargo do leitor) que
+      # serializa os erros do changeset em uma string legível.
+      {:error, changeset} -> {:error, changeset_to_message(changeset)}
+    end
+  end
+end
+```
+
+O **middleware** cuidou da autenticação ("tem login?"); o **contexto** cuidou do escopo e da
+autorização ("são os seus?"). É a **mesma** `TaskFlow.Projects.list_projects/1` que a página
+chamou. Uma regra, duas portas.
+
+## 📖 Passo 6: protegendo o board LiveView
+
+O board do TaskFlow é um LiveView, e LiveView tem dois momentos: o _dead render_ (request HTTP) e
+a **conexão WebSocket** persistente, onde tudo flui por `handle_event`. Proteger só o request
+inicial **não basta** — a borda real é o `mount` e cada evento.
+
+A autenticação na borda é o `on_mount` `:ensure_authenticated`, que o `phx.gen.auth` já gerou no
+`TaskFlowWeb.UserAuth`. Aplicamos a um `live_session` no router:
+
+```elixir
+# lib/task_flow_web/router.ex
+scope "/", TaskFlowWeb do
+  pipe_through [:browser, :require_authenticated_user]
+
+  live_session :require_authenticated_user,
+    on_mount: [{TaskFlowWeb.UserAuth, :ensure_authenticated}] do
+    live "/board", BoardLive, :index
+  end
+end
+```
+
+Qualquer LiveView dentro desse `live_session` passa pelo `on_mount` antes de montar: sem usuário,
+o visitante é redirecionado para o login **antes** de ver qualquer dado. Dentro do board, o
+`mount` carrega só os projetos do usuário, e cada `handle_event` sensível **revalida** a
+autorização chamando o contexto:
+
+```elixir
+# lib/task_flow_web/live/board_live.ex
+defmodule TaskFlowWeb.BoardLive do
+  use TaskFlowWeb, :live_view
+
+  alias TaskFlow.Projects
+
+  def mount(_params, _session, socket) do
+    # o on_mount já colocou :current_user no socket
+    projects = Projects.list_projects(socket.assigns.current_user)
+    {:ok, assign(socket, projects: projects)}
+  end
+
+  def handle_event("delete_project", %{"id" => id}, socket) do
+    user = socket.assigns.current_user
+
+    with {:ok, project} <- Projects.fetch_project(user, id),
+         {:ok, _project} <- Projects.delete_project(user, project) do
+      {:noreply,
+       socket
+       |> put_flash(:info, "Projeto removido.")
+       |> assign(projects: Projects.list_projects(user))}
+    else
+      {:error, :not_found} ->
+        {:noreply, put_flash(socket, :error, "Projeto não encontrado.")}
+
+      {:error, :unauthorized} ->
+        {:noreply, put_flash(socket, :error, "Você não pode remover este projeto.")}
+    end
+  end
+end
+```
+
+O `on_mount` cuidou da autenticação na borda; o `handle_event` revalidou a autorização chamando o
+**mesmo** contexto. Nunca confie no botão escondido na UI: o cliente controla o navegador e pode
+disparar qualquer evento. A barreira de verdade é a checagem no servidor — e ela já está pronta,
+no contexto, sendo reusada pela página, pelo GraphQL e agora pelo board. Três portas, uma regra.
+
+## 📖 O gancho para OIDC
+
+Tudo o que montamos depende de **uma** função no fim da linha: a que resolve o `current_user`. Em
+todas as três camadas, a identidade vem do `phx.gen.auth` (sessão por cookie + token no banco).
+Esse é exatamente o ponto onde, mais adiante, você pluga o **login via OIDC** (Google, GitHub,
+Keycloak): em vez de validar email e senha localmente, o fluxo OAuth2/OIDC devolve um usuário, e
+você cai no **mesmo** `UserAuth.log_in_user/2` que já existe — criando a sessão do mesmo jeito.
+
+O resto do sistema — `authorize/3`, o escopo por `user_id`, os _plugs_, o `on_mount` — **não
+muda**: ele só enxerga um `%User{}` autenticado, sem saber se ele entrou por senha ou por um
+provedor externo. É essa indiferença que faz o gancho ser limpo. O primeiro desafio extra mostra
+o esqueleto.
+
+## ✏️ Desafios extras
+
+Estes desafios estendem o mini-projeto. Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Escreva a cláusula de `authorize/3` para a ação `:view_project`, permitindo que
+**apenas** o dono do projeto (ou um admin) o veja, e negando o resto. Use pattern matching na
+cabeça das funções.
+
+**2. 🟡** Adicione **papéis** (`:member` e `:admin`) ao schema `User`. Escreva a migration da
+coluna `:role` (com _default_ `"member"`), o trecho do schema e explique por que a cláusula
+`authorize(:manage_project, %User{role: :admin}, ...)` passa a funcionar.
+
+**3. 🟡** Um colega protegeu o `BoardLive` com o `on_mount` `:ensure_authenticated` e escondeu o
+botão "Excluir" no template para quem não é dono. Mesmo assim, um usuário conseguiu excluir o
+projeto de outra pessoa. Onde está o furo e como corrigir?
+
+**4. 🔴** Esboce o **login social com Ueberauth** (GitHub). Liste as deps no `mix.exs`, o trecho
+de `config`, a rota e o esqueleto do `AuthController` que, ao receber o usuário do provedor,
+reaproveita o `UserAuth.log_in_user/2` do `phx.gen.auth`. Você não precisa de um app real do
+GitHub: o foco é o **encaixe** com a sessão existente.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+def authorize(:view_project, %User{id: user_id}, %Project{user_id: user_id}), do: :ok
+def authorize(:view_project, %User{role: :admin}, %Project{}), do: :ok
+def authorize(:view_project, _user, _project), do: {:error, :unauthorized}
+```
+
+A primeira cláusula casa quando o `id` do usuário é igual ao `user_id` do projeto (o dono); a
+segunda libera admins; a terceira, genérica, nega o resto. Na prática, como nossas leituras já
+usam `fetch_project/2` (que filtra por `user_id` no banco), o admin precisaria de uma função de
+leitura **sem** o filtro de dono para usar essa autorização — por isso o escopo no `Repo` e o
+`authorize/3` se complementam.
+
+**2.** A migration adiciona a coluna com _default_:
+
+```elixir
+# priv/repo/migrations/XXXXXX_add_role_to_users.exs
+defmodule TaskFlow.Repo.Migrations.AddRoleToUsers do
+  use Ecto.Migration
+
+  def change do
+    alter table(:users) do
+      add :role, :string, null: false, default: "member"
+    end
+  end
+end
+```
+
+No schema, declaramos o campo como `Ecto.Enum`, que valida os valores possíveis e os guarda como
+string no banco:
+
+```elixir
+# lib/task_flow/accounts/user.ex (acrescente ao schema)
+field :role, Ecto.Enum, values: [:member, :admin], default: :member
+```
+
+Com isso, `user.role` passa a ser o átomo `:admin` ou `:member`. A cláusula de `authorize/3` que
+casa em `%User{role: :admin}` passa a valer sempre que o usuário for admin, **liberando-o para
+qualquer projeto**, independentemente do dono — exatamente o que queríamos. Para promover alguém
+em desenvolvimento, basta um `Repo.update` setando `role: :admin`.
+
+**3.** O furo é confiar no template. Esconder o botão "Excluir" é só cosmético: o cliente pode
+disparar o evento mesmo assim (alterando o DOM ou enviando o evento direto pelo _socket_). Se o
+`handle_event("delete_project", ...)` não revalida a autorização chamando o contexto, a exclusão
+acontece. A correção é o que já fizemos no passo 6: dentro do `handle_event`, chamar
+`Projects.fetch_project(user, id)` (que escopa por dono) e `Projects.delete_project(user, project)`
+(que aplica `authorize/3`), tratando os erros `{:error, :not_found}` e `{:error, :unauthorized}`.
+A checagem precisa estar no **servidor**, nunca no template.
+
+**4.** As deps do Ueberauth com a estratégia do GitHub:
+
+```elixir
+# mix.exs
+{:ueberauth, "~> 0.10"},
+{:ueberauth_github, "~> 0.8"}
+```
+
+A configuração registra a estratégia e as credenciais do app OAuth (lidas de variáveis de
+ambiente em produção):
+
+```elixir
+# config/config.exs
+config :ueberauth, Ueberauth,
+  providers: [
+    github: {Ueberauth.Strategy.Github, [default_scope: "user:email"]}
+  ]
+
+config :ueberauth, Ueberauth.Strategy.Github.OAuth,
+  client_id: System.get_env("GITHUB_CLIENT_ID"),
+  client_secret: System.get_env("GITHUB_CLIENT_SECRET")
+```
+
+As rotas, num escopo com o plug do Ueberauth:
+
+```elixir
+# lib/task_flow_web/router.ex
+scope "/auth", TaskFlowWeb do
+  pipe_through :browser
+
+  get "/:provider", AuthController, :request
+  get "/:provider/callback", AuthController, :callback
+end
+```
+
+E o controller. O `Ueberauth.Plug` cuida do _request_ e do _callback_; no `:callback`, o usuário
+do provedor chega em `conn.assigns.ueberauth_auth`. Nós o convertemos num `%User{}` local (criando
+se for o primeiro login) e caímos no **mesmo** `log_in_user/2` do `phx.gen.auth`:
+
+```elixir
+# lib/task_flow_web/controllers/auth_controller.ex
+defmodule TaskFlowWeb.AuthController do
+  use TaskFlowWeb, :controller
+  plug Ueberauth
+
+  alias TaskFlow.Accounts
+  alias TaskFlowWeb.UserAuth
+
+  def callback(%{assigns: %{ueberauth_auth: auth}} = conn, _params) do
+    case Accounts.upsert_user_from_oauth(%{
+           email: auth.info.email,
+           provider: "github",
+           provider_uid: to_string(auth.uid)
+         }) do
+      {:ok, user} ->
+        conn
+        |> put_flash(:info, "Bem-vindo, #{user.email}!")
+        |> UserAuth.log_in_user(user)
+
+      {:error, _reason} ->
+        conn
+        |> put_flash(:error, "Falha ao entrar com o GitHub.")
+        |> redirect(to: ~p"/users/log-in")
+    end
+  end
+
+  def callback(%{assigns: %{ueberauth_failure: _failure}} = conn, _params) do
+    conn
+    |> put_flash(:error, "Não foi possível autenticar.")
+    |> redirect(to: ~p"/users/log-in")
+  end
+end
+```
+
+O ponto-chave é a última linha do caminho de sucesso: `UserAuth.log_in_user(user)`. É **a mesma**
+função que o login por senha usa — ela gera o token de sessão, grava no cookie e renova o
+_session id_. Por isso o `current_user` continua sendo resolvido do mesmo jeito nas três camadas,
+e nem o `authorize/3` nem o `on_mount` precisam saber que o usuário entrou pelo GitHub. (No mundo
+OIDC "puro", a `Assent` cumpre um papel parecido com a do Ueberauth, validando o _id token_ e
+devolvendo o usuário — mas o encaixe com a sessão é idêntico.)
+
+</details>
+
+## 📎 Resumo
+
+- `mix phx.gen.auth Accounts User users` gera o sistema de **contas** do TaskFlow (login, logout,
+  cadastro) direto no projeto; depois rode `mix deps.get` e `mix ecto.migrate`.
+- O projeto ganha **dono**: uma migration adiciona `user_id` (com `references` e `null: false`),
+  e o changeset **não** faz `cast` do dono — quem o define é o **contexto**, com o usuário da
+  sessão.
+- A autorização mora **uma vez** no contexto: `authorize/3` (com pattern matching: dono ou admin)
+  embutida em `update_project/3` e `delete_project/2` via `with`. As leituras já nascem
+  **escopadas** por `user_id`.
+- **Páginas**: `scope` com `require_authenticated_user` autentica; o controller passa o
+  `current_user` ao contexto e **traduz** os erros (404, 403).
+- **GraphQL**: um plug põe o `current_user` no _context_; um **middleware** exige login; o
+  resolver chama a mesma função de contexto e herda o escopo por dono.
+- **LiveView**: `on_mount` `:ensure_authenticated` dentro de `live_session` autentica antes do
+  `mount`; cada `handle_event` sensível **revalida** a autorização. Botão escondido não é
+  segurança.
+- O **gancho para OIDC** é a função que resolve o `current_user`: trocá-la por um login social
+  (Ueberauth/Assent) reaproveita o `UserAuth.log_in_user/2`, sem mexer no resto.
+
+## ➡️ Próximos passos
+
+Com a autenticação fechada, o TaskFlow está pronto para crescer em **escala**: tarefas que
+disparam emails, relatórios pesados, integrações que não podem travar a requisição do usuário. É
+hora de mover esse trabalho para **fora** do ciclo web, com filas e processamento assíncrono.
+
+👉 [Mensageria](/docs/mensageria)

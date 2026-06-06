@@ -1,0 +1,515 @@
+---
+sidebar_position: 2
+title: "Código como dados: quote e unquote"
+description: "A ideia central da metaprogramação em Elixir: transformar código em AST com quote/1 e injetar valores com unquote/1."
+---
+
+# Código como dados: quote e unquote
+
+Em quase toda linguagem que você já usou, código e dados vivem em mundos separados:
+você escreve `1 + 2`, o compilador transforma isso em algo opaco, e pronto — você nunca
+mais toca naquela forma intermediária. Em Elixir é diferente. Aqui vale o lema do Lisp:
+**código é dado**. O programa `1 + 2` tem uma representação que você pode segurar na mão,
+inspecionar, montar e desmontar como qualquer outra estrutura de dados. Essa representação
+se chama **AST** (Abstract Syntax Tree, ou árvore de sintaxe abstrata), e a porta de entrada
+para ela é a forma especial `quote/1`. Esta é a base de **toda** a metaprogramação de Elixir —
+e, antes de escrever macros, você precisa enxergar essa árvore com clareza.
+
+## 🎯 O que você vai aprender
+
+- Por que, em Elixir, **código é apenas mais um tipo de dado** que você pode manipular.
+- Como `quote/1` transforma um trecho de código na sua **AST**.
+- A forma da AST: tuplas de **3 elementos** `{operador, metadados, argumentos}`.
+- Quais valores são **literais** que se representam a si mesmos (e por isso não viram tupla).
+- Como `unquote/1` **injeta** um valor ou variável de fora para **dentro** de um `quote`.
+- As ferramentas do dia a dia: `Macro.to_string/1`, `Code.eval_quoted/1` e `Macro.expand/2`.
+- A diferença entre `Macro.escape/1` (proteger um termo já pronto) e `unquote` (injetar valor).
+- O erro nº 1 de quem começa: usar uma variável dentro de `quote` **sem** `unquote`.
+
+## 📖 A AST: a forma que seu código tem por dentro
+
+Quando você digita `1 + 2`, o Elixir não guarda o texto `"1 + 2"` nem um número mágico.
+Ele guarda uma **árvore**. A forma especial `quote` revela essa árvore sem avaliá-la:
+
+```elixir
+quote do
+  1 + 2
+end
+# => {:+, [context: Elixir, imports: [{1, Kernel}, {2, Kernel}]], [1, 2]}
+```
+
+Olhe com calma o resultado. Não veio `3` — porque `quote` **não executa** o código, ele só
+mostra a sua estrutura. O que veio foi uma **tupla de 3 elementos**, e essa é a forma
+canônica de quase todo nó da AST em Elixir:
+
+```elixir
+{operador_ou_funcao, metadados, argumentos}
+#  1) o que fazer        2) infos      3) com o quê
+```
+
+- **1º elemento** — um **átomo** (ou outra AST) dizendo a operação: aqui `:+`, a soma.
+- **2º elemento** — uma **keyword list** de metadados: número da linha, contexto de
+  hygiene, imports usados. Você raramente lê isso na mão; pode tratar como ruído por ora.
+- **3º elemento** — a lista de **argumentos**: aqui `[1, 2]`, os dois operandos.
+
+Ou seja: `1 + 2` é, por dentro, "aplique `:+` aos argumentos `1` e `2`". E como argumentos
+podem ser **outras tuplas de 3 elementos**, expressões aninhadas viram **árvores**:
+
+```elixir
+quote do
+  1 + 2 * 3
+end
+# => {:+, [...], [1, {:*, [...], [2, 3]}]}
+```
+
+Repare na recursão: o segundo argumento da soma é, ele próprio, um nó `{:*, _, [2, 3]}`.
+A precedência (`*` antes de `+`) já está **embutida na forma da árvore** — não há ambiguidade
+para resolver depois. Uma chamada de função comum tem exatamente a mesma forma:
+
+```elixir
+quote do
+  String.upcase("oi")
+end
+# => {{:., [...], [{:__aliases__, [...], [:String]}, :upcase]}, [...], ["oi"]}
+```
+
+Mais aninhado, mas o padrão se mantém: tudo é `{operação, metadados, argumentos}`.
+
+:::note Por que isso importa
+Como a AST é só uma estrutura de dados comum (tuplas, listas, átomos), você pode escrever
+funções normais que **recebem código, transformam e devolvem código**. É exatamente isso que
+uma **macro** faz — e é por isso que precisamos dominar a AST antes de escrever macros.
+:::
+
+## 📖 Literais: o que se representa a si mesmo
+
+Nem tudo vira tupla de 3 elementos. Alguns valores são tão simples que sua AST **é o próprio
+valor**. São os **literais**: inteiros, floats, átomos, strings, booleanos, `nil`, listas e
+tuplas de **dois** elementos.
+
+```elixir
+quote do: 42        # => 42
+quote do: 3.14      # => 3.14
+quote do: :ok       # => :ok
+quote do: "texto"   # => "texto"
+quote do: true      # => true
+quote do: nil       # => nil
+quote do: [1, 2, 3] # => [1, 2, 3]
+quote do: {:a, 1}   # => {:a, 1}
+```
+
+Por isso a árvore de `1 + 2` tinha `[1, 2]` como argumentos "crus": `1` e `2` já são a sua
+própria AST. A regra prática:
+
+- **Literais simples** e **tuplas de 2 elementos** → representam-se a si mesmos.
+- **Tuplas de 3 ou mais elementos** → viram a forma `{:{}, metadados, [a, b, c]}`, porque a
+  tupla de 3 elementos **já é reservada** para nós da AST:
+
+```elixir
+quote do: {1, 2}       # => {1, 2}              (2 elementos: literal)
+quote do: {1, 2, 3}    # => {:{}, [], [1, 2, 3]} (3 elementos: forma de AST)
+```
+
+Esse detalhe — tuplas de 2 elementos serem literais — não é à toa: é o que faz
+`{:ok, valor}` e keyword lists aparecerem de forma limpa na AST.
+
+## 📖 Variáveis na AST e o problema que `unquote` resolve
+
+E uma **variável**? Ela também tem uma forma de AST: a tupla de 3 elementos
+`{nome, metadados, contexto}`, onde o 3º elemento é um **átomo** (e não uma lista de
+argumentos como numa chamada de função):
+
+```elixir
+quote do: x
+# => {:x, [], Elixir}
+```
+
+Agora o ponto-chave. Imagine que você tem um valor numa variável **agora**, no momento em que
+está montando a AST, e quer **colocar esse valor dentro** do código quotado. Veja o que
+acontece se você só usar a variável:
+
+```elixir
+numero = 10
+
+quote do
+  numero + 1
+end
+# => {:+, [...], [{:numero, [], Elixir}, 1]}
+```
+
+O `10` **sumiu**! O `quote` capturou o **nome** `numero` como um nó de variável — ele não
+substituiu pelo valor `10`. Faz sentido: `quote` lida com a **forma** do código, não com o
+que suas variáveis valem agora. Para dizer "pare de tratar isto como código a citar e
+**injete o valor que tenho aqui**", você usa `unquote/1`:
+
+```elixir
+numero = 10
+
+quote do
+  unquote(numero) + 1
+end
+# => {:+, [...], [10, 1]}
+```
+
+Agora sim: o `10` foi **costurado dentro** da árvore. Essa é a diferença essencial:
+
+- `quote` → **liga** o modo "código como dado": tudo aqui dentro é citado, não executado.
+- `unquote` → abre um **furo** nesse modo: "calcule esta expressão **agora**, no mundo de
+  fora, e cole o resultado aqui dentro".
+
+Uma analogia que ajuda: `quote` é como uma **string com aspas** e `unquote` é a
+**interpolação** `#{...}`. Em `"valor: #{numero}"`, o texto fica literal mas `#{numero}` é
+avaliado e injetado. Em `quote`, o código fica literal e `unquote(numero)` é avaliado e
+injetado. Mesmo espírito, mas para **código** em vez de texto.
+
+```elixir
+# Você pode injetar qualquer expressão, não só uma variável:
+quote do
+  unquote(2 + 3) * 10
+end
+# => {:*, [...], [5, 10]}   # o 2 + 3 foi avaliado AGORA, virou 5
+```
+
+:::tip[Vindo de POO]
+Se você já mexeu com **Expression Trees** do C# (`System.Linq.Expressions`), a sensação é
+familiar: lá `Expression<Func<int,int>>` te dá uma árvore (`BinaryExpression`,
+`ParameterExpression`...) que descreve o código em vez de executá-lo, e você pode inspecioná-la
+ou recompilá-la. Em Java, frameworks fazem algo parecido manipulando bytecode ou ASTs via
+bibliotecas externas (ASM, Javassist).
+
+A diferença não é pequena: em C#/Java isso é um **recurso de biblioteca**, esotérico, que
+poucos tocam. Em Elixir, a AST é **nativa, central e onipresente** — `quote`/`unquote` são
+parte da própria linguagem, e construções que você usa todo dia (`if`, `unless`, `defstruct`,
+`use GenServer`) são **macros** construídas exatamente sobre o que você está vendo aqui.
+Manipular a árvore do programa não é um truque avançado: é como a linguagem se estende a si
+mesma.
+:::
+
+## 📖 Ferramentas para enxergar e rodar a AST
+
+Manipular tuplas cruas cansa. Algumas funções do core tornam a AST tratável:
+
+**`Macro.to_string/1`** — faz o caminho de volta: pega uma AST e devolve o **código** como
+texto. É o seu "decompilador" para conferir o que você montou:
+
+```elixir
+ast = quote do: 1 + 2 * 3
+Macro.to_string(ast)
+# => "1 + 2 * 3"
+```
+
+**`Code.eval_quoted/1`** — pega uma AST e **executa**, devolvendo `{resultado, bindings}`. É
+como aplicar `quote` ao contrário e finalmente rodar:
+
+```elixir
+ast = quote do: 1 + 2 * 3
+Code.eval_quoted(ast)
+# => {7, []}   # 7 é o resultado; [] são as variáveis ligadas (nenhuma aqui)
+```
+
+:::warning
+`Code.eval_quoted/1` é ótimo para **aprender e depurar** a AST no IEx, mas é **lento** e
+evitado em código de produção — avaliar AST em runtime pula as otimizações do compilador.
+Macros, que você verá a seguir, injetam a AST em **tempo de compilação**, sem esse custo.
+:::
+
+**`Macro.expand/2`** — expande uma macro **repetidamente**, até o **topo** da árvore deixar de
+ser uma macro. (Quem expande **só uma camada** é `Macro.expand_once/2`.) Lembre: `if` é uma
+macro construída sobre `case`. Veja a transformação:
+
+```elixir
+ast = quote do: if(x, do: "a", else: "b")
+Macro.expand(ast, __ENV__) |> Macro.to_string()
+# => "case x do\n  x when Kernel.in(x, [false, nil]) -> \"b\"\n  _ -> \"a\"\nend"
+```
+
+Olha só: `if cond` é literalmente reescrito como um `case cond` — quando a condição é `false`
+ou `nil`, roda o ramo `else` (`"b"`); caso contrário, roda o ramo `do` (`"a"`). Você acabou
+de espiar como uma macro real do Elixir funciona por dentro — e tudo o que ela faz é
+**transformar uma AST em outra**.
+
+:::note `expand/2` vs `expand_once/2`
+`Macro.expand_once/2` aplica **uma** rodada de expansão; `Macro.expand/2` repete esse passo
+enquanto o **nó do topo** continuar sendo uma macro — ele para quando o topo já não é mais
+expansível (mesmo que existam macros mais "fundo" na árvore). No exemplo do `if` os dois dão a
+mesma saída, porque `case` (o resultado) já não é uma macro no topo. A forma exata da saída — e
+os metadados de cada nó — **podem variar por versão** do Elixir.
+:::
+
+## 📖 `Macro.escape/1`: injetar um termo já pronto
+
+`unquote` resolve o caso "tenho um **valor** e quero injetá-lo". Mas há uma pegadinha: ele só
+injeta limpo quando o valor é um **literal** que se representa a si mesmo (número, átomo,
+string, lista, tupla de 2). Quando o valor é um **termo composto** que **não** é literal — um
+`map`, uma `regex`, uma struct, uma tupla de 3 — você precisa primeiro transformá-lo na AST que
+o **reconstrói**. É exatamente isso que `Macro.escape/1` faz:
+
+```elixir
+config = %{tentativas: 3, timeout: 1000}
+
+# Sem escape: o map não é um literal de AST, e injetá-lo cru pode falhar
+# ou gerar AST inválida quando ele contém termos não-literais.
+quote do
+  unquote(Macro.escape(config))
+end
+# => devolve a AST que, ao rodar, reconstrói %{tentativas: 3, timeout: 1000}
+```
+
+A regra prática: **literal simples → `unquote` direto basta**; **termo composto/não-literal
+(map, regex, struct, MapSet…) → `Macro.escape/1` antes do `unquote`**. Você vai reencontrar
+`Macro.escape/1` quando construir a DSL: ali, valores calculados na compilação precisam ser
+"escapados" para virar parte do código gerado.
+
+## 📖 `unquote_splicing/1`: injetar **vários** elementos de uma vez
+
+`unquote(x)` injeta **um** nó. E quando você tem uma **lista** de argumentos e quer injetá-los
+como elementos **separados** (não como uma lista aninhada)? Esse é o par do `unquote`:
+`unquote_splicing/1`, que "desfaz" a lista no ponto de injeção.
+
+```elixir
+args = [1, 2, 3]
+
+# unquote injeta a LISTA inteira como um único argumento:
+quote do: soma(unquote(args))
+# => soma([1, 2, 3])
+
+# unquote_splicing ESPALHA os elementos como argumentos separados:
+quote do: soma(unquote_splicing(args))
+# => soma(1, 2, 3)
+```
+
+Pense em `unquote_splicing` como o `...` de "espalhar" de outras linguagens: ele dissolve a
+lista bem ali onde foi chamado. É indispensável quando uma macro monta uma chamada cuja
+quantidade de argumentos só se conhece em tempo de compilação.
+
+## 📖 Caminhando pela árvore: `prewalk`, `postwalk`, `traverse`
+
+Como a AST é só dado, dá para **percorrê-la inteira** e transformar cada nó — é assim que se
+escreve uma macro que reescreve código. O módulo `Macro` oferece três caminhantes (_walkers_):
+
+- `Macro.prewalk/2` — visita cada nó **antes** dos filhos (de cima para baixo).
+- `Macro.postwalk/2` — visita cada nó **depois** dos filhos (de baixo para cima).
+- `Macro.traverse/4` — faz as duas coisas e ainda carrega um **acumulador**.
+
+```elixir
+# Troca toda ocorrência do número 1 por 100 na árvore inteira:
+ast = quote do: 1 + (1 * 2)
+
+Macro.postwalk(ast, fn
+  1 -> 100
+  outro -> outro
+end)
+|> Macro.to_string()
+# => "100 + 100 * 2"
+```
+
+A função recebe **cada nó** e devolve o nó (possivelmente trocado). Versões com acumulador
+(`prewalk/3`, `postwalk/3`) carregam um estado — útil para, por exemplo, **coletar** todas as
+variáveis usadas numa expressão enquanto caminha.
+
+## 🧪 Experimente no IEx
+
+Cole estes trechos no IEx para sentir a AST na mão:
+
+```elixir
+# 1. Ver a forma de uma expressão simples
+iex> quote do: 1 + 2
+{:+, [context: Elixir, imports: [{1, Kernel}, {2, Kernel}]], [1, 2]}
+
+# 2. Aninhamento: precedência vira forma de árvore
+iex> quote do: 1 + 2 * 3
+{:+, [...], [1, {:*, [...], [2, 3]}]}
+
+# 3. Literais se representam a si mesmos
+iex> quote do: :ok
+:ok
+iex> quote do: [1, 2, 3]
+[1, 2, 3]
+
+# 4. Uma variável vira um nó de variável, NÃO o seu valor
+iex> x = 99
+99
+iex> quote do: x + 1
+{:+, [...], [{:x, [], Elixir}, 1]}
+
+# 5. unquote injeta o VALOR de fora
+iex> quote do: unquote(x) + 1
+{:+, [...], [99, 1]}
+
+# 6. AST -> texto -> execução, o ciclo completo
+iex> ast = quote do: 10 * (2 + 3)
+iex> Macro.to_string(ast)
+"10 * (2 + 3)"
+iex> Code.eval_quoted(ast)
+{50, []}
+```
+
+Passe os olhos pelo contraste entre os passos 4 e 5: é o coração desta lição. Sem `unquote`,
+você cita o **nome** `x`; com `unquote`, você costura o **valor** `99`.
+
+## ⚠️ Erros comuns
+
+:::warning
+**1. Usar uma variável dentro de `quote` esperando o valor (sem `unquote`).** O erro mais
+comum de todos. Você monta a AST achando que injetou o número, mas injetou o **nome**:
+
+```elixir
+n = 5
+ast = quote do: n * 2
+Code.eval_quoted(ast)
+# ** (CompileError) undefined variable "n"
+```
+
+A mensagem `undefined variable "n"` aparece porque, na hora de avaliar a AST, **não existe**
+nenhuma variável `n` naquele contexto — você só citou o nome dela. A correção é injetar o
+valor: `quote do: unquote(n) * 2`, que vira `5 * 2` e avalia para `10`.
+
+**2. Confundir o que é avaliado AGORA com o que é avaliado DEPOIS.** Tudo **fora** de
+`unquote` é só citado (forma); tudo **dentro** de `unquote` roda na hora. Pergunte sempre:
+"este pedaço descreve código futuro, ou é um valor que já tenho agora?".
+
+**3. Achar que `quote` executa o código.** Não executa. `quote do: raise("boom") end` **não**
+levanta exceção nenhuma — só devolve a AST de uma chamada a `raise`. A exceção só aconteceria
+se você depois rodasse essa AST (ex.: com `Code.eval_quoted/1`).
+
+**4. Usar `unquote` fora de um `quote`.** Ele só faz sentido dentro de um bloco quotado:
+
+```elixir
+iex> unquote(10)
+** (CompileError) unquote called outside quote
+```
+
+A mensagem `unquote called outside quote` é literal: não há "modo código" aberto para
+injetar nada dentro.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Use o IEx para conferir.
+
+**1. 🟢** Sem rodar, escreva qual será a forma (`{operador, _, args}`) da AST de
+`quote do: 10 - 4 end`. Depois confirme no IEx e diga: por que `10` e `4` aparecem "crus" na
+lista de argumentos, sem virar tuplas de 3 elementos?
+
+**2. 🟢** Use `Macro.to_string/1` e `Code.eval_quoted/1` para transformar a AST de
+`quote do: 2 * 3 + 4 end` de volta em texto e depois avaliá-la. Qual é o resultado numérico?
+
+**3. 🟡** Você tem `base = 100`. Escreva **dois** quotes: um usando `base` direto e outro
+usando `unquote(base)`, ambos somando `1`. Mostre a AST dos dois e explique, em uma frase,
+por que elas diferem.
+
+**4. 🟡** Monte, **na mão** (sem `quote`), a tupla de AST que representa `7 + 8`. Em seguida,
+passe sua tupla para `Macro.to_string/1` para confirmar que você acertou a forma. (Dica: os
+metadados podem ser uma lista vazia `[]`.)
+
+**5. 🔴** Use `Macro.expand/2` para descobrir no que a macro `if` se expande. Faça
+`quote do: if(x, do: 1, else: 2) end`, expanda com `__ENV__` e transforme em texto. O que o
+`if` vira por baixo dos panos? (Dica: a expansão revela uma forma especial mais primitiva.)
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+A forma é `{:-, [...], [10, 4]}`: o operador é o átomo `:-`, e os argumentos são `[10, 4]`.
+
+```elixir
+quote do: 10 - 4
+# => {:-, [context: Elixir, imports: [...]], [10, 4]}
+```
+
+`10` e `4` aparecem crus porque **inteiros são literais**: a AST de um inteiro é o próprio
+inteiro. Só operações e variáveis viram tuplas de 3 elementos.
+
+**2.**
+
+```elixir
+ast = quote do: 2 * 3 + 4
+
+Macro.to_string(ast)
+# => "2 * 3 + 4"
+
+Code.eval_quoted(ast)
+# => {10, []}
+```
+
+O resultado é `10` (a multiplicação `2 * 3` acontece antes da soma, conforme a árvore já
+codifica a precedência). O `[]` são os bindings, vazios aqui.
+
+**3.**
+
+```elixir
+base = 100
+
+sem_unquote = quote do: base + 1
+# => {:+, [...], [{:base, [], Elixir}, 1]}
+
+com_unquote = quote do: unquote(base) + 1
+# => {:+, [...], [100, 1]}
+```
+
+Sem `unquote`, o quote captura o **nome** da variável (`{:base, [], Elixir}`); com `unquote`,
+ele injeta o **valor** `100`. A primeira AST fala sobre uma variável chamada `base`; a segunda
+já tem o número costurado dentro.
+
+**4.**
+
+```elixir
+ast = {:+, [], [7, 8]}
+
+Macro.to_string(ast)
+# => "7 + 8"
+```
+
+A tupla `{:+, [], [7, 8]}` é uma AST válida montada na mão: operador `:+`, metadados vazios e
+argumentos `[7, 8]`. `Macro.to_string/1` confirma reconstruindo `"7 + 8"`. Isso mostra que a
+AST é só dado: você pode fabricá-la sem `quote`.
+
+**5.**
+
+```elixir
+ast = quote do: if(x, do: 1, else: 2)
+
+Macro.expand(ast, __ENV__) |> Macro.to_string()
+# => "case x do\n  x when Kernel.in(x, [false, nil]) -> 2\n  _ -> 1\nend"
+```
+
+O `if` se expande para um `case` sobre a condição: quando ela for `false` ou `nil`, roda o
+ramo `else` (`2`); caso contrário, roda o ramo `do` (`1`). Em Elixir, `if` é uma **macro**
+construída sobre `case` — e você acabou de provar isso manipulando a AST.
+
+</details>
+
+## 📌 Resumo
+
+- Em Elixir, **código é dado**: todo programa tem uma representação manipulável, a **AST**.
+- `quote/1` transforma código na sua AST **sem executá-lo**.
+- A forma canônica de um nó é a **tupla de 3 elementos** `{operador, metadados, argumentos}`.
+- **Literais** (inteiros, floats, átomos, strings, booleanos, `nil`, listas, tuplas de 2
+  elementos) **representam-se a si mesmos** — não viram tupla de 3.
+- Uma **variável** vira `{nome, metadados, contexto}` (3º elemento é um átomo, não argumentos).
+- `unquote/1` **injeta** um valor avaliado **agora** dentro de um `quote`. Sem ele, você cita
+  o **nome** da variável, não o seu valor.
+- `Macro.expand_once/2` expande **uma** camada de macro; `Macro.expand/2` repete até o **topo**
+  deixar de ser macro. A forma exata da saída e os metadados de cada nó **variam por versão**.
+- `Macro.escape/1` transforma um **termo já pronto** (map, regex, etc.) na AST que o reconstrói
+  — é o que usar quando o valor não é um literal simples.
+
+| Ferramenta | O que faz | Direção |
+|---|---|---|
+| `quote do ... end` | código → AST (sem executar) | código para dados |
+| `unquote(expr)` | injeta valor de fora dentro do quote | fura o "modo código" |
+| `Macro.to_string/1` | AST → texto de código | dados para texto |
+| `Code.eval_quoted/1` | AST → executa, devolve `{resultado, bindings}` | dados para execução |
+| `Macro.escape/1` | termo (runtime) → AST que o reconstrói | protege termos compostos |
+| `Macro.expand_once/2` | expande **uma** camada de macro (AST → AST) | revela o "por baixo" |
+| `Macro.expand/2` | expande até o **topo** não ser mais macro (AST → AST) | expansão "completa" |
+
+## ➡️ Próximos passos
+
+Agora que você enxerga a AST e sabe a diferença entre **citar** código (`quote`) e **injetar**
+valores (`unquote`), está pronto para o passo que torna isso tudo poderoso: escrever funções
+que recebem AST, transformam e devolvem AST — em tempo de compilação. Essas funções têm um
+nome: **macros**.
+
+👉 [Escrevendo macros](./macros)
