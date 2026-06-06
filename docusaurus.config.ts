@@ -14,12 +14,12 @@ const config: Config = {
     v4: true, // Improve compatibility with the upcoming Docusaurus v4
   },
 
-  // URL de produção do site. Ajuste quando for publicar.
-  url: 'https://elixir-completo.example.com',
-  baseUrl: '/',
+  // URL de produção do site (GitHub Pages do projeto).
+  url: 'https://rootless-dev.github.io',
+  baseUrl: '/functional-programing-with-elixir/',
 
-  organizationName: 'curso-elixir',
-  projectName: 'elixir-completo',
+  organizationName: 'rootless-dev',
+  projectName: 'functional-programing-with-elixir',
 
   onBrokenLinks: 'throw',
 
