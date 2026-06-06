@@ -1,0 +1,17 @@
+# Configuração das notas de release geradas automaticamente pelo GitHub.
+# As mudanças são agrupadas pelas labels dos PRs mesclados desde a release anterior.
+changelog:
+  exclude:
+    labels:
+      - ignore-changelog
+  categories:
+    - title: 📚 Conteúdo
+      labels: [conteudo]
+    - title: 🐛 Correções
+      labels: [fix]
+    - title: 🛠️ Infra & CI
+      labels: [infra]
+    - title: 📦 Dependências
+      labels: [deps]
+    - title: 📝 Outras mudanças
+      labels: ["*"]

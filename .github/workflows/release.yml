@@ -1,0 +1,33 @@
+name: Release
+
+on:
+  # Disparo manual pela aba Actions ("Run workflow").
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Tag da release (ex.: v1.0.0 ou 2026.06.06)"
+        required: true
+        type: string
+
+# Necessário para criar a tag e a release.
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Criar release com notas geradas
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Criar GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ inputs.version }}" \
+            --target main \
+            --title "${{ inputs.version }}" \
+            --generate-notes
