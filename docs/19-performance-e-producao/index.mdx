@@ -1,0 +1,228 @@
+---
+sidebar_position: 1
+title: "Performance & produção"
+description: "Medir antes de otimizar: profiling para achar gargalos e inspeção de sistemas vivos em produção."
+---
+
+# Performance & produção
+
+Até aqui você aprendeu a **escrever** Elixir: a linguagem, a concorrência, o Ecto, o Phoenix.
+Agora vem uma pergunta diferente, que só aparece quando o sistema já existe e roda: **está
+rápido o suficiente? E quando não está, onde exatamente o tempo se perde?** Vindo de POO, você
+provavelmente já viu alguém "otimizar" um trecho no chute — reescrever um laço, trocar uma
+estrutura — e descobrir depois que aquele trecho nunca foi o gargalo. Este módulo é o antídoto
+para isso: a cultura de **medir antes de mexer**.
+
+Há um lema clássico, atribuído a Donald Knuth, que vale tatuar na memória:
+
+> "Otimização prematura é a raiz de todo mal."
+
+Não porque otimizar seja ruim — e sim porque otimizar **sem medir** quase sempre gasta seu
+tempo no lugar errado, deixa o código mais difícil de ler e, com frequência, nem acelera nada.
+A regra deste módulo é simples: **primeiro meça, depois decida, por último otimize** — e meça
+de novo para confirmar que valeu a pena.
+
+## 🎯 O que você vai aprender
+
+- Por que **medir antes de otimizar** não é preciosismo, e sim o que separa otimização de
+  superstição.
+- A diferença entre **profiling** (achar _onde_ o tempo e a memória vão num código que você
+  controla) e **inspeção em produção** (observar um sistema **vivo**, rodando agora, sem
+  derrubá-lo).
+- O **roteiro do módulo**: profiling com `:eprof`/`:fprof`/`:tprof`, depois inspeção com
+  `:observer`, `:recon` e amigos, e por fim um mini-projeto que junta os dois.
+- Onde cada ferramenta se encaixa — e, igualmente importante, **quando não usar** cada uma.
+
+## 📖 Dois problemas diferentes: profiling x inspeção
+
+É tentador jogar tudo no mesmo balde de "performance", mas profiling e inspeção em produção
+respondem a perguntas **diferentes**, em **momentos diferentes**, com ferramentas diferentes.
+Misturá-los é um erro comum — então vamos separar bem desde já.
+
+**Profiling** é uma investigação que **você provoca**. Você tem uma função, um pipeline, um
+endpoint que parece lento, e quer descobrir **onde** o tempo (ou a memória) está indo: qual
+chamada domina, quantas vezes cada função roda, quem aloca mais. Você liga uma ferramenta,
+executa o código de propósito, e ela te entrega um relatório. É algo que você faz em
+desenvolvimento, em _staging_, ou num ambiente controlado — porque profilers costumam ter um
+custo (eles instrumentam o código e podem deixá-lo várias vezes mais lento enquanto medem).
+
+**Inspeção em produção** é o oposto: o sistema **já está rodando**, atendendo usuários **agora**,
+e você precisa olhar para dentro dele **sem parar nada**. Quantos processos existem? Qual deles
+tem uma _mailbox_ crescendo sem parar (sinal de gargalo)? A memória está subindo de forma
+saudável ou vazando? Algum _scheduler_ está saturado? Aqui o desafio não é "rodar de novo medindo"
+— é **observar o que está acontecendo neste exato instante**, com ferramentas leves o bastante
+para não atrapalhar quem está sendo observado.
+
+| Aspecto | **Profiling** | **Inspeção em produção** |
+|---|---|---|
+| Pergunta que responde | "**Onde** o tempo/memória vai neste código?" | "O que este sistema **vivo** está fazendo agora?" |
+| Quando | Antes de otimizar; dev / staging | Sistema em produção, atendendo usuários |
+| Você provoca a execução? | Sim — roda o código de propósito | Não — observa o que já está rodando |
+| Custo / impacto | Alto (instrumenta, deixa lento) | Baixo (precisa ser leve para não atrapalhar) |
+| Ferramentas | `:eprof`, `:fprof`, `:tprof`, Benchee | `:observer`, `:recon`, `Process.info`, LiveDashboard |
+
+:::note O que é o LiveDashboard
+O **`Phoenix.LiveDashboard`** (na tabela acima) é um painel web, montado em LiveView, que expõe
+em tempo real o mesmo tipo de informação do `:observer` — processos, ETS, memória, métricas de
+requisição e dados de `:telemetry` — só que pelo **navegador**, sem precisar de ambiente gráfico
+no servidor. Por vir já com o Phoenix e ser leve, é uma forma prática de inspecionar um nó vivo
+em _staging_/produção. Veremos a inspeção em detalhe na lição de
+[inspeção em produção](./inspecao-em-producao).
+:::
+
+:::tip[Vindo de POO]
+No mundo Java/.NET você provavelmente já usou um **profiler** acoplado (VisualVM, dotTrace, o
+profiler do IntelliJ) e talvez o **JConsole/JMX** para olhar uma JVM rodando. A divisão é a
+mesma: profiler = "onde meu código gasta tempo"; JMX/console = "o que esta VM viva está fazendo".
+
+A grande diferença na BEAM é a **granularidade**: lá você inspeciona _threads_ e _heaps_ globais;
+aqui você inspeciona **milhões de processos** individuais, cada um com sua própria _mailbox_,
+_heap_ e estado. Em vez de "a aplicação está lenta", a pergunta vira "**qual processo** está com
+a fila entupida?". É muito mais cirúrgico — e, como cada processo é isolado, você pode olhar (e
+até matar) um deles sem derrubar o resto do sistema.
+:::
+
+## 📖 Por que "medir antes" é tão importante na BEAM
+
+Em qualquer linguagem, otimizar no chute é arriscado. Na BEAM há motivos extras para
+**desconfiar da sua intuição**:
+
+- **A imutabilidade muda o jogo das alocações.** Você pode "ter certeza" de que um trecho aloca
+  muita memória e estar redondamente enganado — o compilador e o coletor de lixo por processo
+  fazem coisas que não são óbvias. Só um profiler de memória resolve a dúvida.
+- **O gargalo costuma ser concorrência, não CPU.** Em sistemas Elixir reais, o problema raramente
+  é "esta função é lenta"; é "todas as requisições passam por **um** GenServer que virou
+  funil", ou "uma _mailbox_ está crescendo porque o consumidor não dá conta". Isso **não**
+  aparece num benchmark de função isolada — só na inspeção do sistema vivo.
+- **I/O domina.** Em aplicações web, a maior parte do tempo costuma ser banco de dados e rede,
+  não CPU. Otimizar um `Enum.map` que custa microssegundos enquanto uma query custa 200 ms é
+  energia desperdiçada. Medir mostra isso na hora.
+
+A consequência prática é direta: **antes de reescrever qualquer coisa, tenha um número.** Sem
+um número de referência ("antes"), você não tem como provar que sua "otimização" realmente
+melhorou algo — e muitas vezes ela piora.
+
+:::note Benchmark é primo do profiling
+No módulo de Mix você já viu **benchmark** com a Benchee e o `:timer.tc/1`. Vale distinguir:
+**benchmark** compara o _tempo total_ de duas implementações ("a versão A é mais rápida que a
+B?"); **profiling** abre _uma_ implementação e mostra **onde dentro dela** o tempo vai. Use
+benchmark para escolher entre alternativas; use profiling para descobrir o que otimizar numa
+delas. Os dois são "medir antes de otimizar" — só que em zooms diferentes.
+:::
+
+## 📖 Roteiro do módulo
+
+Este é um módulo curto e prático, com duas lições e um mini-projeto que amarra tudo:
+
+- **[Profiling: medir antes de otimizar](./profiling)** — como achar o gargalo num código que
+  você controla. Vamos passar pelos profilers da própria OTP — `:eprof` (tempo por função),
+  `:fprof` (árvore de chamadas detalhada) e o mais novo `:tprof` (tempo, contagem e memória) —
+  e ver como ler os relatórios sem se afogar em números.
+- **[Inspeção em produção](./inspecao-em-producao)** — como olhar para dentro de um sistema
+  **vivo** sem derrubá-lo: o `:observer`, a biblioteca `:recon` para diagnósticos seguros em
+  produção, `Process.info/2` para investigar um processo suspeito e por que filas de _mailbox_
+  são o primeiro lugar a olhar.
+- **[Mini-projeto](./mini-projeto)** — você recebe um código propositalmente lento, **mede**
+  para achar o gargalo com um profiler, conserta com base no que mediu, e confirma a melhoria
+  inspecionando o sistema. O ciclo completo: medir → decidir → otimizar → medir de novo.
+
+:::info Pré-requisitos
+Este módulo assume que você já entende **processos, GenServer e supervisão** do módulo de
+[Concorrência & OTP](/docs/concorrencia-otp) — afinal, inspecionar um sistema BEAM é, em grande
+parte, inspecionar **processos**. E vale ter passado pela lição de
+[benchmark](/docs/mix-ecossistema/benchmark), onde você aprendeu a cronometrar e comparar
+implementações com a Benchee. Profiling é o passo seguinte: depois de saber _que_ algo está
+lento, descobrir _onde_.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Otimizar sem medir.** O erro número um. Você "tem certeza" de qual é o gargalo, reescreve
+  meia tarde de código e o tempo total não muda — porque o gargalo real estava em outro lugar
+  (quase sempre I/O ou um processo-funil). Sempre tenha um número **antes** e um número
+  **depois**.
+- **Rodar um profiler em produção.** Profilers como `:fprof` instrumentam cada chamada e podem
+  deixar o sistema **dezenas a centenas de vezes mais lento**. Ligar isso num servidor que atende
+  usuários é receita para um incidente. Profiling é em dev/staging; em produção você usa
+  **inspeção** (ferramentas leves como `:recon`).
+- **Confundir benchmark com profiling.** "Medi com a Benchee e a função A é mais rápida" não
+  diz **onde** dentro de A o tempo vai. São perguntas diferentes — benchmark compara, profiling
+  disseca.
+- **Microotimizar o que não importa.** Gastar horas para deixar um laço 5% mais rápido quando
+  ele responde por 0,1% do tempo total. Otimize de cima para baixo: ataque primeiro o que o
+  profiler aponta como dominante.
+- **Esquecer a memória.** "Performance" não é só tempo: alocação excessiva e vazamentos de
+  memória derrubam sistemas em produção. Um profiler de memória (`:tprof` no modo de memória —
+  `mix profile.tprof --type memory`) e a inspeção de _heap_ por processo são tão importantes
+  quanto os de tempo.
+:::
+
+## ✏️ Exercícios
+
+Estes exercícios são de **conceito** — para fixar o vocabulário antes das lições práticas.
+
+**1. 🟢** Para cada situação abaixo, diga se você usaria **profiling** ou **inspeção em
+produção**:
+
+   1. Um endpoint do seu Phoenix demora 3 segundos em desenvolvimento e você quer saber por quê.
+   2. Em produção, a memória do nó vem subindo há uma hora e você quer descobrir qual processo é
+      o culpado.
+   3. Você tem duas implementações de uma função de _parsing_ e quer saber qual aloca menos.
+
+**2. 🟢** Explique, com suas palavras, por que rodar `:fprof` num servidor de produção que está
+atendendo usuários é uma má ideia. O que você usaria no lugar?
+
+**3. 🟡** Um colega diz: "troquei um `Enum.map` seguido de `Enum.filter` por um único `for` com
+filtro e o código ficou mais rápido". Que pergunta você faz **antes** de aceitar essa afirmação?
+Que dado faltou?
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+1. **Profiling.** Você controla a execução (é dev), pode rodar o endpoint de propósito ligando
+   um profiler para ver onde os 3 segundos vão — provavelmente uma query no banco.
+2. **Inspeção em produção.** O sistema está **vivo** e você não pode pará-lo; precisa de uma
+   ferramenta leve (`:observer`, `:recon`) para listar processos por uso de memória e achar o
+   que está crescendo.
+3. **Profiling** (mais especificamente, **benchmark de memória**). É um código que você controla
+   e compara duas alternativas — perfeito para a Benchee ou para `:tprof` no modo de memória
+   (`mix profile.tprof --type memory`).
+
+**2.** Profilers como `:fprof` **instrumentam cada chamada de função**, adicionando um custo
+enorme: o sistema pode ficar dezenas a centenas de vezes mais lento enquanto mede. Num servidor atendendo
+usuários, isso degrada (ou derruba) o serviço para todo mundo — você transforma uma investigação
+num incidente. No lugar, use **inspeção em produção** com ferramentas leves como `:recon` e
+`Process.info/2`, que apenas **leem** o estado do sistema sem instrumentá-lo.
+
+**3.** A pergunta é: **"qual era o número antes e qual é o número depois — e como você mediu?"**
+Faltou o **dado da medição**. "Ficou mais rápido" sem um benchmark reproduzível (Benchee, várias
+amostras, mesma entrada) é palpite. Pode ser ruído de medição, pode ser que a diferença seja
+irrelevante diante do tempo total, ou pode ser real — só um número de "antes" e um de "depois"
+resolvem.
+
+</details>
+
+## 📌 Resumo
+
+- **Meça antes de otimizar.** Otimização prematura gasta tempo no lugar errado e piora a
+  legibilidade. Sempre tenha um número de "antes" e um de "depois".
+- **Profiling** acha **onde** o tempo/memória vai num código **que você controla** — feito em
+  dev/staging, com ferramentas que instrumentam (e por isso pesam): `:eprof`, `:fprof`,
+  `:tprof`.
+- **Inspeção em produção** observa um sistema **vivo** sem derrubá-lo — com ferramentas leves
+  (`:observer`, `:recon`, `Process.info/2`), olhando processos, _mailboxes_ e memória.
+- Na BEAM, o gargalo costuma ser **concorrência ou I/O**, não CPU — daí a importância de
+  inspecionar o sistema, não só funções isoladas.
+- **Benchmark** compara implementações; **profiling** disseca uma delas. Os dois são "medir
+  antes de otimizar", em zooms diferentes.
+
+## ➡️ Próximos passos
+
+Com o vocabulário no lugar, vamos à parte prática que mais rende no dia a dia: pegar um código
+que parece lento e **descobrir exatamente onde** ele gasta o tempo, usando os profilers que já
+vêm com a OTP.
+
+👉 [Profiling: medir antes de otimizar](./profiling)

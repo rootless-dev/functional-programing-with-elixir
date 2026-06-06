@@ -1,0 +1,219 @@
+---
+sidebar_position: 1
+title: "Ecossistema BEAM & além"
+description: "Epílogo: um mapa do ecossistema BEAM — umbrella, Livebook/Nx, Nerves — e um roadmap de para onde ir depois do curso."
+---
+
+# Ecossistema BEAM & além
+
+Você chegou longe. Começou sem saber o que era uma função pura e agora já modelou domínios
+com structs e protocols, orquestrou processos com OTP, escreveu testes, falou com o banco
+via Ecto, subiu uma aplicação Phoenix com LiveView e canais, e até pensou em deploy e
+observabilidade. Esse é, de longe, o **núcleo** do que um time Elixir usa no dia a dia.
+
+Este módulo é diferente dos outros: ele é um **epílogo**. Em vez de mais um conceito denso,
+o objetivo aqui é **subir o drone** e mostrar a paisagem inteira — para onde o ecossistema da
+BEAM se estende **além** da web. Você vai descobrir que a mesma máquina virtual que roda seu
+Phoenix também roda em dispositivos embarcados, alimenta notebooks interativos de ciência de
+dados e até faz machine learning. Não vamos esgotar nenhum desses temas; vamos te dar um
+**mapa** e os nomes certos para procurar quando precisar.
+
+## 🎯 O que você vai aprender
+
+- A enxergar a **BEAM como plataforma**, não só como "onde o Elixir roda" — e por que isso
+  importa para a sua carreira.
+- O **roteiro** deste módulo-epílogo: umbrella apps, Livebook/Nx e Nerves.
+- Onde cada peça do ecossistema se encaixa: **web**, **dados/ML** e **embarcado**.
+- Um **roadmap honesto** de próximos passos depois que o curso terminar.
+
+## 📖 A BEAM é a verdadeira plataforma
+
+Durante todo o curso falamos de "Elixir", mas o que torna tudo isso possível é a **BEAM** —
+a máquina virtual do Erlang. Elixir é **uma** linguagem que compila para a BEAM; há outras
+(Gleam, LFE, Erlang em si). O que você aprendeu sobre **processos leves**, **supervisão** e
+**tolerância a falhas** não é "uma feature do Elixir": é a plataforma. E essa plataforma é
+muito mais larga do que o Phoenix.
+
+Pense no ecossistema em **três frentes** que partem do mesmo centro:
+
+| Frente | Para quê | Bibliotecas-chave |
+|---|---|---|
+| **Web & serviços** | APIs, sites, tempo real | Phoenix, LiveView, Absinthe, Oban |
+| **Dados & ML** | notebooks, números, IA | Livebook, Nx, Explorer, Bumblebee |
+| **Embarcado & IoT** | rodar a BEAM em hardware | Nerves, Scenic, Circuits |
+
+Você já domina a primeira frente. As outras duas reusam **exatamente** os mesmos conceitos —
+processos, supervisão, `GenServer` — só que aplicados a problemas diferentes. É por isso que
+investir na mentalidade funcional e em OTP "paga juros" muito além da web.
+
+:::tip[Vindo de POO]
+No mundo Java ou .NET, mudar de "web" para "ciência de dados" ou para "embarcado" costuma
+significar **trocar de plataforma inteira**: outra runtime, outro gerenciador de pacotes,
+outra forma de lidar com concorrência (threads, locks, async/await diferentes em cada stack).
+Na BEAM, o **modelo é o mesmo** em todos os domínios. O `GenServer` que supervisiona um
+worker web é o mesmo tipo de processo que lê um sensor de temperatura num dispositivo Nerves.
+Você não reaprende concorrência a cada projeto — você **reaproveita** o que já sabe.
+:::
+
+## 📖 Roteiro deste módulo
+
+Este módulo tem três paradas curtas e um mini-projeto de encerramento. A ideia não é virar
+especialista em cada tema, mas **saber que existem** e ter um ponto de partida confiável.
+
+- **[Umbrella apps e organização de projetos](./umbrella-e-organizacao)** — quando um projeto
+  cresce, como você o divide em **aplicações** menores que convivem no mesmo repositório? Aqui
+  você vê o que é uma _umbrella app_, quais problemas ela resolve, e (importante) **quando
+  não** usá-la, preferindo apenas bons contextos.
+- **[Livebook e Nx](./livebook-e-nx)** — o **Livebook** é o "notebook interativo" do
+  ecossistema (pense num Jupyter feito em Elixir, com superpoderes de concorrência). O **Nx**
+  é a biblioteca de computação numérica que abre as portas para ciência de dados e machine
+  learning na BEAM. Você verá para que servem e como começar a brincar com eles.
+- **[Nerves e além](./nerves-e-alem)** — rodar a **BEAM em hardware embarcado**
+  (Raspberry Pi e afins) com o **Nerves**, e um panorama final do que mais existe: Gleam,
+  Scenic, Broadway, e onde a comunidade está indo.
+
+E para fechar com chave de ouro:
+
+- **[Mini-projeto](./mini-projeto)** — um encerramento prático que costura a jornada e te
+  deixa com algo concreto na mão.
+
+## 📖 Onde isto se encaixa na sua jornada
+
+Uma forma honesta de ler este módulo: ele é um **cardápio**, não um prato principal. Você
+**não precisa** sair daqui sabendo treinar uma rede neural com Nx nem piscar um LED com
+Nerves. O valor é outro — você sai sabendo **que dá**, com qual ferramenta, e por onde
+começar quando a necessidade aparecer.
+
+:::note
+Um sinal de maturidade técnica é justamente este: saber **o que você não sabe, mas onde
+procurar**. Depois deste curso, quando alguém disser "preciso de um pipeline de dados" ou
+"queremos rodar isso num dispositivo", você não vai travar — vai saber qual peça do
+ecossistema BEAM olhar primeiro.
+:::
+
+## 🧪 Experimente no IEx
+
+Antes de mergulhar nas próximas lições, vale uma curiosidade rápida: você consegue
+**inspecionar a própria BEAM** de dentro do IEx. Abra um `iex` e cole:
+
+```elixir
+# 1. Qual versão do sistema Erlang/OTP está rodando por baixo do Elixir?
+iex> System.otp_release()
+# => "28"
+
+# 2. E a versão do Elixir?
+iex> System.version()
+# => "1.19.0"
+
+# 3. Quantos núcleos (schedulers) a BEAM está usando agora?
+iex> System.schedulers_online()
+# => 8   (depende da sua máquina)
+
+# 4. Quantos processos leves estão vivos neste exato momento?
+iex> length(Process.list())
+# => 58  (varia; note que são DEZENAS já num IEx vazio)
+```
+
+O passo 4 é revelador: mesmo um IEx "parado" tem dezenas de processos rodando — é a própria
+BEAM se gerenciando. Essa mesma máquina é a que escala para **milhões** de processos numa
+aplicação de verdade, e é a que você levaria para um Raspberry Pi com Nerves.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Achar que "ecossistema BEAM" é só Phoenix.** O Phoenix é a estrela da frente web, mas é
+  só uma das frentes. Reduzir a BEAM ao Phoenix faz você perder oportunidades inteiras
+  (dados, ML, IoT) onde os mesmos conceitos brilham.
+- **Confundir Elixir com a BEAM.** Elixir é uma **linguagem**; a BEAM é a **máquina virtual**.
+  Tolerância a falhas, processos leves e supervisão são da **BEAM/OTP** — você os herda, não
+  os inventou. Saber dessa distinção ajuda a ler erros e documentação do Erlang sem susto.
+- **Tentar dominar tudo de uma vez.** Este módulo é um mapa, não uma maratona. Ler sobre Nx,
+  Nerves e umbrella no mesmo dia e querer sair codando os três é receita para frustração.
+  Pegue **um** que te chamou e aprofunde quando tiver um projeto real.
+- **Adotar uma umbrella "por garantia".** Um erro clássico de quem vem de POO é querer
+  "arquitetar" cedo demais. Como você vai ver na próxima lição, na dúvida **comece simples** —
+  uma app só com bons contextos costuma bastar por muito tempo.
+:::
+
+## ✏️ Exercícios
+
+Estes exercícios são de **reflexão e exploração** — combinam com o tom de epílogo. Não há um
+único "certo", mas há respostas mais alinhadas com o ecossistema.
+
+**1. 🟢** Sem rodar nada, responda com suas palavras: qual é a diferença entre **Elixir** e a
+**BEAM**? Dê um exemplo de algo que pertence à BEAM/OTP e não é "do Elixir".
+
+**2. 🟡** Para cada cenário abaixo, diga **qual frente** do ecossistema (web & serviços,
+dados & ML, ou embarcado & IoT) você investigaria primeiro e **qual ferramenta** seria seu
+ponto de partida:
+   (a) um painel web em tempo real de pedidos;
+   (b) um sensor de umidade num dispositivo numa estufa;
+   (c) um notebook para explorar um CSV de vendas e treinar um modelo simples.
+
+**3. 🔴** Abra o IEx e investigue a BEAM com as funções do bloco "Experimente". Em seguida,
+descubra (usando `h` no IEx ou a documentação) o que a função `:erlang.system_info/1` retorna
+para `:process_count` e para `:process_limit`. Por que o **limite** de processos é tão alto?
+O que isso revela sobre a filosofia da plataforma?
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** **Elixir** é uma **linguagem de programação** — sua sintaxe, suas macros, seu
+`Enum`, seu pipe. A **BEAM** é a **máquina virtual** (a runtime do Erlang) onde o código
+Elixir compilado roda. Exemplos de coisas que são da **BEAM/OTP**, não "do Elixir": os
+**processos leves**, o **agendador (scheduler)**, a **supervisão**, o `GenServer`, o
+hot-code reloading. Elixir apenas dá uma sintaxe agradável por cima dessas capacidades — daí
+poder existir outra linguagem (Gleam, por exemplo) que roda na **mesma** BEAM e ganha os
+mesmos superpoderes.
+
+**2.**
+
+- **(a) Painel web em tempo real** → frente **web & serviços**; ponto de partida:
+  **Phoenix LiveView** (tempo real sem JavaScript pesado).
+- **(b) Sensor numa estufa** → frente **embarcado & IoT**; ponto de partida: **Nerves**
+  (e bibliotecas Circuits para falar com o hardware).
+- **(c) Explorar CSV e treinar modelo** → frente **dados & ML**; ponto de partida:
+  **Livebook** para o notebook, com **Explorer** (dataframes) e **Nx** (números/ML).
+
+**3.** No IEx:
+
+```elixir
+iex> :erlang.system_info(:process_count)
+# => 58   (quantos processos existem AGORA)
+
+iex> :erlang.system_info(:process_limit)
+# => 1048576   (o teto padrão — mais de um MILHÃO)
+```
+
+O limite padrão é enorme (na casa do milhão) porque, na BEAM, **processo é barato**: cada um
+custa pouquíssima memória e é isolado dos demais. A filosofia da plataforma é "crie um
+processo para cada coisa que tem ciclo de vida próprio" — uma conexão, uma sessão, um job.
+Em vez de evitar concorrência (como em plataformas onde threads são caras), a BEAM **abraça**
+a ideia de milhões de pequenos processos colaborando e falhando de forma isolada. É esse
+mesmo modelo que escala da web ao embarcado.
+
+</details>
+
+## 📌 Resumo
+
+- A verdadeira plataforma é a **BEAM**; Elixir é **uma** linguagem que roda sobre ela, e os
+  superpoderes (processos, supervisão, tolerância a falhas) vêm da **BEAM/OTP**.
+- O ecossistema tem três frentes que reusam os mesmos conceitos: **web & serviços**,
+  **dados & ML** e **embarcado & IoT**.
+- Este módulo é um **mapa/epílogo**, não um aprofundamento — o objetivo é você saber **o que
+  existe** e **por onde começar**.
+- Roteiro: **umbrella e organização** → **Livebook e Nx** → **Nerves e além** → **mini-projeto**.
+
+| Frente | Comece por | Para quê |
+|---|---|---|
+| Web & serviços | Phoenix / LiveView | APIs, sites, tempo real |
+| Dados & ML | Livebook / Nx | notebooks, números, IA |
+| Embarcado & IoT | Nerves | rodar a BEAM em hardware |
+
+## ➡️ Próximos passos
+
+Vamos começar pelo problema mais imediato de quem já tem um projeto Elixir crescendo: **como
+organizá-lo** quando ele fica grande demais para uma única aplicação. É hora de conhecer as
+umbrella apps — e, principalmente, aprender **quando** (e quando não) usá-las.
+
+👉 [Umbrella apps e organização de projetos](./umbrella-e-organizacao)

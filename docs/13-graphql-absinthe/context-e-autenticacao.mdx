@@ -1,0 +1,532 @@
+---
+sidebar_position: 6
+title: "Context e autenticação"
+description: "Passar o usuario atual aos resolvers com o context do Absinthe e proteger campos com middleware."
+---
+
+# Context e autenticação
+
+Até agora, todos os nossos resolvers eram "anônimos": eles buscavam dados sem se importar com
+**quem** estava perguntando. Mas a maioria das APIs reais precisa saber **quem é o usuário da
+requisição** — para mostrar só os dados dele, para bloquear operações sem login, para registrar
+quem fez o quê. Nesta lição você vai aprender o mecanismo que o Absinthe oferece para isso: o
+**context**.
+
+:::note
+Atenção a um choque de nomes: aqui falamos do **context do Absinthe**, que é um espaço de dados
+por requisição. Ele **não** é o mesmo que os **contextos do Phoenix** (aqueles módulos como
+`Accounts` e `Blog` que organizam a lógica de domínio). Mesmo nome, conceitos diferentes. Sempre
+que escrevermos "context" nesta lição, é o do Absinthe.
+:::
+
+## 🎯 O que você vai aprender
+
+- O que é o **context do Absinthe** e por que ele é o lugar certo para o **usuário autenticado**.
+- Como um **plug** lê o token ou a sessão da requisição e **injeta** dados no context.
+- Como **todo resolver** acessa esses dados pelo **terceiro argumento** (`resolution.context`).
+- Como usar **middleware** do Absinthe para **proteger campos** sem repetir checagem em cada resolver.
+- Onde termina esta lição e onde começa a autenticação "de verdade" (tokens, OIDC) — no módulo 14.
+
+## 📖 O problema: resolvers não conhecem a requisição
+
+Um resolver, como vimos, é uma função com três argumentos. Até agora usamos só os dois primeiros:
+
+```elixir
+# parent (o objeto-pai), args (os argumentos do campo), resolution (a info da resolução)
+def listar_posts(_parent, _args, _resolution) do
+  {:ok, Blog.list_posts()}
+end
+```
+
+O resolver acima devolve **todos** os posts, para qualquer um. Mas e se quiséssemos devolver só
+os posts **do usuário logado**? O resolver precisaria de uma informação que **não** está nos
+`args` da consulta — afinal, o cliente não deveria poder dizer "sou o usuário 42" só passando um
+argumento. Essa informação precisa vir de um lugar **confiável**, calculado pelo servidor a
+partir do **token** ou da **sessão** da requisição HTTP.
+
+Esse "lugar confiável", no Absinthe, é o **context**: um mapa que o servidor preenche **antes**
+de a consulta rodar e que **todos** os resolvers podem ler. É exatamente onde colocamos o
+`current_user`.
+
+:::tip[Vindo de POO]
+Se você vem de **Spring Security**, isso é o `SecurityContextHolder` / o `Principal` que você
+recebe injetado no _controller_. Em **Rails (Devise)**, é o `current_user` que um `before_action`
+deixa pronto. Em ambos, um interceptador roda **antes** da sua lógica, autentica a requisição e
+**injeta** o usuário num lugar acessível.
+
+O context do Absinthe é a mesma ideia: um **plug** (o "interceptador" do Phoenix) roda primeiro,
+identifica o usuário e o coloca no context. A diferença é que aqui não há um objeto mutável
+global escondido — o context é um **mapa imutável**, passado explicitamente a cada resolver. Você
+sabe de onde o dado vem.
+:::
+
+## 📖 A peça 1: um plug que monta o context
+
+O fluxo tem duas metades. A primeira é um **plug** do Phoenix que roda no _pipeline_ da requisição,
+**antes** do Absinthe. Esse plug:
+
+1. lê o **token** (do header `authorization`) ou a **sessão**;
+2. descobre **qual usuário** aquele token representa;
+3. **guarda** o `current_user` no context do Absinthe usando `Absinthe.Plug.put_options/2`.
+
+```elixir
+# lib/meu_app_web/plugs/context.ex
+defmodule MeuAppWeb.Plugs.Context do
+  @behaviour Plug
+
+  import Plug.Conn
+
+  def init(opts), do: opts
+
+  def call(conn, _opts) do
+    context = build_context(conn)
+    Absinthe.Plug.put_options(conn, context: context)
+  end
+
+  # Lê o header "authorization: Bearer <token>", valida e devolve o usuário.
+  defp build_context(conn) do
+    with ["Bearer " <> token] <- get_req_header(conn, "authorization"),
+         {:ok, current_user} <- autenticar(token) do
+      %{current_user: current_user}
+    else
+      # Sem token, ou token inválido: context vazio (visitante anônimo).
+      _ -> %{}
+    end
+  end
+
+  # ILUSTRATIVO: aqui apenas simulamos a validação do token.
+  # A verificação real (tokens assinados, OIDC) vem no módulo 14.
+  defp autenticar("token-da-ana"), do: {:ok, %{id: 1, nome: "Ana", papel: :admin}}
+  defp autenticar("token-do-bob"), do: {:ok, %{id: 2, nome: "Bob", papel: :membro}}
+  defp autenticar(_), do: {:error, :token_invalido}
+end
+```
+
+Dois detalhes valem destaque:
+
+- O `with` é perfeito aqui: se **qualquer** etapa falhar (não veio header, ou o token é inválido),
+  caímos no `else` e devolvemos um context **vazio** (`%{}`). Isso representa um visitante
+  **anônimo** — e está tudo bem, porque a checagem de "precisa estar logado?" fica por conta do
+  resolver/middleware, não do plug.
+- `Absinthe.Plug.put_options(conn, context: context)` é a função-chave: é ela que entrega o mapa
+  ao Absinthe. **Esquecer essa linha** é o erro número um — o context fica vazio e os resolvers
+  nunca veem o usuário.
+
+:::warning
+O `build_context` acima é **propositalmente ilustrativo**: ele "valida" o token comparando strings
+fixas. Numa aplicação real você usaria tokens assinados (por exemplo, `Phoenix.Token` ou JWT) e
+buscaria o usuário no banco. O **mecanismo** de passar o usuário ao context é o mesmo — é isso que
+estamos aprendendo aqui. A autenticação completa é o tema do **módulo 14**.
+:::
+
+## 📖 Ligando o plug ao pipeline
+
+O plug precisa rodar **antes** do `Absinthe.Plug` na rota da API. No router, colocamos nosso
+plug no _pipeline_ `:api` (ou criamos um _pipeline_ próprio para o GraphQL):
+
+```elixir
+# lib/meu_app_web/router.ex
+defmodule MeuAppWeb.Router do
+  use MeuAppWeb, :router
+
+  pipeline :api do
+    plug :accepts, ["json"]
+    plug MeuAppWeb.Plugs.Context
+  end
+
+  scope "/api" do
+    pipe_through :api
+
+    # O forward "/" é ganancioso (casa qualquer caminho dentro de "/api"),
+    # então o "/graphiql" precisa vir ANTES — senão nunca seria alcançado.
+    forward "/graphiql", Absinthe.Plug.GraphiQL,
+      schema: MeuAppWeb.Schema,
+      interface: :playground
+
+    forward "/", Absinthe.Plug, schema: MeuAppWeb.Schema
+  end
+end
+```
+
+A ordem importa: como `MeuAppWeb.Plugs.Context` aparece **antes** do `forward` para o
+`Absinthe.Plug`, ele já deixou o `current_user` no context quando a consulta começar a rodar.
+
+## 📖 A peça 2: lendo o context no resolver
+
+Agora a segunda metade. Dentro de qualquer resolver, o context chega no **terceiro argumento** —
+aquele `resolution` que vínhamos ignorando. Ele é um `%Absinthe.Resolution{}`, e o que nos
+interessa é o campo `context`:
+
+```elixir
+# lib/meu_app_web/resolvers/post_resolver.ex
+defmodule MeuAppWeb.Resolvers.PostResolver do
+  alias MeuApp.Blog
+
+  # Antes: devolvia todos os posts.
+  # Agora: usa o current_user do context para devolver só os posts dele.
+  def meus_posts(_parent, _args, %{context: %{current_user: current_user}}) do
+    {:ok, Blog.list_posts_by_user(current_user.id)}
+  end
+
+  # Se não há current_user no context, esta cláusula casa e barra o acesso.
+  def meus_posts(_parent, _args, _resolution) do
+    {:error, "não autenticado"}
+  end
+end
+```
+
+Repare como o **pattern matching** faz o trabalho pesado: a primeira cláusula só casa quando o
+context **tem** um `current_user`; caso contrário, a segunda cláusula assume e devolve um erro.
+Isso é elegante para um resolver isolado — mas, como você já deve estar imaginando, repetir essas
+duas cláusulas em **todo** resolver protegido seria cansativo e fácil de esquecer. É aí que entra
+o middleware.
+
+:::note
+O context é só um **mapa**. Você pode colocar nele o que fizer sentido por requisição: o
+`current_user`, o idioma (`locale`), um `loader` do Dataloader (veremos na próxima lição), etc.
+Tudo o que o plug colocar lá estará disponível em `resolution.context` em **qualquer** resolver
+da árvore da consulta.
+:::
+
+## 📖 A peça 3: middleware para autorização
+
+Um **middleware** do Absinthe é um módulo que roda **em volta** da resolução de um campo — antes
+e/ou depois do resolver. É o ponto certo para uma regra transversal como "este campo exige login".
+Em vez de checar `current_user` na mão dentro de cada resolver, escrevemos a checagem **uma vez**,
+num middleware, e o aplicamos onde quisermos.
+
+Um middleware implementa o behaviour `Absinthe.Middleware`, que exige uma função `call/2`. Ela
+recebe a `resolution` e devolve uma `resolution` (possivelmente modificada):
+
+```elixir
+# lib/meu_app_web/middleware/require_auth.ex
+defmodule MeuAppWeb.Middleware.RequireAuth do
+  @behaviour Absinthe.Middleware
+
+  def call(resolution, _config) do
+    case resolution.context do
+      # Há usuário no context: deixa a resolução seguir normalmente.
+      %{current_user: _current_user} ->
+        resolution
+
+      # Não há: encerra a resolução com um erro, e o resolver nem chega a rodar.
+      _ ->
+        Absinthe.Resolution.put_result(resolution, {:error, "não autenticado"})
+    end
+  end
+end
+```
+
+A função `Absinthe.Resolution.put_result/2` é o que "curto-circuita" a resolução: quando ela
+define um resultado, o Absinthe **não** chama o resolver do campo. Ou seja, se não há
+`current_user`, o middleware barra o acesso e o resolver protegido nunca executa.
+
+### Aplicando o middleware num campo
+
+No schema, encadeamos o middleware **antes** do `resolve` do campo com a macro `middleware`:
+
+```elixir
+# lib/meu_app_web/schema.ex (trecho)
+object :user_queries do
+  @desc "Posts do usuário autenticado. Exige login."
+  field :meus_posts, list_of(:post) do
+    middleware MeuAppWeb.Middleware.RequireAuth
+    resolve &MeuAppWeb.Resolvers.PostResolver.meus_posts/3
+  end
+end
+```
+
+Agora o resolver `meus_posts/3` pode **assumir** que há um `current_user` no context — o
+middleware garante isso antes. O resolver volta a ter uma cláusula só, limpa:
+
+```elixir
+def meus_posts(_parent, _args, %{context: %{current_user: current_user}}) do
+  {:ok, Blog.list_posts_by_user(current_user.id)}
+end
+```
+
+:::tip[Vindo de POO]
+Pense no middleware como a anotação `@PreAuthorize("isAuthenticated()")` do Spring Security, ou um
+`before_action :authenticate_user!` do Rails: uma regra **declarativa** de autorização, colada ao
+campo/ação, que roda **antes** da lógica de negócio. A vantagem é a mesma: a regra fica num lugar
+só, é reutilizável e o resolver não se mistura com a lógica de segurança.
+
+A diferença "bem Elixir" é que o middleware é apenas uma função `resolution -> resolution`. Você
+encadeia middlewares como encadeia transformações num _pipe_: cada um recebe o estado da resolução
+e devolve um novo. Sem mágica, sem _proxy_ dinâmico — só dados entrando e saindo de funções.
+:::
+
+### Middleware com parâmetros: checando o papel
+
+Middlewares podem receber **configuração**. Um exemplo comum é exigir um **papel** específico
+(_role_), como `:admin`. O segundo argumento de `call/2` é justamente essa config:
+
+```elixir
+# lib/meu_app_web/middleware/require_role.ex
+defmodule MeuAppWeb.Middleware.RequireRole do
+  @behaviour Absinthe.Middleware
+
+  def call(resolution, papel_exigido) do
+    case resolution.context do
+      %{current_user: %{papel: ^papel_exigido}} ->
+        resolution
+
+      %{current_user: _outro_papel} ->
+        Absinthe.Resolution.put_result(resolution, {:error, "permissão insuficiente"})
+
+      _ ->
+        Absinthe.Resolution.put_result(resolution, {:error, "não autenticado"})
+    end
+  end
+end
+```
+
+Note o **pin** (`^papel_exigido`): ele compara o papel do usuário com o valor que veio na config,
+em vez de religar a variável. E aplicamos passando o papel como segundo elemento da tupla:
+
+```elixir
+field :painel_admin, :admin_data do
+  middleware MeuAppWeb.Middleware.RequireRole, :admin
+  resolve &MeuAppWeb.Resolvers.AdminResolver.painel/3
+end
+```
+
+## 🧪 Na prática
+
+Vamos ver o fluxo de ponta a ponta. O _setup_ assume um projeto Phoenix com Absinthe já
+configurado (como na primeira lição do módulo).
+
+**1. Crie os arquivos** dos plugs e middlewares mostrados acima (`context.ex`,
+`require_auth.ex`, `require_role.ex`).
+
+**2. Ligue o plug** no _pipeline_ `:api` do router, antes do `forward` para o `Absinthe.Plug`.
+
+**3. Suba o servidor**:
+
+```bash
+mix phx.server
+```
+
+**4. Faça uma consulta SEM token** (visitante anônimo) e veja o erro do middleware. Usando `curl`:
+
+```bash
+curl -s -X POST http://localhost:4000/api \
+  -H "Content-Type: application/json" \
+  -d '{"query": "{ meusPosts { id titulo } }"}'
+```
+
+A resposta traz o erro do `RequireAuth`:
+
+```json
+{
+  "data": { "meusPosts": null },
+  "errors": [{ "message": "não autenticado", "path": ["meusPosts"] }]
+}
+```
+
+**5. Faça a MESMA consulta COM o token** (header `authorization`). O middleware deixa passar e o
+resolver enxerga o `current_user`:
+
+```bash
+curl -s -X POST http://localhost:4000/api \
+  -H "Content-Type: application/json" \
+  -H "authorization: Bearer token-da-ana" \
+  -d '{"query": "{ meusPosts { id titulo } }"}'
+```
+
+Agora a resposta vem com os posts da Ana — porque o plug colocou `%{id: 1, nome: "Ana", ...}` no
+context e o resolver usou `current_user.id` para filtrar.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Esquecer de chamar `Absinthe.Plug.put_options/2` no plug.** Sem essa linha, o mapa que você
+montou em `build_context` **não chega** ao Absinthe: o context fica vazio e todo
+`resolution.context` vem sem o `current_user`. É o erro mais frequente — e silencioso, porque
+nada "quebra": os resolvers simplesmente acham que ninguém está logado.
+
+```elixir
+# ERRADO: monta o context e... joga fora.
+def call(conn, _opts) do
+  _context = build_context(conn)
+  conn
+end
+
+# CERTO: entrega o context ao Absinthe.
+def call(conn, _opts) do
+  context = build_context(conn)
+  Absinthe.Plug.put_options(conn, context: context)
+end
+```
+:::
+
+Outros tropeços frequentes:
+
+- **Checar autenticação na mão em cada resolver.** Espalhar `if current_user` por dezenas de
+  resolvers é repetitivo e fácil de esquecer em um deles — justamente o que abre uma brecha. Use
+  um **middleware** e centralize a regra em um lugar só.
+- **Confiar em argumentos para identificar o usuário.** Nunca aceite um `user_id` vindo nos `args`
+  da consulta como prova de identidade — o cliente pode mentir. A identidade vem do **context**,
+  que o servidor preenche a partir do token, não dos argumentos.
+- **Colocar o plug DEPOIS do `Absinthe.Plug`.** A ordem no _pipeline_ importa: se o seu plug de
+  context rodar depois, o Absinthe já terá processado a consulta sem o usuário. O plug de context
+  vem **antes**.
+- **Confundir o context do Absinthe com os contextos do Phoenix.** São coisas diferentes (veja a
+  nota no início). O context do Absinthe é um mapa por requisição; os contextos do Phoenix são
+  módulos de domínio (`Accounts`, `Blog`).
+- **Pensar que isto é autenticação completa.** O `build_context` ilustrativo só compara strings.
+  A validação real de tokens, sessões e OIDC é o tema do **módulo 14** — aqui aprendemos o
+  **mecanismo** de transportar o usuário até os resolvers.
+
+## ✏️ Exercícios
+
+Os exercícios são "de papel e caneta": você não precisa de um projeto rodando para resolvê-los,
+só raciocinar sobre o mecanismo. Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** No resolver abaixo, complete o pattern matching para extrair o `current_user` do
+terceiro argumento e devolver `{:ok, current_user}`:
+
+```elixir
+def perfil(_parent, _args, __________) do
+  {:ok, __________}
+end
+```
+
+**2. 🟢** Escreva uma função `call/2` de um middleware `RequireAuth` que: deixa a resolução
+seguir se houver `current_user` no context, e a encerra com `{:error, "não autenticado"}` caso
+contrário. (Use `Absinthe.Resolution.put_result/2`.)
+
+**3. 🟡** No `field :meus_pedidos` de um schema, mostre como **encadear** o middleware
+`RequireAuth` antes do `resolve` que aponta para `&PedidoResolver.meus_pedidos/3`.
+
+**4. 🟡** Escreva o trecho do **plug de context** que: lê o header `authorization` no formato
+`Bearer <token>`, e — se o token existir — coloca `%{current_user: usuario}` no context via
+`Absinthe.Plug.put_options/2`. Pode supor uma função `autenticar(token)` que devolve
+`{:ok, usuario}` ou `{:error, _}`.
+
+**5. 🔴** Escreva um middleware `RequireRole` que receba o papel exigido como segundo argumento e:
+deixe passar se o `current_user` tiver **exatamente** aquele papel; devolva
+`{:error, "permissão insuficiente"}` se o usuário existir mas tiver outro papel; e
+`{:error, "não autenticado"}` se não houver usuário. Explique por que usamos o operador **pin**
+no padrão do papel.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+def perfil(_parent, _args, %{context: %{current_user: current_user}}) do
+  {:ok, current_user}
+end
+```
+
+O context chega no terceiro argumento; desestruturamos `%{context: %{current_user: current_user}}`
+para puxar o usuário direto na cabeça da função.
+
+**2.**
+
+```elixir
+defmodule MeuAppWeb.Middleware.RequireAuth do
+  @behaviour Absinthe.Middleware
+
+  def call(resolution, _config) do
+    case resolution.context do
+      %{current_user: _current_user} ->
+        resolution
+
+      _ ->
+        Absinthe.Resolution.put_result(resolution, {:error, "não autenticado"})
+    end
+  end
+end
+```
+
+Quando o middleware chama `put_result`, o Absinthe não executa o resolver do campo — o acesso é
+barrado antes.
+
+**3.**
+
+```elixir
+field :meus_pedidos, list_of(:pedido) do
+  middleware MeuAppWeb.Middleware.RequireAuth
+  resolve &MeuAppWeb.Resolvers.PedidoResolver.meus_pedidos/3
+end
+```
+
+O `middleware` vem **antes** do `resolve`: ele roda primeiro e só deixa o resolver executar se a
+autenticação passar.
+
+**4.**
+
+```elixir
+def call(conn, _opts) do
+  context = build_context(conn)
+  Absinthe.Plug.put_options(conn, context: context)
+end
+
+defp build_context(conn) do
+  with ["Bearer " <> token] <- Plug.Conn.get_req_header(conn, "authorization"),
+       {:ok, usuario} <- autenticar(token) do
+    %{current_user: usuario}
+  else
+    _ -> %{}
+  end
+end
+```
+
+O `with` lê o header e valida o token; se qualquer etapa falhar, o `else` devolve `%{}` (visitante
+anônimo). O essencial é o `put_options` entregando o mapa ao Absinthe.
+
+**5.**
+
+```elixir
+defmodule MeuAppWeb.Middleware.RequireRole do
+  @behaviour Absinthe.Middleware
+
+  def call(resolution, papel_exigido) do
+    case resolution.context do
+      %{current_user: %{papel: ^papel_exigido}} ->
+        resolution
+
+      %{current_user: _outro} ->
+        Absinthe.Resolution.put_result(resolution, {:error, "permissão insuficiente"})
+
+      _ ->
+        Absinthe.Resolution.put_result(resolution, {:error, "não autenticado"})
+    end
+  end
+end
+```
+
+Usamos o **pin** (`^papel_exigido`) porque queremos **comparar** o papel do usuário com o valor
+que veio na config — não religar a variável. Sem o pin, `papel: papel_exigido` ligaria qualquer
+papel à variável e a primeira cláusula casaria sempre, deixando todo mundo passar. O pin transforma
+o padrão em uma checagem de igualdade.
+
+</details>
+
+## 📎 Resumo
+
+- O **context do Absinthe** é um **mapa por requisição** (não confundir com os contextos do
+  Phoenix), e é o lugar certo para o **usuário autenticado**.
+- Um **plug** do Phoenix roda antes do Absinthe, lê o token/sessão e injeta o `current_user` no
+  context com **`Absinthe.Plug.put_options(conn, context: ...)`**.
+- Todo resolver acessa esses dados pelo **terceiro argumento**, em **`resolution.context`** —
+  normalmente desestruturado direto na cabeça da função.
+- Para **autorização**, use **middleware** (`Absinthe.Middleware`): uma função
+  `resolution -> resolution` que pode **curto-circuitar** o campo com
+  `Absinthe.Resolution.put_result/2`. Aplique com a macro `middleware` antes do `resolve`.
+- Middleware com config (segundo argumento de `call/2`) permite regras parametrizadas, como exigir
+  um **papel** específico.
+- Centralize a checagem no middleware em vez de repeti-la em cada resolver — e nunca confie em
+  argumentos para identificar quem é o usuário.
+
+## ➡️ Próximos passos
+
+Com o `current_user` e a autorização no lugar, nossa API já sabe **quem** pergunta e **o que** pode
+ver. Mas há um custo escondido quando os resolvers buscam dados relacionados (os posts de um
+usuário, os comentários de um post): cada relação pode disparar uma nova consulta ao banco — o
+famoso problema **N+1**. Na próxima lição vamos resolvê-lo de forma elegante com o **Dataloader**.
+
+👉 [Dataloader e o problema N+1](./dataloader-n-mais-1)

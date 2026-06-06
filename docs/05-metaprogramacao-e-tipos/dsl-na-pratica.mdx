@@ -1,0 +1,569 @@
+---
+sidebar_position: 5
+title: "Construindo uma DSL na prática"
+description: "O padrão clássico de DSL em Elixir: uma macro de entrada que acumula definições em atributos de módulo e um @before_compile que gera as funções finais."
+---
+
+# Construindo uma DSL na prática
+
+Você já viu macros, AST e `use`/`__using__` nas lições anteriores. Agora vamos juntar tudo
+para construir uma **DSL** (Domain-Specific Language) — uma "minilinguagem" declarativa que
+deixa o código de quem usa a sua biblioteca parecer com uma **descrição** do problema, não
+com uma sequência de chamadas de função. Se você já escreveu `field :nome, :string` num
+`Ecto.Schema`, ou anotações como `@Entity` e `@Column` numa classe Java/C#, já consumiu uma
+DSL. Aqui você vai estar **do outro lado**: construindo uma.
+
+A boa notícia é que quase toda DSL séria do ecossistema (Ecto, Absinthe, Phoenix Router)
+usa **o mesmo esqueleto**. Aprender esse esqueleto uma vez destrava a leitura do código de
+todas elas.
+
+## 🎯 O que você vai aprender
+
+- O padrão canônico de DSL: **macro de entrada que acumula** + **`@before_compile` que gera**.
+- Por que usamos **atributos de módulo como acumuladores** (`Module.register_attribute/3`).
+- Como `@before_compile` injeta funções **depois** que o corpo do módulo já foi lido.
+- Construir, do zero e completo, um mini-validador de structs no estilo declarativo.
+- Como Ecto (`schema`/`field`) e Absinthe (`object`/`field`) usam exatamente esse esqueleto.
+- **Quando NÃO criar uma DSL** — o custo escondido em legibilidade e depuração.
+
+## 📖 O problema: do imperativo ao declarativo
+
+Imagine que queremos validar structs. Sem DSL, cada módulo escreveria a validação na mão:
+
+```elixir
+defmodule Usuario do
+  defstruct [:nome, :email, :idade]
+
+  def validate(%__MODULE__{} = u) do
+    erros = []
+    erros = if u.nome in [nil, ""], do: [{:nome, "é obrigatório"} | erros], else: erros
+    erros = if u.email in [nil, ""], do: [{:email, "é obrigatório"} | erros], else: erros
+    # ... repetido para cada campo, em cada módulo ...
+    if erros == [], do: :ok, else: {:error, erros}
+  end
+end
+```
+
+Isso é repetitivo e fácil de errar. O que queremos é **declarar** as regras e deixar a
+biblioteca **gerar** o `validate/1`:
+
+```elixir
+defmodule Usuario do
+  use Validador
+
+  validacao do
+    campo :nome, obrigatorio: true
+    campo :email, obrigatorio: true, formato: ~r/@/
+    campo :idade, min: 0
+  end
+end
+```
+
+Repare na mudança de mentalidade: o segundo bloco **descreve as regras**; ele não diz *como*
+validar, só *o quê*. Esse é o coração de uma DSL declarativa. Nossa missão agora é fazer
+`use Validador` + `validacao do ... end` + `campo ...` gerarem aquele `validate/1` chato
+automaticamente.
+
+## 📖 O esqueleto: acumular, depois gerar
+
+O padrão tem **três peças** que sempre aparecem juntas:
+
+1. **`__using__`** — disparado por `use Validador`. Ele **prepara o terreno**: registra um
+   atributo de módulo que servirá de "caixa" para acumular as definições, e agenda o
+   `@before_compile`.
+2. **A macro de entrada** (`campo/2`) — chamada pelo usuário várias vezes. Cada chamada
+   **empurra** uma definição para dentro da caixa. Ela **não gera função nenhuma ainda**; só
+   acumula dados.
+3. **`@before_compile`** — um gancho que roda **no fim**, quando o módulo do usuário já foi
+   todo lido. Aí ele olha a caixa cheia e **gera de uma vez** a função `validate/1`.
+
+```text
+use Validador  ──►  __using__   (cria a caixa @campos, agenda before_compile)
+campo :nome ... ──►  acumula  ──►  @campos = [nome | ...]
+campo :email... ──►  acumula  ──►  @campos = [email, nome | ...]
+(fim do módulo) ──►  before_compile  ──►  gera  def validate(struct), do: ...
+```
+
+:::note Por que dois passos (acumular e só depois gerar)?
+Porque no instante em que `campo :nome` roda, o compilador **ainda não viu** os campos
+seguintes. Se cada `campo` tentasse gerar a função `validate/1` ali na hora, teríamos uma
+função por campo, sobrescrevendo as anteriores. Acumulando primeiro e gerando **uma vez no
+final**, a função `validate/1` enxerga **todos** os campos juntos. É o mesmo motivo pelo qual
+o Ecto consegue gerar um `__schema__/1` que conhece o schema **inteiro**.
+:::
+
+## 📖 Peça 1: `__using__` prepara a caixa
+
+`use Validador` injeta o resultado de `__using__/1`. Nele fazemos três coisas:
+
+```elixir
+defmodule Validador do
+  defmacro __using__(_opts) do
+    quote do
+      import Validador, only: [validacao: 1, campo: 2]
+
+      # 1. Registra um atributo "acumulador": cada @campos += valor empilha em vez de sobrescrever.
+      Module.register_attribute(__MODULE__, :campos, accumulate: true)
+
+      # 2. Agenda: "no fim deste módulo, chame Validador.__before_compile__/1".
+      @before_compile Validador
+    end
+  end
+end
+```
+
+Dois detalhes cruciais:
+
+- `Module.register_attribute(__MODULE__, :campos, accumulate: true)` muda o comportamento de
+  `@campos`. Normalmente, `@campos algo` **sobrescreve** o valor anterior. Com
+  `accumulate: true`, cada `@campos algo` **acrescenta** a uma lista — exatamente o que
+  precisamos para empilhar várias definições de campo.
+- `@before_compile Validador` diz ao compilador: "antes de fechar este módulo, injete também
+  o que a macro `Validador.__before_compile__/1` devolver". É o nosso gancho de geração final.
+
+:::note `__MODULE__` aqui é o módulo do usuário
+Como esse `quote` é injetado **dentro** de `Usuario` (via `use`), o `__MODULE__` dali se
+expande para `Usuario`, não para `Validador`. Estamos registrando o atributo e o gancho **no
+módulo de quem chamou** — é assim que cada módulo ganha sua própria caixa de campos.
+:::
+
+## 📖 Peça 2: `campo/2` acumula
+
+Agora a macro que o usuário chama repetidamente. Cada chamada só precisa **guardar** o nome
+do campo e as opções no acumulador:
+
+```elixir
+defmodule Validador do
+  # ... __using__ acima ...
+
+  defmacro campo(nome, opts \\ []) do
+    quote do
+      # Empilha {nome, opts} no acumulador @campos do módulo do usuário.
+      @campos {unquote(nome), unquote(opts)}
+    end
+  end
+end
+```
+
+Quando o usuário escreve `campo :nome, obrigatorio: true`, isso expande para
+`@campos {:nome, [obrigatorio: true]}`. Como `@campos` foi registrado com
+`accumulate: true`, cada chamada **empurra** uma tupla. Ao final, dentro de `Usuario`,
+`@campos` vale algo como:
+
+```elixir
+[{:idade, [min: 0]}, {:email, [obrigatorio: true, formato: ~r/@/]}, {:nome, [obrigatorio: true]}]
+```
+
+:::info A ordem vem invertida — e isso importa
+Atributos acumuladores empilham na **frente** (como `[novo | resto]`), então a lista final
+fica na **ordem inversa** de declaração. Se a ordem das mensagens de erro importar, use
+`Enum.reverse/1` na hora de gerar. Vamos fazer isso na próxima peça.
+:::
+
+E `validacao/1`? Ela é só "açúcar": um bloco `do ... end` que agrupa visualmente os campos.
+Tecnicamente nem precisaríamos dela, mas ela deixa a DSL mais bonita e dá um lugar natural
+para o `do`-block. Sua implementação é trivial — ela apenas **executa** o bloco recebido (que
+por dentro é uma sequência de chamadas a `campo/2`):
+
+```elixir
+defmacro validacao(do: bloco) do
+  # Apenas reemite o bloco; as chamadas a campo/2 lá dentro fazem o acúmulo.
+  bloco
+end
+```
+
+## 📖 Peça 3: `@before_compile` gera o `validate/1`
+
+Chegou a geração. A macro `__before_compile__/1` recebe o **ambiente** de compilação e tem
+acesso ao atributo `@campos` já cheio, via `Module.get_attribute/2`. Com a lista de campos em
+mãos, montamos a função `validate/1`:
+
+```elixir
+defmodule Validador do
+  # ... __using__ e campo/2 acima ...
+
+  defmacro __before_compile__(env) do
+    # Lê o acumulador no momento da compilação e reverte para a ordem de declaração.
+    campos =
+      env.module
+      |> Module.get_attribute(:campos)
+      |> Enum.reverse()
+
+    quote do
+      def validate(struct) do
+        # `unquote(Macro.escape(campos))` injeta a lista de campos como DADO no código gerado.
+        erros =
+          Enum.flat_map(unquote(Macro.escape(campos)), fn {nome, opts} ->
+            valor = Map.get(struct, nome)
+            Validador.checar_campo(nome, valor, opts)
+          end)
+
+        if erros == [], do: :ok, else: {:error, erros}
+      end
+    end
+  end
+
+  # Função normal (runtime) que aplica as regras de um campo. Mantê-la fora do `quote`
+  # deixa a macro pequena e a lógica testável sem metaprogramação.
+  def checar_campo(nome, valor, opts) do
+    Enum.flat_map(opts, fn
+      {:obrigatorio, true} when valor in [nil, ""] -> [{nome, "é obrigatório"}]
+      {:formato, regex} when is_binary(valor) ->
+        if Regex.match?(regex, valor), do: [], else: [{nome, "tem formato inválido"}]
+      {:min, m} when is_number(valor) ->
+        if valor >= m, do: [], else: [{nome, "deve ser >= #{m}"}]
+      _ -> []
+    end)
+  end
+end
+```
+
+Três pontos que valem ouro:
+
+- **`Macro.escape/1`** é essencial. `campos` é uma lista de dados que existe **em tempo de
+  compilação**. Para "costurar" esse dado dentro do código gerado (que rodará depois),
+  precisamos transformá-lo em AST literal. `Macro.escape/1` faz isso: pega o valor e devolve a
+  AST que, ao ser avaliada, reconstrói aquele valor. Sem ele, o `unquote` tentaria interpretar
+  a lista como código e quebraria.
+- A lógica de verdade mora em **`checar_campo/3`**, uma função **normal** (não macro). A macro
+  só **gera a casca**; o trabalho fica numa função comum, fácil de testar e ler. Essa é uma
+  regra de ouro: **gere o mínimo de código possível**; delegue o resto a funções normais.
+- O `validate/1` final é gerado **uma vez**, conhecendo **todos** os campos — exatamente o que
+  o padrão acumular-depois-gerar nos compra.
+
+## 📖 Como Ecto e Absinthe usam esse mesmo esqueleto
+
+Você acabou de construir, em miniatura, o que as grandes DSLs do ecossistema fazem:
+
+| Peça do padrão | No nosso `Validador` | No `Ecto.Schema` | No Absinthe |
+|---|---|---|---|
+| `use` que prepara | `use Validador` | `use Ecto.Schema` | `use Absinthe.Schema` |
+| Atributo acumulador | `@campos` | `@ecto_fields`, `@ecto_assocs`... | `@absinthe_blueprint` |
+| Macro de entrada | `campo :nome, ...` | `field :nome, :string` | `field :name, :string` |
+| Bloco agrupador | `validacao do ... end` | `schema "tabela" do ... end` | `object :user do ... end` |
+| Geração no fim | `@before_compile` gera `validate/1` | gera `__schema__/1`, `__struct__`... | gera o blueprint do schema GraphQL |
+
+Quando você escreve `field :nome, :string` no Ecto, **não** está chamando uma função que faz
+algo na hora — está **acumulando** uma definição que o `@before_compile` do Ecto vai usar
+para gerar o `defstruct`, a função `__schema__/1` (que responde "quais são os campos?") e o
+casting de changesets. É **literalmente** o padrão desta lição, só que muito mais completo.
+
+:::tip[Vindo de POO]
+Em Java/C# você decoraria uma classe com **anotações** (`@Entity`, `@Column(nullable=false)`)
+e um framework (Hibernate/EF) leria essas anotações via **reflexão em tempo de execução**
+para montar o mapeamento. O resultado se parece: a classe vira uma **descrição declarativa**.
+
+A diferença de fundo é **quando** a mágica acontece. Anotações Java são **metadados passivos**
+lidos em runtime por reflexão — há um custo a cada execução e o framework precisa varrer
+classes. No Elixir, a DSL roda **em tempo de compilação**: `campo :nome` é código que executa
+durante o `compile`, acumulando dados, e o `@before_compile` **gera funções reais** que ficam
+"queimadas" no módulo. Em runtime não há reflexão nem varredura: só funções comuns,
+rápidas. É a diferença entre "anotar dados para alguém ler depois" e "executar código que
+escreve outro código agora".
+:::
+
+## 🧪 Experimente no IEx
+
+Salve tudo num arquivo `validador.exs` e carregue com `iex validador.exs`:
+
+```elixir
+defmodule Validador do
+  defmacro __using__(_opts) do
+    quote do
+      import Validador, only: [validacao: 1, campo: 2]
+      Module.register_attribute(__MODULE__, :campos, accumulate: true)
+      @before_compile Validador
+    end
+  end
+
+  defmacro validacao(do: bloco), do: bloco
+
+  defmacro campo(nome, opts \\ []) do
+    quote do
+      @campos {unquote(nome), unquote(opts)}
+    end
+  end
+
+  defmacro __before_compile__(env) do
+    campos = env.module |> Module.get_attribute(:campos) |> Enum.reverse()
+
+    quote do
+      def validate(struct) do
+        erros =
+          Enum.flat_map(unquote(Macro.escape(campos)), fn {nome, opts} ->
+            Validador.checar_campo(nome, Map.get(struct, nome), opts)
+          end)
+
+        if erros == [], do: :ok, else: {:error, erros}
+      end
+    end
+  end
+
+  def checar_campo(nome, valor, opts) do
+    Enum.flat_map(opts, fn
+      {:obrigatorio, true} when valor in [nil, ""] -> [{nome, "é obrigatório"}]
+      {:formato, regex} when is_binary(valor) ->
+        if Regex.match?(regex, valor), do: [], else: [{nome, "tem formato inválido"}]
+      {:min, m} when is_number(valor) ->
+        if valor >= m, do: [], else: [{nome, "deve ser >= #{m}"}]
+      _ -> []
+    end)
+  end
+end
+
+defmodule Usuario do
+  use Validador
+  defstruct [:nome, :email, :idade]
+
+  validacao do
+    campo :nome, obrigatorio: true
+    campo :email, obrigatorio: true, formato: ~r/@/
+    campo :idade, min: 0
+  end
+end
+```
+
+Agora explore no prompt:
+
+```elixir
+# 1. Um usuário válido passa por todas as regras
+iex> Usuario.validate(%Usuario{nome: "Ana", email: "ana@x.com", idade: 30})
+:ok
+
+# 2. Campos faltando e formato inválido geram a lista de erros
+iex> Usuario.validate(%Usuario{nome: "", email: "ana-sem-arroba", idade: -1})
+{:error, [nome: "é obrigatório", email: "tem formato inválido", idade: "deve ser >= 0"]}
+
+# 3. A função validate/1 foi REALMENTE gerada — ela existe no módulo
+iex> function_exported?(Usuario, :validate, 1)
+true
+
+# 4. Espie o atributo acumulado... ah, espera: em runtime ele não existe mais!
+#    Atributos de módulo só vivem na COMPILAÇÃO. Em runtime sobrou só a função gerada.
+iex> Usuario.validate(%Usuario{nome: "Bia", email: "bia@x.com", idade: 0})
+:ok
+```
+
+O passo 3 prova o ponto central: não existe "framework lendo anotações" em runtime — existe
+uma função `validate/1` de carne e osso, gerada na compilação. O passo 4 reforça: o atributo
+`@campos` era um andaime de compilação; ele cumpriu seu papel (alimentar o `@before_compile`)
+e desapareceu.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Esquecer `accumulate: true`.** Sem `Module.register_attribute(__MODULE__, :campos,
+  accumulate: true)`, cada `@campos {...}` **sobrescreve** o anterior, e só o **último** campo
+  sobrevive. O sintoma é traiçoeiro: a DSL "funciona", mas só valida o último campo declarado.
+  Sempre registre o atributo como acumulador.
+
+- **Esquecer `Macro.escape/1` ao injetar dados.** Se você fizer `unquote(campos)` em vez de
+  `unquote(Macro.escape(campos))`, o erro típico é:
+  ```
+  ** (CompileError) ... invalid quoted expression: ~r/@/
+  ```
+  O `unquote` espera **AST**, mas você deu **dados**. Estruturas como `~r/@/` (regex), mapas e
+  tuplas de mais de dois elementos **não** são AST válida; por isso o `unquote` da lista de
+  campos quebra. `Macro.escape/1` converte esses dados em AST.
+
+- **`@before_compile` apontando para o módulo errado.** `@before_compile Validador` exige que
+  `Validador` defina `__before_compile__/1`. Se você escrever `@before_compile __MODULE__`
+  dentro do `__using__`, estará pedindo que o **módulo do usuário** tenha essa macro — e o
+  erro será algo como `undefined function __before_compile__/1`. O alvo do `@before_compile`
+  é sempre o **módulo da DSL**.
+
+- **Chamar a macro de entrada fora do `use`.** Se o usuário escrever `campo :x` sem ter feito
+  `use Validador` antes, o `import` nunca aconteceu e o erro é
+  `undefined function campo/2`. A macro de entrada só existe **depois** do `use`.
+
+- **Tentar gerar a função a cada `campo`.** Se você puser o `def validate` dentro de `campo/2`
+  (em vez de acumular), cada campo redefine `validate/1`, e o compilador avisa:
+  `warning: this clause for validate/1 cannot match because a previous clause always matches`.
+  Acumule e gere **uma vez** no `@before_compile`.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Reaproveite o `Validador` da lição.
+
+**1. 🟢** Adicione uma regra `max: n` ao `checar_campo/3`, que falha com a mensagem
+`"deve ser <= n"` quando o valor numérico for **maior que** `n`. Teste com um campo
+`campo :idade, max: 120`.
+
+**2. 🟡** Crie uma macro `tabela/1` (no estilo do `schema "..."` do Ecto) que receba o **nome
+da tabela** como string e o acumule num atributo `@tabela` (este **não** é acumulador — é um
+valor único). Faça o `@before_compile` gerar também uma função `__tabela__()` que devolve esse
+nome. Dica: registre/escreva `@tabela nome` no `__using__` ou via uma macro própria, e leia
+com `Module.get_attribute(env.module, :tabela)` no `before_compile`.
+
+**3. 🟡** A lista de erros sai na ordem de declaração graças ao `Enum.reverse/1`. Remova o
+`Enum.reverse/1` do `__before_compile__` e observe a ordem dos erros no exemplo do IEx.
+Explique por que ela inverte.
+
+**4. 🔴** Estenda a DSL com `campo :tags, lista_de: :string`: a regra deve falhar se o valor
+não for uma lista **ou** se algum elemento não for uma string, com a mensagem
+`"deve ser uma lista de strings"`. Depois, escreva uma função `Validador.valido?/1` que receba
+uma struct e devolva `true`/`false` chamando `validate/1` por baixo.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Basta uma cláusula nova no `Enum.flat_map` de `checar_campo/3`:
+
+```elixir
+def checar_campo(nome, valor, opts) do
+  Enum.flat_map(opts, fn
+    {:obrigatorio, true} when valor in [nil, ""] -> [{nome, "é obrigatório"}]
+    {:formato, regex} when is_binary(valor) ->
+      if Regex.match?(regex, valor), do: [], else: [{nome, "tem formato inválido"}]
+    {:min, m} when is_number(valor) ->
+      if valor >= m, do: [], else: [{nome, "deve ser >= #{m}"}]
+    {:max, m} when is_number(valor) ->
+      if valor <= m, do: [], else: [{nome, "deve ser <= #{m}"}]
+    _ -> []
+  end)
+end
+```
+
+```elixir
+# campo :idade, max: 120  ->
+Usuario.validate(%Usuario{nome: "Ana", email: "a@x.com", idade: 200})
+# => {:error, [idade: "deve ser <= 120"]}
+```
+
+**2.** Registramos `@tabela` como atributo comum (não acumulador) e geramos `__tabela__/0`:
+
+```elixir
+defmacro __using__(_opts) do
+  quote do
+    import Validador, only: [validacao: 1, campo: 2, tabela: 1]
+    Module.register_attribute(__MODULE__, :campos, accumulate: true)
+    @before_compile Validador
+  end
+end
+
+defmacro tabela(nome) do
+  quote do
+    @tabela unquote(nome)
+  end
+end
+
+defmacro __before_compile__(env) do
+  campos = env.module |> Module.get_attribute(:campos) |> Enum.reverse()
+  tabela = Module.get_attribute(env.module, :tabela)
+
+  quote do
+    def __tabela__, do: unquote(tabela)
+
+    def validate(struct) do
+      erros =
+        Enum.flat_map(unquote(Macro.escape(campos)), fn {nome, opts} ->
+          Validador.checar_campo(nome, Map.get(struct, nome), opts)
+        end)
+
+      if erros == [], do: :ok, else: {:error, erros}
+    end
+  end
+end
+```
+
+Uso e teste:
+
+```elixir
+defmodule Produto do
+  use Validador
+  defstruct [:nome]
+  tabela "produtos"
+  validacao do: campo(:nome, obrigatorio: true)
+end
+
+Produto.__tabela__() # => "produtos"
+```
+
+Note que `nome` (string `"produtos"`) é um literal simples; por isso o `unquote(tabela)`
+funciona **sem** `Macro.escape/1`. Já a lista de campos, por ser estrutura composta, precisa
+do escape.
+
+**3.** Removido o `Enum.reverse/1`, a saída do exemplo 2 do IEx vira:
+
+```elixir
+{:error, [idade: "deve ser >= 0", email: "tem formato inválido", nome: "é obrigatório"]}
+```
+
+A ordem **inverte** porque atributos com `accumulate: true` empilham cada novo valor na
+**frente** da lista (semelhante a `[novo | resto]`), que é a operação barata em listas
+ligadas. Como `:nome` foi declarado primeiro, ele acaba **no fim** da lista acumulada. O
+`Enum.reverse/1` restaura a ordem de declaração.
+
+**4.** Cláusula nova em `checar_campo/3` e a função `valido?/1`:
+
+```elixir
+def checar_campo(nome, valor, opts) do
+  Enum.flat_map(opts, fn
+    {:obrigatorio, true} when valor in [nil, ""] -> [{nome, "é obrigatório"}]
+    {:formato, regex} when is_binary(valor) ->
+      if Regex.match?(regex, valor), do: [], else: [{nome, "tem formato inválido"}]
+    {:min, m} when is_number(valor) ->
+      if valor >= m, do: [], else: [{nome, "deve ser >= #{m}"}]
+    {:lista_de, :string} ->
+      if is_list(valor) and Enum.all?(valor, &is_binary/1),
+        do: [],
+        else: [{nome, "deve ser uma lista de strings"}]
+    _ -> []
+  end)
+end
+
+def valido?(%mod{} = struct), do: mod.validate(struct) == :ok
+```
+
+Note que `validate/1` é gerada **no módulo do usuário** (`Post`), não em `Validador`. Por
+isso `valido?/1` casa o módulo da struct (`%mod{}`) e despacha para `mod.validate(struct)`.
+
+```elixir
+defmodule Post do
+  use Validador
+  defstruct [:tags]
+  validacao do: campo(:tags, lista_de: :string)
+end
+
+Validador.valido?(%Post{tags: ["elixir", "dsl"]}) # => true
+Validador.valido?(%Post{tags: ["ok", 123]})       # => false
+Validador.valido?(%Post{tags: "nao-e-lista"})      # => false
+```
+
+</details>
+
+## 📌 Resumo
+
+- O padrão canônico de DSL em Elixir tem **três peças**: `__using__` prepara, a **macro de
+  entrada acumula** e o **`@before_compile` gera** as funções finais.
+- `Module.register_attribute(mod, :nome, accumulate: true)` transforma `@nome valor` num
+  **empilhamento** em lista — a base para coletar várias declarações.
+- `@before_compile Mod` agenda a injeção de código **depois** que o corpo do módulo foi lido,
+  quando o acumulador já está completo.
+- `Module.get_attribute(env.module, :nome)` lê o acumulador na hora da geração; a ordem vem
+  **invertida** (use `Enum.reverse/1`).
+- `Macro.escape/1` é obrigatório para injetar **dados de compilação** dentro do código
+  gerado — ele transforma valor em AST literal.
+- **Gere o mínimo**: deixe a lógica de verdade em funções normais (como `checar_campo/3`),
+  fáceis de testar; a macro só monta a casca.
+- Ecto (`schema`/`field`), Absinthe (`object`/`field`) e o Phoenix Router usam **exatamente**
+  esse esqueleto, em escala maior.
+
+:::warning Honestidade de escopo: DSL custa caro
+DSLs são poderosas, mas **pagam em legibilidade e depuração**. Quem lê `campo :nome,
+obrigatorio: true` não vê o `validate/1` gerado — para entender o comportamento, precisa
+**conhecer a DSL**, e stack traces apontam para código que ninguém escreveu à mão. A regra
+prática: **só crie uma DSL quando o ganho declarativo for grande e o público amplo** (uma
+biblioteca reutilizada por muitos módulos). Para código de aplicação comum, **funções normais
+e dados explícitos quase sempre vencem** — são mais fáceis de ler, testar e depurar. Macro é
+a última ferramenta a sacar, não a primeira.
+:::
+
+## ➡️ Próximos passos
+
+Você fechou o ciclo da metaprogramação: macros, AST, `use` e DSLs completas. Agora vamos para
+o outro pilar deste módulo — o **sistema de tipos** do Elixir. Você vai aprender a documentar
+e verificar as formas dos seus dados com typespecs e a caçar bugs de tipo com o Dialyzer.
+
+👉 [Typespecs e Dialyzer](./typespecs-e-dialyzer)

@@ -1,0 +1,647 @@
+---
+sidebar_position: 2
+title: "Clientes HTTP: Req, Finch e Tesla"
+description: "Como consumir APIs externas em Elixir com Req (recomendado), Finch e Tesla — query params, headers, JSON, status, timeouts e como testar sem bater na rede."
+---
+
+# Clientes HTTP: Req, Finch e Tesla
+
+Toda aplicação real, cedo ou tarde, precisa **falar com o mundo lá fora**: buscar a cotação do
+dólar, consultar um CEP, disparar uma cobrança num gateway de pagamento, chamar um microsserviço
+do seu próprio time. Em Java você pegaria um `RestTemplate` ou o `HttpClient` do JDK; em
+JavaScript, o `fetch`; em Python, o `requests`. Em Elixir, a peça equivalente — e a que vamos
+recomendar ao longo do curso — é a biblioteca **Req**. Ela é moderna, tem _defaults_ sensatos e
+faz por você o que mais dá trabalho: codificar/decodificar JSON, montar query strings e seguir
+redirecionamentos.
+
+Nesta lição você vai aprender a fazer requisições, ler o resultado **sem cair na armadilha de
+ignorar o status HTTP**, distinguir um erro de transporte de uma resposta de erro, e — talvez o
+mais importante para código de produção — **testar suas chamadas sem encostar na rede de
+verdade**.
+
+## 🎯 O que você vai aprender
+
+- Fazer requisições GET e POST com **Req**, com `query`, `headers` e `body` JSON.
+- Como o Req faz **encode/decode automático de JSON** usando o **Jason**.
+- Autenticar com `auth:` (**bearer**/**basic**) e reusar defaults com `Req.new/1`.
+- A diferença crucial entre `Req.get/2` (devolve tupla) e `Req.get!/2` (levanta exceção).
+- Tratar **status diferente de 2xx** e **erros de transporte** sem misturar os dois.
+- Por que você deve **SEMPRE** definir um **timeout** (`receive_timeout`).
+- O que são **Finch** (pool de conexões, baixo nível) e **Tesla** (middlewares) e quando aparecem.
+- Como **testar** chamadas HTTP sem bater na rede, com `Req.Test`, e como isso se conecta com Mox.
+
+## 📖 Instalando: Req e Jason
+
+Você adiciona as dependências no `mix.exs`. O Req já traz o Finch como dependência transitiva,
+então não precisa declará-lo à parte:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:req, "~> 0.5"},
+    {:jason, "~> 1.4"}
+  ]
+end
+```
+
+Depois rode `mix deps.get` no terminal. O `jason` é a biblioteca de JSON mais usada no
+ecossistema; o Req a utiliza por baixo dos panos para serializar e desserializar.
+
+:::note Sobre os exemplos rodáveis
+Os trechos desta lição assumem que `req` e `jason` estão no projeto. Se você quiser executá-los
+agora sem criar um projeto, pode instalar as libs direto no IEx com `Mix.install/1`:
+
+```elixir
+Mix.install([{:req, "~> 0.5"}, {:jason, "~> 1.4"}])
+```
+
+A partir daí, todos os exemplos com `Req.` funcionam no prompt.
+:::
+
+## 📖 A requisição mais simples: `Req.get!/2`
+
+A forma mais direta de buscar algo é `Req.get!/2`. O `!` no nome segue a convenção do Elixir:
+**a versão com bang levanta uma exceção se a requisição falhar** (por exemplo, se o servidor
+estiver inacessível). Ela devolve diretamente uma `%Req.Response{}`:
+
+```elixir
+resposta = Req.get!("https://httpbin.org/json")
+
+resposta.status
+# => 200
+
+resposta.body
+# => %{"slideshow" => %{"title" => "Sample Slide Show", ...}}
+```
+
+Repare em duas coisas que o Req fez **sozinho**:
+
+1. O `status` é um inteiro (`200`, `404`, `500`...), exatamente como na resposta HTTP.
+2. O `body` **já veio como um map do Elixir**, não como uma string JSON. Como o servidor
+   respondeu com `content-type: application/json`, o Req detectou e **decodificou** o corpo
+   automaticamente usando o Jason. Você não chamou `Jason.decode/1` em lugar nenhum.
+
+A `%Req.Response{}` também guarda os cabeçalhos de resposta em `resposta.headers` (um map onde
+cada valor é uma lista de strings).
+
+## 📖 Query params, headers e a versão sem bang: `Req.get/2`
+
+Em código de produção, prefira a versão **sem bang**, `Req.get/2`. Ela **não** levanta exceção
+em erro de transporte: devolve uma tupla `{:ok, resposta}` ou `{:error, exception}`. Isso te
+obriga a tratar a falha explicitamente — o jeito funcional de lidar com algo que pode dar errado,
+em vez de torcer para nada estourar.
+
+Você passa opções como uma _keyword list_ no segundo argumento:
+
+```elixir
+case Req.get("https://httpbin.org/get",
+       params: [busca: "elixir", pagina: 2],
+       headers: [{"accept", "application/json"}],
+       receive_timeout: 5_000
+     ) do
+  {:ok, %Req.Response{status: 200, body: corpo}} ->
+    {:ok, corpo}
+
+  {:ok, %Req.Response{status: status}} ->
+    # Houve resposta HTTP, mas com status de erro (4xx, 5xx).
+    {:error, {:status_http, status}}
+
+  {:error, exception} ->
+    # Nem chegou a ter resposta: DNS falhou, conexão recusada, timeout...
+    {:error, {:transporte, Exception.message(exception)}}
+end
+```
+
+Pontos importantes desse exemplo:
+
+- `params:` vira a query string. As opções acima geram a URL
+  `https://httpbin.org/get?busca=elixir&pagina=2`. Você não monta a string na mão nem se
+  preocupa com _encoding_ de caracteres — o Req cuida disso.
+- `headers:` é uma lista de tuplas `{nome, valor}`. Cabeçalhos são sempre strings.
+- `receive_timeout: 5_000` define **5 segundos** como tempo máximo de espera pela resposta.
+  Falaremos disso em detalhe — é a opção mais importante da lição.
+
+:::danger Status 404 ou 500 NÃO é `{:error, ...}`
+A pegadinha número um de quem vem de outras linguagens: uma resposta com status `404`, `422` ou
+`500` chega como **`{:ok, resposta}`** — afinal, do ponto de vista do **transporte**, deu tudo
+certo: você mandou bytes, o servidor mandou bytes de volta. O `{:error, _}` é reservado para
+quando **nem houve resposta** (DNS não resolveu, conexão recusada, estourou o timeout). Por isso
+você precisa **checar `resposta.status` explicitamente** — como no `case` acima. Ignorar isso é a
+fonte mais comum de bugs em integração: o código segue feliz tratando um corpo de erro como se
+fosse sucesso.
+:::
+
+## 📖 Enviando JSON com `Req.post/2`
+
+Para enviar um corpo JSON, use a opção `json:` — passe um map (ou lista) do Elixir e o Req
+**serializa para JSON e já põe o cabeçalho** `content-type: application/json` para você:
+
+```elixir
+{:ok, resposta} =
+  Req.post("https://httpbin.org/post",
+    json: %{nome: "Carlos", curso: "Elixir", nivel: "iniciante"},
+    receive_timeout: 5_000
+  )
+
+resposta.status
+# => 200
+
+# O httpbin devolve, em "json", exatamente o que recebeu — já decodificado:
+resposta.body["json"]
+# => %{"curso" => "Elixir", "nivel" => "iniciante", "nome" => "Carlos"}
+```
+
+Compare as duas pontas: na **ida**, `json: %{...}` transforma seu map em texto JSON; na
+**volta**, o corpo JSON da resposta vira de novo um map. Os dois lados do JSON são automáticos.
+
+:::note `json:` versus `body:`
+Use `json:` quando o corpo for JSON — é o caso mais comum em APIs REST. Se você precisar enviar
+um corpo **bruto** (um arquivo binário, um `text/plain`, um XML), use `body:` com a string/binário
+literal e ponha o `content-type` à mão em `headers:`. A opção `form:` existe para enviar
+`application/x-www-form-urlencoded` (formulários clássicos).
+:::
+
+## 📖 Autenticação com `auth:`
+
+Quase toda API protegida pede uma credencial. Em vez de montar o cabeçalho `authorization` na
+mão, o Req tem a opção `auth:`, que cuida do formato para você:
+
+```elixir
+# Bearer token (o caso mais comum em APIs modernas / OAuth):
+Req.get("https://api.exemplo.com/me", auth: {:bearer, "meu-token-secreto"})
+
+# Basic auth (usuário:senha, codificado em Base64):
+Req.get("https://api.exemplo.com/admin", auth: {:basic, "usuario:senha"})
+```
+
+O `{:bearer, token}` vira `authorization: Bearer meu-token-secreto`; o `{:basic, "user:pass"}`
+faz o encode Base64 do par e monta `authorization: Basic ...`. Você não precisa lembrar o formato
+de cada esquema — só dizer **qual** é.
+
+## 📖 Defaults reutilizáveis com `Req.new/1`
+
+Repetir `base_url`, `headers` e `receive_timeout` em toda chamada é cansativo e propenso a erro.
+O `Req.new/1` cria uma **requisição-base** com os defaults já preenchidos; depois você só passa o
+que muda em cada chamada:
+
+```elixir
+# Monte uma vez (ex.: numa função que devolve o cliente já configurado):
+req =
+  Req.new(
+    base_url: "https://api.github.com",
+    auth: {:bearer, System.fetch_env!("GITHUB_TOKEN")},
+    headers: [{"accept", "application/vnd.github+json"}],
+    receive_timeout: 5_000
+  )
+
+# Reuse em várias chamadas — só a parte específica varia:
+Req.get(req, url: "/users/jose")
+Req.get(req, url: "/repos/elixir-lang/elixir")
+```
+
+A `%Req.Request{}` que o `Req.new/1` devolve é só um **dado** — você pode guardá-la, passá-la
+adiante e mesclar opções a cada uso. É o jeito idiomático de evitar repetição sem esconder a
+configuração atrás de mágica.
+
+:::note Respostas grandes: streaming com `into:`
+Por padrão, o Req carrega o corpo **inteiro** na memória antes de te devolver — ótimo para JSON,
+ruim para um arquivo de 2 GB. Para esses casos, a opção `into:` faz o corpo chegar **em pedaços**
+(_streaming_): passe `into: File.stream!("destino.bin")` para gravar direto em disco, ou
+`into: fn {:data, chunk}, acc -> ... end` para processar cada fatia conforme ela chega, sem
+nunca segurar tudo de uma vez. Útil para downloads grandes e respostas _server-sent events_.
+:::
+
+## 📖 O timeout: a opção que você nunca pode esquecer
+
+Pergunta séria: o que acontece se a API externa **travar** e nunca responder? Sem timeout, sua
+requisição fica esperando **para sempre**, segurando um processo, uma conexão do pool e,
+possivelmente, uma requisição do seu próprio usuário do outro lado. Em produção, uma dependência
+lenta sem timeout é uma das formas mais comuns de derrubar um sistema inteiro em efeito dominó.
+
+No Req, o tempo máximo de espera **pela resposta** é o `receive_timeout` (o _default_ atual é de
+15 segundos, mas **explicitar é sempre melhor** — deixa claro a intenção e te protege se o default
+mudar):
+
+```elixir
+# Espera no máximo 3 segundos pela resposta:
+Req.get("https://api.exemplo.com/lenta", receive_timeout: 3_000)
+```
+
+Há também o `connect_options: [timeout: ...]`, que limita o tempo para **estabelecer a conexão**
+(handshake TCP/TLS), separado do tempo para receber o corpo:
+
+```elixir
+Req.get("https://api.exemplo.com/recurso",
+  connect_options: [timeout: 2_000],  # 2s para conectar
+  receive_timeout: 3_000              # 3s para a resposta chegar
+)
+```
+
+:::tip[Vindo de POO]
+No `RestTemplate` do Spring você configurava `connectTimeout` e `readTimeout` num
+`ClientHttpRequestFactory`; no `HttpClient` do JDK 11+, um `.timeout(Duration.ofSeconds(3))` no
+request; no `fetch` do JS, um `AbortController` com `setTimeout`. A ideia é **idêntica** — o que
+muda é só o nome da opção. E a lição é a mesma em qualquer linguagem: **toda chamada de rede deve
+ter timeout**. A diferença de mentalidade aqui é o retorno: enquanto em Java um timeout vira uma
+**exceção** que você captura num `try/catch`, em Elixir, com `Req.get/2`, ele vira um valor —
+`{:error, %Req.TransportError{reason: :timeout}}` — que você trata com pattern matching, como
+qualquer outro resultado. O erro é **dado**, não desvio de fluxo.
+:::
+
+## 📖 Juntando tudo: um cliente de API bem-comportado
+
+Veja como fica um módulo cliente real. Note o uso do `case` para separar os três mundos —
+**sucesso 2xx**, **status de erro HTTP** e **falha de transporte** — e o timeout sempre presente:
+
+```elixir
+defmodule MeuApp.ClimaAPI do
+  @base_url "https://api.clima.exemplo.com"
+
+  @doc "Busca a temperatura de uma cidade. Retorna {:ok, celsius} | {:error, motivo}."
+  def temperatura(cidade) do
+    resultado =
+      Req.get("#{@base_url}/clima",
+        params: [cidade: cidade],
+        headers: [{"accept", "application/json"}],
+        receive_timeout: 4_000
+      )
+
+    case resultado do
+      {:ok, %Req.Response{status: 200, body: %{"temp_c" => temp}}} ->
+        {:ok, temp}
+
+      {:ok, %Req.Response{status: 404}} ->
+        {:error, :cidade_nao_encontrada}
+
+      {:ok, %Req.Response{status: status}} ->
+        {:error, {:status_inesperado, status}}
+
+      {:error, exception} ->
+        {:error, {:falha_de_rede, Exception.message(exception)}}
+    end
+  end
+end
+```
+
+Quem chama `MeuApp.ClimaAPI.temperatura("Recife")` recebe sempre uma tupla previsível
+`{:ok, _}` ou `{:error, _}` — e o `with` (que você viu no módulo de tratamento de erros) encadeia
+várias dessas chamadas lindamente.
+
+## 📖 Finch: o motor por baixo
+
+O **Finch** é um cliente HTTP de **baixo nível**, focado em desempenho e em um **pool de
+conexões** eficiente (ele reaproveita conexões TCP/TLS em vez de abrir uma nova a cada
+requisição). Você raramente o usa direto: o **Req usa Finch por baixo**, e o **Swoosh** (lib de
+e-mail) também. Saber que ele existe ajuda a entender mensagens de erro e a afinar performance.
+
+Quando você precisa de um pool dedicado e nomeado (por exemplo, para isolar o tráfego de uma API
+específica), define um Finch na sua árvore de supervisão e diz ao Req para usá-lo:
+
+```elixir
+# Na árvore de supervisão da aplicação (lib/meu_app/application.ex):
+children = [
+  {Finch, name: MeuApp.Finch, pools: %{default: [size: 25]}}
+  # ... outros filhos
+]
+
+# E ao fazer a requisição, aponte para esse pool:
+Req.get("https://api.exemplo.com/recurso", finch: MeuApp.Finch)
+```
+
+Para a maioria dos casos, você **não precisa** configurar nada disso — o Req já mantém um pool
+padrão. Mencionamos para você reconhecer o nome quando aparecer.
+
+## 📖 Tesla: a abordagem por middlewares
+
+O **Tesla** é outro cliente HTTP popular, com uma filosofia diferente do Req: você monta um
+**cliente** empilhando **middlewares** (base URL, JSON, headers, retry, logging). Cada middleware
+é uma camada que processa a requisição na ida e a resposta na volta — parecido com _interceptors_
+do Axios (JS) ou _filters_ do Spring:
+
+```elixir
+defmodule MeuApp.GitHub do
+  use Tesla
+
+  plug Tesla.Middleware.BaseUrl, "https://api.github.com"
+  plug Tesla.Middleware.JSON       # codifica/decodifica JSON
+  plug Tesla.Middleware.Headers, [{"user-agent", "meu-app"}]
+
+  def usuario(login), do: get("/users/#{login}")
+end
+
+# Uso:
+{:ok, resposta} = MeuApp.GitHub.usuario("jose")
+resposta.body["name"]
+# => "José Valim"
+```
+
+Tesla é poderoso e flexível, e você vai encontrá-lo em muitos projetos (várias SDKs de terceiros
+o usam internamente). Mas, para começar, **a recomendação deste curso é o Req**: menos cerimônia,
+_defaults_ melhores e uma API mais direta. Conheça o Tesla para ler código alheio; escreva o seu
+com Req.
+
+:::note Resumo das três libs
+- **Req** — alto nível, _defaults_ excelentes, JSON automático. **Use esta.**
+- **Finch** — baixo nível, pool de conexões. O motor que o Req usa por baixo.
+- **Tesla** — alto nível, baseado em middlewares. Comum em SDKs; conheça para ler código.
+:::
+
+## 📖 Testando sem bater na rede
+
+Aqui está a parte que separa código de brinquedo de código de produção. **Seus testes nunca
+devem fazer requisições HTTP reais**: a rede é lenta, instável, e você não controla a API do
+outro lado (o que ela responde hoje pode mudar amanhã, e ela pode estar fora do ar exatamente na
+hora do CI). A solução é **substituir a chamada de rede por uma resposta falsa** durante o teste.
+
+O Req tem suporte nativo a isso com **`Req.Test`**. Você configura um _stub_ que intercepta a
+requisição e devolve a resposta que você quiser:
+
+```elixir
+# No teste:
+test "retorna a temperatura quando a API responde 200" do
+  Req.Test.stub(MeuApp.ClimaAPI, fn conn ->
+    Req.Test.json(conn, %{"temp_c" => 28})
+  end)
+
+  assert {:ok, 28} = MeuApp.ClimaAPI.temperatura("Recife")
+end
+```
+
+Para que isso funcione, o seu cliente precisa permitir injetar o _plug_ de teste. O padrão é ler
+opções da config e repassá-las ao Req. No código de produção a config é vazia (vai pra rede de
+verdade); no ambiente de teste, ela aponta o Req para o stub:
+
+```elixir
+def temperatura(cidade) do
+  opcoes = Application.get_env(:meu_app, :clima_req_options, [])
+
+  Req.get(
+    [url: "https://api.clima.exemplo.com/clima", params: [cidade: cidade], receive_timeout: 4_000]
+    ++ opcoes
+  )
+  |> tratar_resposta()
+end
+```
+
+```elixir
+# config/test.exs
+config :meu_app, :clima_req_options, plug: {Req.Test, MeuApp.ClimaAPI}
+```
+
+Assim, em teste o Req desvia para o stub e **nada sai pela rede**.
+
+:::tip Mox, Bypass e a fronteira da sua aplicação
+Há duas outras abordagens muito usadas, e cada uma resolve um problema:
+
+- **Bypass** sobe um **servidor HTTP de mentira** na sua própria máquina, numa porta local, que
+  responde o que você programar. Útil quando você quer testar o caminho HTTP **de verdade**
+  (incluindo serialização e headers), mas sem depender da internet.
+- **Mox** não testa HTTP em si — ele substitui **um módulo inteiro** por uma versão controlada no
+  teste, baseada em _behaviours_. O padrão é: defina um `@behaviour` para o seu cliente
+  (`temperatura/1` etc.), faça o código de produção depender desse contrato, e no teste injete um
+  mock que devolve o que você quiser. Isso isola **a fronteira da sua aplicação** sem nem cogitar
+  a camada HTTP.
+
+Qual escolher? Se quer testar o **parsing/tratamento** da resposta, `Req.Test` ou Mox são o
+caminho mais simples. Se quer exercitar o **HTTP real** localmente, Bypass. Vimos `@behaviour` no
+módulo de estruturas e abstrações, e a mecânica de injeção de mocks em detalhe em
+[Mocks com Mox](/docs/testes/mocks-com-mox) — vale reler com esta lição em mente.
+:::
+
+## 🧪 Experimente no IEx
+
+Abra o IEx com as libs disponíveis (use `Mix.install/1` se não estiver num projeto) e cole:
+
+```elixir
+# 0. Se necessário, instale as libs no próprio IEx:
+iex> Mix.install([{:req, "~> 0.5"}, {:jason, "~> 1.4"}])
+
+# 1. GET simples com bang — devolve a %Req.Response{} direto.
+iex> resp = Req.get!("https://httpbin.org/json")
+iex> resp.status
+200
+
+# 2. O corpo já vem decodificado como map (graças ao Jason):
+iex> is_map(resp.body)
+true
+
+# 3. GET sem bang + query params: a tupla {:ok, _} | {:error, _}.
+iex> {:ok, r} = Req.get("https://httpbin.org/get", params: [a: 1, b: 2], receive_timeout: 5_000)
+iex> r.body["args"]
+%{"a" => "1", "b" => "2"}
+
+# 4. POST com JSON: o httpbin ecoa de volta o que recebeu.
+iex> {:ok, r} = Req.post("https://httpbin.org/post", json: %{ola: "mundo"}, receive_timeout: 5_000)
+iex> r.body["json"]
+%{"ola" => "mundo"}
+
+# 5. Um status de erro chega como {:ok, _} — repare no status 404!
+iex> {:ok, r} = Req.get("https://httpbin.org/status/404", receive_timeout: 5_000)
+iex> r.status
+404
+
+# 6. Um host que não existe: AGORA sim é {:error, _} (erro de transporte).
+iex> Req.get("https://nao-existe-mesmo.invalido", receive_timeout: 3_000)
+{:error, %Req.TransportError{reason: :nxdomain}}
+```
+
+Compare os passos **5** e **6**: ambos "falharam", mas de formas completamente diferentes. O 404
+é uma resposta — `{:ok, _}` com `status: 404`. O host inválido nem chegou a responder —
+`{:error, _}`. Essa distinção é o coração do tratamento de erros em HTTP.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Tratar 4xx/5xx como `{:error, _}`.** Como vimos, status de erro HTTP vem em `{:ok, resposta}`.
+  Se o seu `case` só tem cláusulas `{:ok, %{status: 200}}` e `{:error, _}`, uma resposta `422`
+  cai num `MatchError` (`no case clause matching: {:ok, %Req.Response{status: 422, ...}}`) ou,
+  pior, é silenciosamente ignorada. **Sempre** tenha uma cláusula para status fora da faixa 2xx.
+
+- **Esquecer o timeout.** Sem `receive_timeout`, você herda o default (hoje 15s) — e em uma
+  dependência travada isso vira processos parados acumulando. Sempre defina um timeout coerente
+  com o seu SLA. O sintoma de timeout estourado é
+  `{:error, %Req.TransportError{reason: :timeout}}`.
+
+- **Usar `Req.get!/2` em código de produção sem `try`.** O bang levanta exceção em erro de
+  transporte. Num pipeline de requisição web, uma exceção não tratada derruba aquele processo.
+  Prefira `Req.get/2` (sem bang) e trate a tupla `{:error, _}` — o caminho funcional.
+
+- **Mandar JSON na mão.** Não faça `body: Jason.encode!(map)` com o `content-type` setado à mão
+  em `headers:` — use `json: map` e deixe o Req cuidar dos dois. Codificar à mão num lugar e
+  esquecer o header em outro gera o clássico `415 Unsupported Media Type`.
+
+- **Acessar `resp.body["campo"]` quando o body é string.** Se o servidor **não** mandou
+  `content-type: application/json`, o Req não decodifica e `resp.body` continua sendo uma string.
+  Aí `resp.body["campo"]` estoura
+  `FunctionClauseError: no function clause matching in Access.get/3` — porque o operador de acesso
+  `[]` não funciona sobre uma string. Confira o `content-type` ou force o decode.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Pode usar `https://httpbin.org` como API de testes.
+
+**1. 🟢** Escreva uma função `buscar_uuid/0` que faça `Req.get/2` em
+`https://httpbin.org/uuid` (com `receive_timeout: 5_000`) e devolva `{:ok, uuid}` com o valor do
+campo `"uuid"` do corpo quando o status for `200`, ou `{:error, :falha}` caso contrário.
+
+**2. 🟡** Escreva `criar_post/1` que receba um map `dados`, faça um `Req.post/2` em
+`https://httpbin.org/post` enviando `dados` como **JSON** (timeout de 5s), e:
+devolva `{:ok, json_recebido}` (o map dentro de `body["json"]`) se o status for `200`;
+`{:error, {:status, status}}` para outro status; e `{:error, {:rede, motivo}}` em erro de
+transporte (use `Exception.message/1`).
+
+**3. 🟡** Sem rodar nada, responda: dado o trecho abaixo, **qual cláusula casa** para cada
+cenário — (a) o servidor responde 200, (b) responde 500, (c) o DNS não resolve? E o que está
+**errado** nele?
+
+```elixir
+case Req.get("https://api.x/coisa", receive_timeout: 2_000) do
+  {:ok, resp} -> {:ok, resp.body}
+  {:error, _} -> {:error, :indisponivel}
+end
+```
+
+**4. 🔴** Refatore `MeuApp.ClimaAPI.temperatura/1` (da lição) para ser **testável com `Req.Test`**:
+faça-a ler `Application.get_env(:meu_app, :clima_req_options, [])` e mesclar essas opções na
+chamada do Req. Depois escreva um teste de ExUnit usando `Req.Test.stub/2` que simule a API
+respondendo `%{"temp_c" => 30}` e verifique que a função devolve `{:ok, 30}`. (Pode assumir a
+config `config :meu_app, :clima_req_options, plug: {Req.Test, MeuApp.ClimaAPI}` em `test.exs`.)
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+def buscar_uuid do
+  case Req.get("https://httpbin.org/uuid", receive_timeout: 5_000) do
+    {:ok, %Req.Response{status: 200, body: %{"uuid" => uuid}}} -> {:ok, uuid}
+    _ -> {:error, :falha}
+  end
+end
+
+# buscar_uuid()
+# => {:ok, "a1b2c3d4-..."}
+```
+
+O `_` no final captura tanto status diferente de 200 quanto `{:error, _}` — suficiente para este
+exercício simples. Em código real, você separaria os dois.
+
+**2.**
+
+```elixir
+def criar_post(dados) do
+  case Req.post("https://httpbin.org/post", json: dados, receive_timeout: 5_000) do
+    {:ok, %Req.Response{status: 200, body: %{"json" => json}}} ->
+      {:ok, json}
+
+    {:ok, %Req.Response{status: status}} ->
+      {:error, {:status, status}}
+
+    {:error, exception} ->
+      {:error, {:rede, Exception.message(exception)}}
+  end
+end
+
+# criar_post(%{titulo: "Olá"})
+# => {:ok, %{"titulo" => "Olá"}}
+```
+
+**3.** As cláusulas:
+
+- **(a) 200** → casa `{:ok, resp}` e devolve `{:ok, resp.body}`. ✅
+- **(b) 500** → também casa `{:ok, resp}`! Status 500 é uma **resposta**, então vira
+  `{:ok, resp.body}` — tratado como **sucesso**. ❌ Esse é o **erro** do trecho.
+- **(c) DNS não resolve** → casa `{:error, _}` e devolve `{:error, :indisponivel}`. ✅
+
+O bug: o código **confunde status de erro HTTP com sucesso**. Falta uma cláusula que distinga 2xx
+de 4xx/5xx. O correto seria:
+
+```elixir
+case Req.get("https://api.x/coisa", receive_timeout: 2_000) do
+  {:ok, %Req.Response{status: s, body: body}} when s in 200..299 -> {:ok, body}
+  {:ok, %Req.Response{status: s}} -> {:error, {:status, s}}
+  {:error, _} -> {:error, :indisponivel}
+end
+```
+
+**4.**
+
+```elixir
+# Código testável: lê opções da config e as mescla na chamada do Req.
+defmodule MeuApp.ClimaAPI do
+  def temperatura(cidade) do
+    opcoes = Application.get_env(:meu_app, :clima_req_options, [])
+
+    requisicao =
+      [
+        url: "https://api.clima.exemplo.com/clima",
+        params: [cidade: cidade],
+        receive_timeout: 4_000
+      ] ++ opcoes
+
+    case Req.get(requisicao) do
+      {:ok, %Req.Response{status: 200, body: %{"temp_c" => temp}}} -> {:ok, temp}
+      {:ok, %Req.Response{status: 404}} -> {:error, :cidade_nao_encontrada}
+      {:ok, %Req.Response{status: status}} -> {:error, {:status_inesperado, status}}
+      {:error, exception} -> {:error, {:falha_de_rede, Exception.message(exception)}}
+    end
+  end
+end
+```
+
+```elixir
+# test/meu_app/clima_api_test.exs
+defmodule MeuApp.ClimaAPITest do
+  use ExUnit.Case, async: true
+
+  test "devolve a temperatura quando a API responde 200" do
+    Req.Test.stub(MeuApp.ClimaAPI, fn conn ->
+      Req.Test.json(conn, %{"temp_c" => 30})
+    end)
+
+    assert {:ok, 30} = MeuApp.ClimaAPI.temperatura("Recife")
+  end
+end
+```
+
+Com `config :meu_app, :clima_req_options, plug: {Req.Test, MeuApp.ClimaAPI}` em `config/test.exs`,
+o Req desvia para o stub e **nenhuma requisição sai pela rede**. O teste roda rápido, estável e
+sem depender da internet.
+
+</details>
+
+## 📌 Resumo
+
+| Tarefa | Como fazer com Req |
+|---|---|
+| GET simples | `Req.get!("https://...")` → `%Req.Response{}` |
+| GET tratando erro | `Req.get("https://...")` → `{:ok, resp}` ou `{:error, e}` |
+| Query string | opção `params: [chave: valor]` |
+| Cabeçalhos | opção `headers: [{"nome", "valor"}]` |
+| Enviar JSON | opção `json: %{...}` (encode + content-type automáticos) |
+| Ler JSON | `resp.body` **já vem como map** (decode automático) |
+| Timeout da resposta | `receive_timeout: 4_000` (**nunca omita!**) |
+| Timeout de conexão | `connect_options: [timeout: 2_000]` |
+| Checar status | `case resp.status do ...` — 4xx/5xx vêm em `{:ok, _}` |
+| Testar sem rede | `Req.Test.stub/2` + `plug: {Req.Test, Mod}` na config |
+
+- **Req** é o cliente recomendado: JSON automático, _defaults_ sensatos, API direta.
+- `{:error, _}` é **só** erro de transporte (DNS, conexão, timeout). Status `404`/`500` chega em
+  **`{:ok, resposta}`** — sempre cheque `resp.status`.
+- **Sempre** defina `receive_timeout`. Chamada de rede sem timeout é uma bomba-relógio.
+- **Finch** é o pool de baixo nível por baixo do Req e do Swoosh; **Tesla** é a alternativa por
+  middlewares — conheça para ler código alheio, escreva o seu com Req.
+- Teste sem bater na rede com `Req.Test` (stubs), Bypass (servidor local) ou Mox (substitui o
+  módulo via behaviour).
+
+## ➡️ Próximos passos
+
+Você já sabe fazer e tratar uma requisição HTTP isolada. Mas o mundo real é hostil: APIs caem,
+respondem devagar, dão erro intermitente. Saber **chamar** uma API é só metade do trabalho — a
+outra metade é sobreviver quando ela falha. A seguir, os padrões que tornam suas integrações
+**resilientes**: timeouts bem calibrados, _retries_ com _backoff_ e o _circuit breaker_.
+
+👉 [Resiliência: timeouts, retries e circuit breaker](./resiliencia)

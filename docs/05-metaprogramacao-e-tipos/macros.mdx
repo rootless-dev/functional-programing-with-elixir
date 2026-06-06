@@ -1,0 +1,625 @@
+---
+sidebar_position: 3
+title: "Escrevendo macros"
+description: "defmacro recebe AST e devolve AST em tempo de compilação: require, higiene, var!, a regra de ouro de quando NÃO escrever uma macro, e exemplos como meu_unless e minha_assert."
+---
+
+# Escrevendo macros
+
+Na lição anterior você viu que todo código Elixir é, antes de virar bytecode, uma **árvore de
+sintaxe abstrata** (a AST), e aprendeu a olhar para ela com `quote` e `unquote`. Agora vamos
+usar esse poder para o que ele existe: **macros**. Uma macro é uma função especial que roda
+**durante a compilação**, recebe pedaços de AST como argumentos e **devolve AST** — código que
+o compilador insere no lugar da chamada. Se você vem de POO, o instinto é pensar em
+"reflexão" ou "anotações" (`@Transactional`, `@Override`); a diferença essencial é **quando**
+isso acontece: macro é tempo de **compilação**, não de execução.
+
+## 🎯 O que você vai aprender
+
+- O que `defmacro` faz e por que ele recebe os argumentos **não avaliados** (como AST).
+- Por que você precisa de `require Modulo` antes de chamar as macros dele.
+- O que é **higiene** de macros e por que variáveis criadas dentro de uma macro **não vazam**.
+- Como quebrar a higiene de propósito com `var!` / `Macro.var` — e por que isso é raro.
+- Como usar `bind_quoted` para avaliar cada argumento da macro **uma única vez**.
+- A **regra de ouro**: nunca escreva uma macro quando uma função resolve.
+- Construir exemplos reais: um `meu_unless`, um `minha_assert/1` que mostra a expressão-fonte
+  ao falhar, e usar `Macro.to_string` para logar o código gerado.
+
+## 📖 `defmacro`: recebe AST, devolve AST
+
+Uma **função** comum recebe **valores** já avaliados. Uma **macro** recebe a **AST** dos seus
+argumentos — o código-fonte ainda não executado — e devolve **outra AST** que ocupa o lugar
+da chamada. Tudo isso acontece em **tempo de compilação**.
+
+```elixir
+defmodule Exemplo do
+  # `defmacro` em vez de `def`. O corpo roda na COMPILAÇÃO e devolve AST.
+  defmacro dobro(ast) do
+    # `ast` é a árvore do que foi escrito na chamada, não o resultado dele.
+    quote do
+      unquote(ast) * 2
+    end
+  end
+end
+```
+
+Quando alguém escreve `Exemplo.dobro(3 + 1)`, a macro **não** recebe `4`. Ela recebe a AST de
+`3 + 1`, ou seja, `{:+, [...], [3, 1]}`. O `quote ... unquote(ast) ... end` costura essa
+árvore dentro de uma multiplicação, e o **resultado** da macro é a AST de `(3 + 1) * 2`. É
+**esse** código que o compilador coloca no lugar da chamada. Em runtime, o programa executa
+`(3 + 1) * 2` diretamente — a macro já terminou seu trabalho muito antes.
+
+:::note A macro "some na compilação"
+Pense numa macro como uma instrução para o compilador: "quando você encontrar esta chamada,
+substitua-a por **este** código". Depois que a compilação termina, não existe mais "uma
+chamada de macro" no bytecode — existe apenas o código que ela gerou. Por isso macros não têm
+custo em runtime: o custo é pago uma vez, ao compilar.
+:::
+
+## 📖 Por que os argumentos chegam "não avaliados"
+
+Esse é o ponto que separa macro de função, então vale insistir. Imagine que quiséssemos
+escrever um `meu_unless(condicao, faca)` — o oposto do `if`. Se fosse uma **função**, os dois
+argumentos seriam **avaliados antes** de a função rodar:
+
+```elixir
+# ERRADO como função: os dois lados são avaliados ANTES da chamada.
+def meu_unless_func(condicao, faca) do
+  if condicao, do: nil, else: faca
+end
+
+meu_unless_func(false, IO.puts("oi"))
+# "oi" é impresso SEMPRE, mesmo quando não deveria,
+# porque IO.puts("oi") roda antes de entrar na função.
+```
+
+O `IO.puts("oi")` executa de qualquer jeito, porque os argumentos de uma função são avaliados
+**antes** de o controle entrar nela. Controle de fluxo de verdade — como `if`, `unless`,
+`&&`, `||` — só pode ser escrito como **macro**, justamente porque a macro recebe o código
+**ainda não executado** e decide **se** e **quando** executá-lo:
+
+```elixir
+defmodule MeuControle do
+  # Macro: recebe a AST de `condicao` e de `faca`, sem avaliá-las.
+  defmacro meu_unless(condicao, do: bloco) do
+    quote do
+      if unquote(condicao) do
+        nil
+      else
+        unquote(bloco)
+      end
+    end
+  end
+end
+```
+
+Agora o `bloco` só é inserido no ramo `else`. Se a condição for verdadeira, aquele código
+**nunca** é colado num caminho que executa — ele simplesmente não roda. Isso é impossível com
+uma função.
+
+## 📖 `require`: avise o compilador antes de usar a macro
+
+Para **chamar** uma macro, o compilador precisa tê-la **carregado e expandido** no momento em
+que lê o seu código. É isso que `require Modulo` faz: "compilador, preciso das macros deste
+módulo aqui". Sem `require`, a chamada é tratada como uma função normal — que não existe — e
+falha.
+
+```elixir
+defmodule App do
+  require MeuControle
+
+  def rodar do
+    MeuControle.meu_unless(1 > 2) do
+      IO.puts("1 não é maior que 2")
+    end
+  end
+end
+
+App.rodar()
+# => 1 não é maior que 2
+```
+
+Você já fez isso sem perceber: `require Logger` antes de usar `Logger.info/1` é exatamente o
+mesmo motivo — `Logger.info` é uma **macro** (ela captura, por exemplo, o número da linha em
+tempo de compilação). Funções comuns não precisam de `require`; macros sim.
+
+:::note `import` também traz macros
+`require` apenas habilita chamar as macros pelo nome completo (`MeuControle.meu_unless`). Se
+você `import MeuControle`, passa a poder chamar `meu_unless` sem o prefixo — e o `import` já
+faz o `require` por baixo. Para este capítulo, prefira `require` + nome completo: deixa
+explícito de onde a macro vem.
+:::
+
+## 📖 Higiene: o que acontece em uma macro fica na macro
+
+Macros em Elixir são **higiênicas**. Isso significa que qualquer variável que você **cria**
+dentro do `quote` **não vaza** para o código de quem chamou a macro, e variáveis do chamador
+não são pisadas pela macro por acidente. Em linguagens com macros não-higiênicas (como o
+pré-processador do C), isso é uma fonte clássica de bugs: a macro declara um `temp` e, sem
+querer, destrói um `temp` que já existia no seu código.
+
+```elixir
+defmodule Higiene do
+  defmacro exemplo do
+    quote do
+      # Esta variável `resultado` é "interna" da macro.
+      resultado = 42
+      resultado
+    end
+  end
+end
+
+defmodule UsaHigiene do
+  require Higiene
+
+  def teste do
+    resultado = 1
+    valor = Higiene.exemplo()
+    # A `resultado` do macro NÃO sobrescreveu a `resultado` daqui.
+    {resultado, valor}
+  end
+end
+
+UsaHigiene.teste()
+# => {1, 42}
+```
+
+Repare: a macro também usou uma variável chamada `resultado`, mas a `resultado = 1` do
+chamador continuou valendo `1`. O Elixir marca cada variável criada dentro de um `quote` com
+um "contexto" próprio, de modo que ela é, para todos os efeitos, **uma variável diferente**
+da que tem o mesmo nome lá fora. Isso é higiene — e é um padrão que você quer **manter** na
+imensa maioria dos casos.
+
+## 📖 Quebrando a higiene de propósito: `var!`
+
+Às vezes você **quer** que uma macro introduza ou enxergue uma variável no escopo do chamador
+— por exemplo, uma macro que define `assigns` num template, ou um DSL que expõe uma variável
+de "estado". Para isso existe `var!`, que diz "esta variável **não** é higiênica: amarre-a ao
+contexto de quem chamou".
+
+```elixir
+defmodule Vazamento do
+  # Cuidado: esta macro INJETA uma variável `total` no escopo do chamador.
+  defmacro define_total(valor) do
+    quote do
+      var!(total) = unquote(valor)
+    end
+  end
+end
+
+defmodule UsaVazamento do
+  require Vazamento
+
+  def teste do
+    Vazamento.define_total(100)
+    # `total` existe aqui SÓ porque usamos var! na macro.
+    total + 1
+  end
+end
+
+UsaVazamento.teste()
+# => 101
+```
+
+`Macro.var/2` é a forma de baixo nível para criar uma variável já anexada a um contexto
+específico, útil quando o nome da variável é dinâmico. Mas guarde a regra: **var! é exceção,
+não rotina**. Toda vez que você quebra a higiene, está criando uma "variável mágica" que
+aparece do nada para quem lê o código do chamador — exatamente o tipo de surpresa que
+macros higiênicas existem para evitar.
+
+:::danger var! é poder com fatura
+Uma macro que vaza variáveis com `var!` acopla o código do chamador a um nome interno da
+macro. Se você renomear `total` para `soma` na macro, **quebra silenciosamente** todo código
+que dependia daquela variável aparecer. Use `var!` só quando a "variável injetada" for parte
+**documentada** do contrato da sua macro (como o `assigns` do HEEx no Phoenix).
+:::
+
+## 📖 A regra de ouro: não escreva macro quando uma função resolve
+
+Esta é a lição mais importante do capítulo, e a comunidade Elixir a repete como um mantra:
+
+> **Não escreva uma macro quando uma função resolve.**
+
+Macros são mais difíceis de ler, de depurar e de testar; elas rodam em outro "tempo" (o de
+compilação) e podem confundir ferramentas e quem mantém o código. A pergunta a se fazer
+**sempre** é: "eu preciso mesmo manipular **código não avaliado**?".
+
+- Se você só precisa **transformar valores** → **função**.
+- Se você precisa **controlar se/quando algo é avaliado** (curto-circuito, novo controle de
+  fluxo) → talvez uma macro.
+- Se você precisa **gerar definições** (`def`s, atributos) a partir de dados de compilação,
+  ou criar uma **DSL** → uma macro pode valer a pena.
+
+```elixir
+# DESNECESSÁRIO como macro: isto é só uma transformação de valor.
+defmacro soma_macro(a, b), do: quote(do: unquote(a) + unquote(b))
+
+# CERTO: uma função simples faz o mesmo, com menos peso e mais clareza.
+def soma(a, b), do: a + b
+```
+
+Se a versão função faz o trabalho, ela **vence** — sempre. Macros são uma ferramenta de
+último recurso, não a primeira da caixa.
+
+## 📖 Exemplo de verdade: `minha_assert` que mostra a expressão-fonte
+
+Aqui macros brilham de um jeito que função nenhuma alcança. Quando um teste do ExUnit falha
+em `assert 1 + 1 == 3`, ele consegue te mostrar a **expressão exata** que falhou, com os
+valores de cada lado. Como? Porque `assert` é uma **macro**: ela recebe a AST `1 + 1 == 3`
+**não avaliada**, então pode tanto **rodar** a expressão quanto **imprimir o código-fonte**
+dela. Vamos construir uma versão mínima:
+
+```elixir
+defmodule MinhaAssercao do
+  defmacro minha_assert(expressao) do
+    # `expressao` é a AST de, por ex., `1 + 1 == 3`.
+    # Macro.to_string transforma a AST de volta em texto legível.
+    fonte = Macro.to_string(expressao)
+
+    quote do
+      if unquote(expressao) do
+        :ok
+      else
+        # `fonte` foi capturado na compilação e embutido aqui.
+        raise "Asserção falhou: #{unquote(fonte)}"
+      end
+    end
+  end
+end
+```
+
+```elixir
+defmodule UsaAssercao do
+  require MinhaAssercao
+
+  def ok, do: MinhaAssercao.minha_assert(1 + 1 == 2)
+  def falha, do: MinhaAssercao.minha_assert(1 + 1 == 3)
+end
+
+UsaAssercao.ok()
+# => :ok
+
+UsaAssercao.falha()
+# ** (RuntimeError) Asserção falhou: 1 + 1 == 3
+```
+
+O segredo está em `Macro.to_string(expressao)`: ele pega a AST e reconstrói o **texto-fonte**
+`"1 + 1 == 3"`. Como a macro tem acesso ao código não avaliado, ela embute esse texto na
+mensagem de erro. Uma função jamais conseguiria isso — ela receberia só o booleano `false` e
+não teria ideia de qual expressão o produziu.
+
+## 📖 `bind_quoted`: avaliar cada argumento **uma única vez**
+
+Há uma armadilha sutil em `unquote`. Se você usar `unquote(expressao)` **duas vezes** dentro de
+um `quote`, a expressão é **colada duas vezes** no código gerado — e roda **duas vezes** em
+runtime. Quando ela tem efeito colateral (um `IO.puts`, uma chamada de rede) ou é cara, isso é um
+bug:
+
+```elixir
+defmacro dobro_ruim(expr) do
+  quote do
+    unquote(expr) + unquote(expr)  # PERIGO: `expr` é avaliada DUAS vezes!
+  end
+end
+# dobro_ruim(IO.puts("oi") && 1) imprimiria "oi" duas vezes.
+```
+
+A solução manual você já intui: avaliar a expressão **uma vez**, amarrando em uma variável dentro
+do `quote`, e usar a variável dali em diante. `quote` aceita a opção `bind_quoted` para fazer
+exatamente isso de forma idiomática: ele recebe uma keyword list `nome: ast`, avalia cada AST
+**uma só vez** e a expõe como uma variável já ligada dentro do bloco — **sem** você espalhar
+`unquote`:
+
+```elixir
+defmacro dobro_bom(expr) do
+  quote bind_quoted: [valor: expr] do
+    # `valor` já é o resultado de `expr`, avaliado UMA vez.
+    valor + valor
+  end
+end
+```
+
+Compare com a versão manual (que você usa no exercício do `minha_assert_igual`, amarrando os dois
+lados em `esq`/`dir` à mão): `bind_quoted` é o mesmo padrão, só que o `quote` cuida da amarração
+para você. Como regra: **se um argumento de macro aparece mais de uma vez no código gerado, use
+`bind_quoted`** (ou amarre numa variável à mão) para garantir avaliação única.
+
+## 📖 `Macro.to_string` para enxergar o código gerado
+
+Quando estiver escrevendo macros, sua melhor amiga é `Macro.to_string`: ela transforma
+qualquer AST de volta em texto, para você **ver** o que a macro produziu antes de o compilador
+o usar.
+
+```elixir
+ast =
+  quote do
+    if x > 0, do: :positivo, else: :nao_positivo
+  end
+
+IO.puts(Macro.to_string(ast))
+# => if x > 0 do
+# =>   :positivo
+# => else
+# =>   :nao_positivo
+# => end
+```
+
+Combinada com `Macro.expand_once/2` (que aplica **uma** camada de expansão), essa dupla é a
+forma idiomática de **depurar** macros: você vê exatamente o código que será injetado.
+
+:::tip[Vindo de POO]
+A reação natural de quem vem de Java/C# é: "macro é tipo uma anotação, `@Transactional`?".
+Quase — e a diferença é o **quando**. Uma anotação geralmente é lida por **reflexão em
+runtime**: o framework, com o programa já rodando, inspeciona a classe, encontra a anotação e
+decide o que fazer (abrir uma transação, validar um campo). Há custo a cada execução, e o
+comportamento "mágico" só aparece em tempo de execução. Uma **macro Elixir** faz seu trabalho
+em **tempo de compilação**: ela **gera o código** que estará no programa final, e depois
+**desaparece**. Não há reflexão nem custo em runtime — o que existe no bytecode é só o código
+que a macro escreveu. É como se a anotação, em vez de ser interpretada toda vez, **reescrevesse
+o seu método uma vez** e nunca mais aparecesse. Por isso macros são poderosas, mas exigem
+disciplina: você está, literalmente, escrevendo código que escreve código.
+:::
+
+## 🧪 Experimente no IEx
+
+Cole o módulo abaixo no IEx (pode colar de uma vez):
+
+```elixir
+defmodule Lab do
+  defmacro meu_unless(condicao, do: bloco) do
+    quote do
+      if unquote(condicao), do: nil, else: unquote(bloco)
+    end
+  end
+
+  defmacro minha_assert(expressao) do
+    fonte = Macro.to_string(expressao)
+
+    quote do
+      if unquote(expressao),
+        do: :ok,
+        else: raise("Asserção falhou: #{unquote(fonte)}")
+    end
+  end
+end
+```
+
+Agora explore:
+
+```elixir
+# 1. Precisa de require antes de chamar a macro
+iex> require Lab
+Lab
+
+# 2. meu_unless só executa o bloco quando a condição é falsa
+iex> Lab.meu_unless(2 > 1, do: IO.puts("não imprime"))
+nil
+
+iex> Lab.meu_unless(2 < 1, do: IO.puts("imprime!"))
+imprime!
+:ok
+
+# 3. minha_assert devolve :ok quando passa
+iex> Lab.minha_assert(1 + 1 == 2)
+:ok
+
+# 4. ...e mostra a expressão-fonte quando falha
+iex> Lab.minha_assert(1 + 1 == 3)
+** (RuntimeError) Asserção falhou: 1 + 1 == 3
+
+# 5. Veja a AST que o `quote` produz e o texto que `Macro.to_string` reconstrói
+iex> ast = quote do: 1 + 1 == 3
+{:==, [...], [{:+, [...], [1, 1]}, 3]}
+
+iex> Macro.to_string(ast)
+"1 + 1 == 3"
+```
+
+No passo 5 fica claro o ciclo inteiro: `quote` vira **AST**, `Macro.to_string` traz a AST de
+volta para **texto**. A macro vive no meio desse caminho, lendo e produzindo árvores.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Tratar o argumento como se estivesse avaliado.** Dentro de uma macro, o argumento é
+  **AST**, não valor. Se você escrever `defmacro dobro(n), do: quote(do: unquote(n * 2))`,
+  o Elixir tenta fazer `n * 2` onde `n` é uma **árvore de sintaxe**, e você verá algo como:
+
+  ```
+  ** (ArithmeticError) bad argument in arithmetic expression
+  ```
+
+  O certo é deixar a multiplicação **no código gerado**: `quote(do: unquote(n) * 2)`. A conta
+  acontece em runtime, com o valor real; a macro só **monta** a expressão.
+
+- **Esquecer o `require`.** Chamar uma macro sem `require` (nem `import`) faz o compilador
+  tratá-la como função inexistente. No Elixir 1.19 você vê um aviso na compilação e, ao
+  executar, um `UndefinedFunctionError`:
+
+  ```
+  ** (UndefinedFunctionError) function Lab.meu_unless/2 is undefined or private. However,
+  there is a macro with the same name and arity. Be sure to require Lab if you intend to
+  invoke this macro
+  ```
+
+  A própria mensagem te dá a solução: adicione `require Lab` antes da chamada.
+
+- **Abusar de macros.** Se a sua macro só pega valores e devolve valores, ela **deveria ser
+  uma função**. Macro adiciona peso cognitivo, dificulta o debug e confunde ferramentas. A
+  regra de ouro de novo: macro só quando você precisa de **código não avaliado** (controle de
+  fluxo, geração de código, DSL).
+
+- **Vazar variáveis sem querer — ou achar que vazaram.** Como as macros são higiênicas, uma
+  variável criada no `quote` **não** estará disponível no chamador. Se você precisar dela lá
+  (raro!), use `var!` **de propósito** e documente. Se você **não** queria expô-la, ótimo: a
+  higiene já fez o trabalho certo.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução.
+
+**1. 🟢** Escreva uma macro `meu_if_positivo(numero, do: bloco)` que execute `bloco` apenas
+quando `numero` for maior que zero (caso contrário, devolva `nil`). Lembre-se de `require`-la
+antes de chamar. Teste com um número positivo e um negativo.
+
+**2. 🟡** Explique, com um exemplo de código, **por que** `meu_if_positivo` precisa ser uma
+macro e não pode ser uma função. (Dica: o que aconteceria com um `bloco` que tem efeito
+colateral, como `IO.puts`, se fosse função?)
+
+**3. 🟡** Escreva uma macro `mostre(expressao)` que **imprima** o texto-fonte da expressão e o
+seu valor, no formato `EXPRESSÃO = VALOR`, e **devolva o valor**. Exemplo: `mostre(2 + 3 * 4)`
+deve imprimir `2 + 3 * 4 = 14` e devolver `14`. Use `Macro.to_string`.
+
+**4. 🔴** Escreva uma macro `minha_assert_igual(esquerda, direita)` que, ao falhar, mostre
+**ambos os lados** com seus textos-fonte E seus valores reais — por exemplo:
+`Esperava 4, mas 1 + 1 deu 2`. Dica: capture os textos com `Macro.to_string` na compilação e
+avalie cada lado uma única vez dentro do `quote` (amarrando em variáveis), para não executar
+expressões com efeito colateral duas vezes.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Cond do
+  defmacro meu_if_positivo(numero, do: bloco) do
+    quote do
+      if unquote(numero) > 0, do: unquote(bloco), else: nil
+    end
+  end
+end
+
+defmodule UsaCond do
+  require Cond
+
+  def teste(n) do
+    Cond.meu_if_positivo(n, do: "é positivo")
+  end
+end
+
+UsaCond.teste(5)   # => "é positivo"
+UsaCond.teste(-3)  # => nil
+```
+
+**2.** Se fosse uma **função**, o `bloco` seria avaliado **antes** de a função rodar, porque
+os argumentos de função são sempre avaliados primeiro:
+
+```elixir
+def if_positivo_func(numero, bloco) do
+  if numero > 0, do: bloco, else: nil
+end
+
+if_positivo_func(-1, IO.puts("efeito!"))
+# "efeito!" é IMPRESSO, mesmo com numero negativo,
+# porque IO.puts roda antes de entrar na função.
+```
+
+Como macro, o `bloco` chega **não avaliado** (é AST). A macro só o **insere** no ramo `do:`,
+então ele só executa quando o número é positivo. Controlar **se/quando** algo é avaliado é
+exatamente o que só macros conseguem fazer.
+
+**3.**
+
+```elixir
+defmodule Debug do
+  defmacro mostre(expressao) do
+    fonte = Macro.to_string(expressao)
+
+    quote do
+      valor = unquote(expressao)
+      IO.puts("#{unquote(fonte)} = #{inspect(valor)}")
+      valor
+    end
+  end
+end
+
+defmodule UsaDebug do
+  require Debug
+
+  def teste, do: Debug.mostre(2 + 3 * 4)
+end
+
+UsaDebug.teste()
+# imprime: 2 + 3 * 4 = 14
+# => 14
+```
+
+Note que avaliamos `unquote(expressao)` **uma vez** e guardamos em `valor`, depois imprimimos
+e devolvemos esse mesmo `valor`. Assim a expressão não roda duas vezes.
+
+**4.**
+
+```elixir
+defmodule Assercao do
+  defmacro minha_assert_igual(esquerda, direita) do
+    # Capturamos os textos-fonte na COMPILAÇÃO.
+    fonte_esq = Macro.to_string(esquerda)
+    fonte_dir = Macro.to_string(direita)
+
+    quote do
+      # Avaliamos cada lado UMA vez, amarrando em variáveis (higiênicas).
+      esq = unquote(esquerda)
+      dir = unquote(direita)
+
+      if esq == dir do
+        :ok
+      else
+        raise "Esperava #{inspect(dir)} (#{unquote(fonte_dir)}), " <>
+                "mas #{unquote(fonte_esq)} deu #{inspect(esq)}"
+      end
+    end
+  end
+end
+
+defmodule UsaAssercaoIgual do
+  require Assercao
+
+  def ok, do: Assercao.minha_assert_igual(1 + 1, 2)
+  def falha, do: Assercao.minha_assert_igual(1 + 1, 4)
+end
+
+UsaAssercaoIgual.ok()
+# => :ok
+
+UsaAssercaoIgual.falha()
+# ** (RuntimeError) Esperava 4 (4), mas 1 + 1 deu 2
+```
+
+Os textos `"1 + 1"` e `"4"` vêm de `Macro.to_string` na **compilação**; os valores `2` e `4`
+vêm da avaliação em **runtime**. Amarrar cada lado em `esq`/`dir` garante que cada expressão
+roda só uma vez — importante se algum lado tiver efeito colateral. Em vez de amarrar à mão, você
+poderia usar `quote bind_quoted: [esq: esquerda, dir: direita] do ... end`, que faz essa
+avaliação-única idiomaticamente (lembre-se dos textos-fonte capturados **antes**, fora do
+`bind_quoted`).
+
+</details>
+
+## 📌 Resumo
+
+| Conceito | O que é / quando usar |
+|---|---|
+| `defmacro` | Define uma macro: roda na **compilação**, recebe **AST**, devolve **AST**. |
+| Argumentos não avaliados | A macro recebe o **código-fonte** dos argumentos, não os valores. |
+| `require Modulo` | Obrigatório antes de chamar uma macro (`Logger.info` também é macro). |
+| Higiene | Variáveis criadas no `quote` **não vazam** para o chamador (e vice-versa). |
+| `var!` / `Macro.var` | Quebram a higiene **de propósito** — exceção, não rotina; documente. |
+| `Macro.to_string` | Reconstrói o texto-fonte a partir da AST — chave para `assert` e debug. |
+| `quote bind_quoted: [...]` | Avalia cada argumento **uma vez** e o expõe como variável ligada. |
+| **Regra de ouro** | **Não escreva macro quando uma função resolve.** |
+
+- Macro vive em **tempo de compilação**: gera código e some; sem custo em runtime.
+- Use macro só quando precisar de **código não avaliado**: controle de fluxo, geração de
+  definições ou uma DSL. Para transformar valores, use **função**.
+- Esquecer `require` faz a chamada virar `UndefinedFunctionError` (a macro existe, mas não foi
+  habilitada); tratar AST como valor dá erro aritmético/de tipo.
+
+## ➡️ Próximos passos
+
+Você já sabe escrever macros e entende a higiene e a regra de ouro. Falta a peça que costura
+macros em **APIs ergonômicas**: como um módulo "injeta" código e comportamento em quem o usa,
+via o famoso `use`. A seguir, vamos ver `use`, `__using__/1` e os callbacks que rodam na
+compilação para montar bibliotecas como `GenServer` e `Ecto.Schema`.
+
+👉 [use e callbacks de compilação](./use-e-callbacks-de-compilacao)

@@ -1,0 +1,574 @@
+---
+sidebar_position: 4
+title: "Mini-projeto: caça ao gargalo"
+description: "Comparar duas implementações com a Benchee e diagnosticar um GenServer com mailbox crescente usando :observer e :recon — o ciclo medir → decidir → otimizar → medir."
+---
+
+# Mini-projeto: caça ao gargalo
+
+Você passou o módulo inteiro montando o vocabulário e as ferramentas: viu a diferença entre
+[profiling](./profiling) e [inspeção em produção](./inspecao-em-producao), e o lema de
+**medir antes de otimizar**. Agora vem a parte que junta tudo numa investigação de verdade.
+Você vai fazer duas coisas que aparecem o tempo todo no dia a dia de quem opera sistemas
+Elixir: **(1)** comparar duas implementações de uma função com a Benchee para decidir qual
+usar, e **(2)** diagnosticar um GenServer cuja _mailbox_ não para de crescer — o gargalo de
+concorrência mais comum na BEAM — e propor a correção certa.
+
+Vindo de POO, é tentador "sentir" qual código é mais rápido e mexer no chute. Aqui a regra é
+outra: **primeiro o número, depois a decisão**. Vamos seguir o ciclo completo —
+medir → decidir → otimizar → medir de novo — em dois cenários reais.
+
+## 🎯 O que você vai aprender
+
+- Montar um **benchmark com a Benchee** comparando duas formas de fazer a mesma coisa
+  (concatenar/somar), lendo iterações por segundo e uso de memória.
+- Reconhecer por que uma das versões é assintoticamente pior — e por que só o **número**
+  confirma a intuição.
+- Simular um **GenServer com _mailbox_ crescente** (um `handle_call` lento que vira funil) e
+  enxergar a fila subindo.
+- Diagnosticar esse gargalo com **`:observer`** e com a biblioteca **`:recon`**, olhando o
+  tamanho da _message queue_ de cada processo.
+- Propor a correção certa: trocar `handle_call` por `handle_cast`, aplicar **back-pressure**,
+  ou tirar o trabalho do caminho quente — e **confirmar** a melhora medindo de novo.
+
+## 📖 Parte 1 — Benchee: comparar duas implementações
+
+O primeiro cenário é o mais comum nas _code reviews_: alguém escreveu uma função de um jeito,
+você acha que existe um jeito melhor, e a discussão vira opinião. A saída é medir. Vamos
+comparar duas formas de **construir uma string grande** a partir de uma lista de pedaços.
+
+A versão "ingênua" concatena com `<>` dentro de um `Enum.reduce` — a cada passo ela cria uma
+**nova** string copiando tudo o que já existia. A versão idiomática constrói uma **iolist**
+(uma lista aninhada de pedaços) e só no final transforma em binário com `IO.iodata_to_binary/1`,
+sem copiar nada no meio do caminho.
+
+```elixir
+defmodule Concat do
+  # Ingênua: cada <> aloca uma nova string copiando a anterior. O(n²) de cópia.
+  def por_concatenacao(pedacos) do
+    Enum.reduce(pedacos, "", fn p, acc -> acc <> p end)
+  end
+
+  # Idiomática: acumula uma iolist (sem copiar) e converte uma vez no fim. O(n).
+  def por_iolist(pedacos) do
+    pedacos
+    |> Enum.reduce([], fn p, acc -> [acc, p] end)
+    |> IO.iodata_to_binary()
+  end
+end
+```
+
+As duas devolvem **exatamente a mesma string**. A diferença está no custo de chegar lá. Mas
+"eu acho que iolist é mais rápida" não vale como argumento — precisamos do número. Para isso
+adicionamos a Benchee como dependência (você já a viu na lição de
+[benchmark](/docs/mix-ecossistema/benchmark)):
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:benchee, "~> 1.3", only: :dev}
+  ]
+end
+```
+
+E escrevemos o benchmark. O ponto-chave é comparar com uma entrada **realista** — uma lista
+grande, porque é justamente onde a diferença de custo aparece:
+
+```elixir
+# bench/concat_bench.exs  — rode com: mix run bench/concat_bench.exs
+pedacos = for i <- 1..10_000, do: "linha #{i}\n"
+
+Benchee.run(
+  %{
+    "por_concatenacao" => fn -> Concat.por_concatenacao(pedacos) end,
+    "por_iolist" => fn -> Concat.por_iolist(pedacos) end
+  },
+  time: 3,
+  memory_time: 1
+)
+```
+
+A saída da Benchee (resumida) deixa o veredito sem espaço para opinião:
+
+```
+Name                       ips        average     deviation         median
+por_iolist             3.10 K        0.32 ms       ±9.21%        0.31 ms
+por_concatenacao       0.05 K       18.95 ms       ±4.10%       18.80 ms
+
+Comparison:
+por_iolist             3.10 K
+por_concatenacao       0.05 K - 58.7x slower
+
+Memory usage statistics:
+Name                Memory usage
+por_iolist               0.31 MB
+por_concatenacao       190.59 MB - 614.8x memory usage
+```
+
+Leia com calma, porque cada coluna conta uma parte da história:
+
+- **`ips`** (_iterations per second_) — quantas vezes a função roda por segundo. **Maior é
+  melhor.** A iolist faz 3,10 K; a concatenação faz 0,05 K.
+- **`average` / `median`** — quanto tempo cada chamada leva. **Menor é melhor.**
+- **`Comparison`** — a Benchee já faz a conta: a versão ingênua é **58,7x mais lenta**.
+- **`Memory usage`** — e aqui mora o pior: a concatenação aloca **614x mais memória**, porque
+  cada `<>` copia a string inteira de novo. É um clássico O(n²) de alocação escondido num
+  loop inocente.
+
+A decisão se toma sozinha: use `por_iolist`. E note — você **não precisava** entender a
+complexidade de antemão; o número a revelou. Foi por isso que medimos antes de decidir.
+
+:::tip[Vindo de POO]
+Em Java/C# você aprendeu cedo: "não concatene `String` num loop, use `StringBuilder`". O
+motivo é idêntico — `String` é imutável e cada `+` cria uma cópia nova, então um loop vira
+O(n²). Em Elixir **todos** os dados são imutáveis, então o mesmo perigo existe com `<>`. A
+**iolist** é o `StringBuilder` do mundo BEAM: em vez de copiar, você acumula referências aos
+pedaços numa lista aninhada e só "achata" tudo de uma vez no fim (`IO.iodata_to_binary/1`).
+A diferença cultural é que aqui a iolist vai além: funções de I/O (como as do `:gen_tcp` e do
+Phoenix) aceitam iolists **diretamente**, sem nem precisar virar binário — você economiza
+inclusive a cópia final.
+:::
+
+## 📖 Parte 2 — O GenServer que virou funil
+
+Benchmark resolve "qual função é mais rápida". Mas o gargalo mais perigoso de um sistema
+Elixir raramente é uma função lenta isolada — é **um processo que vira funil**. Todas as
+requisições passam por um único GenServer, ele demora a responder, e a fila de mensagens dele
+(a _mailbox_) começa a **crescer sem parar**. Esse cenário não aparece num benchmark de
+função; só na **inspeção do sistema vivo**.
+
+Vamos provocar o problema de propósito. Aqui está um GenServer de "métricas" que, a cada
+evento, faz um trabalho artificialmente lento dentro de um `handle_call` — simulando, por
+exemplo, uma escrita síncrona em disco ou uma chamada de rede sem _timeout_ adequado:
+
+```elixir
+defmodule Metricas do
+  use GenServer
+
+  # --- API pública ---
+  def start_link(_), do: GenServer.start_link(__MODULE__, %{total: 0}, name: __MODULE__)
+
+  # PROBLEMA: call é SÍNCRONO — quem chama fica BLOQUEADO esperando a resposta,
+  # e como o trabalho é lento, as chamadas se acumulam na mailbox do Metricas.
+  def registrar(valor), do: GenServer.call(__MODULE__, {:registrar, valor})
+
+  def total, do: GenServer.call(__MODULE__, :total)
+
+  # --- Callbacks ---
+  @impl true
+  def init(estado), do: {:ok, estado}
+
+  @impl true
+  def handle_call({:registrar, valor}, _from, estado) do
+    trabalho_lento()                      # gasta ~50 ms por evento
+    {:reply, :ok, %{estado | total: estado.total + valor}}
+  end
+
+  @impl true
+  def handle_call(:total, _from, estado), do: {:reply, estado.total, estado}
+
+  defp trabalho_lento, do: Process.sleep(50)
+end
+```
+
+O problema não está visível no código de um evento único — `registrar/1` parece inofensivo.
+Ele aparece quando **muitos clientes** disparam eventos ao mesmo tempo. Um GenServer processa
+sua _mailbox_ **uma mensagem por vez**, em ordem. Se chegam 1.000 eventos por segundo e cada
+um leva 50 ms, o processo só dá conta de ~20 por segundo. A diferença vai para a fila — que
+cresce, cresce, e nunca esvazia.
+
+Para enxergar isso, disparamos uma carga de muitos processos chamando `registrar/1` em
+paralelo, sem esperar a resposta de cada um:
+
+```elixir
+# Dispara 1.000 chamadas concorrentes ao Metricas, cada uma de um processo diferente.
+defmodule Carga do
+  def disparar(n) do
+    for _ <- 1..n do
+      spawn(fn -> Metricas.registrar(1) end)
+    end
+
+    :ok
+  end
+end
+```
+
+Como cada `spawn` vira um processo bloqueado em `GenServer.call`, todos enfileiram sua
+mensagem no `Metricas` e ficam **esperando** a resposta. Como o `Metricas` só consegue
+processar ~20 por segundo, a fila do processo `Metricas` dispara. É exatamente o sintoma
+que a inspeção em produção foi feita para pegar.
+
+## 📖 Parte 3 — Diagnosticar a mailbox crescente
+
+Agora a investigação. Você suspeita que o `Metricas` é o funil, mas suspeita não é
+diagnóstico — precisamos **ver o número da fila subir**. Há três caminhos, do mais manual ao
+mais visual.
+
+**Caminho 1 — `Process.info/2` na mão.** A informação mais direta de um processo travado é o
+tamanho da sua _mailbox_, no campo `:message_queue_len`:
+
+```elixir
+pid = Process.whereis(Metricas)
+Process.info(pid, :message_queue_len)
+# => {:message_queue_len, 1000}   # a fila tem 1.000 mensagens esperando!
+```
+
+Se você rodar essa linha algumas vezes seguidas e o número **só sobe** (ou cai
+devagarzinho), você tem o diagnóstico: o `Metricas` recebe mais rápido do que processa. Uma
+_mailbox_ persistentemente grande é o sinal número um de um processo-funil.
+
+**Caminho 2 — `:recon`, feito para produção.** Olhar processo a processo na mão não escala.
+A biblioteca [`:recon`](https://hex.pm/packages/recon) responde a pergunta certa — "quais são
+os **piores** processos por tamanho de _mailbox_ agora?" — de forma **segura** para um sistema
+vivo. Adicione a dependência e pergunte:
+
+```elixir
+# mix.exs:  {:recon, "~> 2.5"}
+
+# Os 5 processos com as maiores mailboxes do nó, agora:
+:recon.proc_count(:message_queue_len, 5)
+# => [
+#   {#PID<0.234.0>, 998, [Metricas, {:current_function, ...}]},
+#   {#PID<0.101.0>, 0, [:code_server, ...]},
+#   ...
+# ]
+```
+
+O `Metricas` aparece no topo com ~998 mensagens na fila — o culpado, escancarado. A função
+`:recon.proc_count/2` é leve (ela só **lê** o estado, não instrumenta nada), por isso é
+recomendada **em produção**, ao contrário dos profilers da lição de profiling.
+
+**Caminho 3 — `:observer`, visual.** Em desenvolvimento, o `:observer` dá a mesma informação
+de forma gráfica. Abra com:
+
+```elixir
+:observer.start()
+```
+
+Na aba **Processes**, clique no cabeçalho da coluna **MsgQ** para ordenar por tamanho de
+_mailbox_ — o `Metricas` salta para o topo. Dê dois cliques nele e veja seu estado, a função
+atual (`trabalho_lento`/`Process.sleep`) e a fila enorme. Visualmente, o gargalo fica óbvio:
+um processo vermelho de fila enquanto os outros estão zerados.
+
+:::note Por que a mailbox é o primeiro lugar a olhar
+Numa VM tradicional, "o sistema está lento" vira uma caça difusa por _threads_ e _locks_. Na
+BEAM, o gargalo de concorrência quase sempre tem uma **assinatura clara e local**: um processo
+com `:message_queue_len` alto e crescente. Como cada processo é isolado e tem sua própria
+fila, o diagnóstico é cirúrgico — você aponta o **PID** culpado, não "a aplicação". É por isso
+que `proc_count(:message_queue_len, N)` é uma das primeiras coisas a rodar quando algo está
+estranho em produção.
+:::
+
+## 📖 Parte 4 — A correção: cast, back-pressure, ou sair do caminho quente
+
+Achado o culpado, vem a decisão. Há três correções clássicas, e a escolha depende de **se
+você precisa da resposta** e de **quem deve esperar quando o sistema está sobrecarregado**.
+
+**Opção A — `handle_cast`: assíncrono quando você não precisa da resposta.** Se quem chama
+`registrar/1` não usa o `:ok` de volta (e, para uma métrica, não usa), o `call` é puro
+desperdício: ele força o cliente a esperar à toa. Trocar por `cast` faz o cliente **disparar e
+seguir em frente**, sem bloquear:
+
+```elixir
+def registrar(valor), do: GenServer.cast(__MODULE__, {:registrar, valor})
+
+@impl true
+def handle_cast({:registrar, valor}, estado) do
+  trabalho_lento()
+  {:noreply, %{estado | total: estado.total + valor}}
+end
+```
+
+:::warning Cast esconde o problema, não o resolve sempre
+`cast` **destrava o cliente**, mas o `Metricas` continua processando ~20/s. Se a carga
+real for maior que isso, a _mailbox_ **continua crescendo** — só que agora silenciosamente,
+porque ninguém está bloqueado reclamando. Trocar `call` por `cast` cega o sintoma sem curar a
+doença quando o gargalo é o **throughput** do processo. `cast` é a resposta certa quando o
+`call` era desnecessário; **não** é a resposta quando o processo é lento demais para a carga.
+:::
+
+**Opção B — back-pressure: deixe o `call` proteger o sistema.** Às vezes o `call` síncrono é
+um recurso, não um defeito. Como ele **bloqueia** o cliente, ele naturalmente **freia** a
+produção: se o `Metricas` está lento, os clientes esperam, e a fila para de crescer. Isso é
+_back-pressure_ — o consumidor lento empurra a lentidão de volta para o produtor. O `call`
+tem um _timeout_ embutido (5 s por padrão), então um cliente que espera demais recebe um erro
+em vez de enfileirar para sempre:
+
+```elixir
+# Com call (síncrono), se o Metricas não responde em 5 s, o cliente recebe:
+# ** (EXIT) time out
+GenServer.call(__MODULE__, {:registrar, valor}, 5_000)
+```
+
+Em sistemas de ingestão, _back-pressure_ é frequentemente o que você **quer**: melhor o
+produtor desacelerar do que a memória estourar com uma fila infinita.
+
+**Opção C — tire o trabalho lento do caminho quente.** A melhor correção costuma ser não
+fazer o trabalho pesado dentro do GenServer. Se `trabalho_lento` é uma escrita em disco ou
+uma chamada de rede, ela **não deveria** bloquear o processo que serializa todos os eventos.
+O GenServer deve só receber e despachar; o trabalho pesado roda numa `Task` separada (ou num
+pool de workers, ou num job assíncrono com Oban):
+
+```elixir
+@impl true
+def handle_cast({:registrar, valor}, estado) do
+  # O Metricas NÃO espera o trabalho lento: ele o delega e volta a atender a fila.
+  Task.Supervisor.start_child(MinhaApp.TaskSup, fn -> trabalho_lento() end)
+  {:noreply, %{estado | total: estado.total + valor}}
+end
+```
+
+Agora o `Metricas` processa cada mensagem em microssegundos (só atualiza o estado e dispara a
+Task), e a _mailbox_ **nunca** se acumula. O trabalho lento roda em paralelo, em processos
+descartáveis e supervisionados.
+
+### Confirmando a melhora — medir de novo
+
+Lembre do lema: **otimização não confirmada não conta**. Depois de aplicar a Opção C, dispare
+a mesma carga e olhe a fila:
+
+```elixir
+Carga.disparar(1_000)
+Process.sleep(100)
+Process.info(Process.whereis(Metricas), :message_queue_len)
+# => {:message_queue_len, 0}   # antes era ~1.000; agora a fila não se acumula
+```
+
+A fila que antes batia em 1.000 e demorava ~50 segundos para drenar agora fica em **zero**.
+Esse é o "número depois" que fecha o ciclo: medir → decidir → otimizar → **medir de novo**.
+
+## 🧪 Experimente no IEx
+
+Salve tudo abaixo num arquivo `metricas.exs` e carregue com `iex metricas.exs`. Ele já inclui
+a versão **com problema** para você reproduzir o gargalo antes de consertar:
+
+```elixir
+defmodule Metricas do
+  use GenServer
+
+  def start_link, do: GenServer.start_link(__MODULE__, %{total: 0}, name: __MODULE__)
+  def registrar(valor), do: GenServer.call(__MODULE__, {:registrar, valor})
+  def total, do: GenServer.call(__MODULE__, :total)
+
+  @impl true
+  def init(estado), do: {:ok, estado}
+
+  @impl true
+  def handle_call({:registrar, valor}, _from, estado) do
+    Process.sleep(50)
+    {:reply, :ok, %{estado | total: estado.total + valor}}
+  end
+
+  def handle_call(:total, _from, estado), do: {:reply, estado.total, estado}
+end
+```
+
+Agora reproduza e diagnostique no prompt:
+
+```elixir
+# 1. Suba o GenServer
+iex> Metricas.start_link()
+{:ok, #PID<0.150.0>}
+
+# 2. Dispare 500 chamadas concorrentes (cada uma num processo próprio)
+iex> for _ <- 1..500, do: spawn(fn -> Metricas.registrar(1) end)
+[#PID<0.151.0>, #PID<0.152.0>, ...]
+
+# 3. Espere os spawns enfileirarem (~100 ms) e olhe a mailbox — ela está cheia
+iex> Process.sleep(100)
+:ok
+iex> Process.info(Process.whereis(Metricas), :message_queue_len)
+{:message_queue_len, 498}   # quase as 500 já na fila, esperando
+
+# 4. Espere um pouco e olhe de novo: o número CAI devagar (~20/s)
+iex> Process.sleep(1000)
+:ok
+iex> Process.info(Process.whereis(Metricas), :message_queue_len)
+{:message_queue_len, 478}   # drenou só ~20 em 1 segundo: é o funil!
+
+# 5. Abra o observer e veja a coluna MsgQ ordenada (em ambiente gráfico)
+iex> :observer.start()
+:ok
+```
+
+O passo 4 é a prova visceral do gargalo: quase 500 mensagens enfileiradas, drenando a ~20 por
+segundo. Agora
+edite o `handle_call({:registrar, ...})` para um `handle_cast` que delega o `Process.sleep`
+a uma `Task`, recarregue, e repita os passos 2–4: a fila fica em zero.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Trocar `call` por `cast` e achar que resolveu.** Como vimos na Opção A, `cast` só
+  destrava o **cliente**; se o processo é lento demais para a carga, a _mailbox_ continua
+  crescendo, só que **silenciosamente**. Você troca um problema visível (clientes travados)
+  por um invisível (fila inflando até a memória estourar). Sempre confira a fila **depois**.
+- **Ignorar o `:message_queue_len`.** É o sinal número um de um processo-funil, e dá para vê-lo
+  com uma linha (`Process.info(pid, :message_queue_len)`). Se você investiga lentidão sem olhar
+  as filas, está olhando para o lugar errado.
+- **Rodar um profiler (`:fprof`) em produção para isso.** Mailbox crescente é problema de
+  **inspeção**, não de profiling. Use `:recon.proc_count(:message_queue_len, N)`, que é leve;
+  o `:fprof` instrumenta tudo e pode derrubar o nó.
+- **Benchmark com entrada pequena.** Se você comparar `por_concatenacao` e `por_iolist` com uma
+  lista de 3 itens, a diferença some no ruído e você "conclui" que tanto faz. O custo O(n²) só
+  aparece com `n` grande — use uma entrada **realista**.
+- **Esquecer o `memory_time` na Benchee.** Sem `memory_time:`, você vê só tempo e perde a
+  parte mais dramática da história (614x de memória). "Performance" não é só velocidade —
+  alocação excessiva derruba sistemas em produção. A mensagem real de estouro costuma ser
+  `** (SystemLimitError)` ou o nó sendo morto pelo OOM killer do sistema operacional.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Os dois primeiros são de medição; os outros, de
+diagnóstico e correção.
+
+**1. 🟢** Adapte o benchmark da Parte 1 para comparar `Enum.map/2` seguido de `Enum.sum/1`
+contra um único `Enum.reduce/3` que soma os quadrados de `1..1_000_000`. Qual ganha — e a
+diferença justifica trocar o código mais legível pelo menos legível?
+
+**2. 🟡** Escreva uma função `mailbox(nome)` que receba o **nome** de um GenServer registrado
+e devolva o tamanho atual da sua _mailbox_, ou `:nao_encontrado` se não houver processo com
+aquele nome. (Dica: `Process.whereis/1` devolve `nil` quando o nome não existe.)
+
+**3. 🟡** No GenServer `Metricas`, explique por que trocar `Process.sleep(50)` por uma escrita
+real em disco **dentro** do `handle_call` é especialmente perigoso. Que opção de correção
+(A, B ou C) você escolheria e por quê?
+
+**4. 🔴** Implemente a **Opção C** completa: um `Metricas` que recebe eventos via `cast`,
+delega o trabalho lento a uma `Task` supervisionada, e mantém o `total` correto. Depois,
+explique um problema sutil: se o trabalho lento é delegado a uma Task, o `total` ainda reflete
+quantos eventos foram **registrados** corretamente? E o que acontece se o trabalho lento
+**falhar**?
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+# bench/soma_bench.exs
+nums = Enum.to_list(1..1_000_000)
+
+Benchee.run(
+  %{
+    "map_depois_sum" => fn -> nums |> Enum.map(&(&1 * &1)) |> Enum.sum() end,
+    "reduce_unico" => fn -> Enum.reduce(nums, 0, fn n, acc -> acc + n * n end) end
+  },
+  time: 3,
+  memory_time: 1
+)
+```
+
+O `reduce_unico` vence: o `map_depois_sum` **aloca uma lista intermediária** de um milhão de
+elementos (todos os quadrados) só para depois somá-la, enquanto o `reduce` percorre uma vez
+só, sem lista intermediária. A diferença de **memória** costuma ser grande (o `reduce` aloca
+quase nada); a de **tempo** costuma ser modesta. Veredito: aqui a versão menos legível ganha
+de forma relevante em memória — vale trocar **se** essa função estiver num caminho quente. Se
+for chamada uma vez por requisição com listas pequenas, a legibilidade vence. Como sempre:
+**o número decide, no contexto certo.**
+
+**2.**
+
+```elixir
+def mailbox(nome) do
+  case Process.whereis(nome) do
+    nil -> :nao_encontrado
+    pid -> {:message_queue_len, n} = Process.info(pid, :message_queue_len); n
+  end
+end
+
+# mailbox(Metricas)      # => 500  (sob carga)
+# mailbox(NaoExiste)     # => :nao_encontrado
+```
+
+**3.** Uma escrita em disco dentro do `handle_call` é perigosa porque o GenServer processa
+**uma mensagem por vez**: enquanto ele espera o disco (que pode levar de milissegundos a
+**segundos** sob carga), **todas** as outras chamadas ficam paradas na _mailbox_. Um disco
+lento ou um pico de I/O transforma o processo num funil que trava o sistema inteiro — e, ao
+contrário do `Process.sleep`, o tempo é **imprevisível**. A correção recomendada é a **Opção
+C**: tirar o I/O do caminho quente, delegando a escrita a uma `Task` (ou a um job Oban). O
+GenServer volta a atender a fila em microssegundos. A Opção B (back-pressure via `call`) é
+aceitável se você **precisa** garantir que o evento foi gravado antes de seguir, e quer que a
+lentidão freie os produtores; mas mesmo aí costuma ser melhor um pool de workers do que um
+único processo.
+
+**4.**
+
+```elixir
+defmodule Metricas do
+  use GenServer
+
+  def start_link(_), do: GenServer.start_link(__MODULE__, %{total: 0}, name: __MODULE__)
+  def registrar(valor), do: GenServer.cast(__MODULE__, {:registrar, valor})
+  def total, do: GenServer.call(__MODULE__, :total)
+
+  @impl true
+  def init(estado), do: {:ok, estado}
+
+  @impl true
+  def handle_cast({:registrar, valor}, estado) do
+    # Delega o trabalho lento; NÃO bloqueia a mailbox.
+    Task.Supervisor.start_child(MinhaApp.TaskSup, fn -> trabalho_lento(valor) end)
+    {:noreply, %{estado | total: estado.total + valor}}
+  end
+
+  @impl true
+  def handle_call(:total, _from, estado), do: {:reply, estado.total, estado}
+
+  defp trabalho_lento(_valor), do: Process.sleep(50)
+end
+```
+
+(Requer um `Task.Supervisor` na árvore de supervisão, registrado como `MinhaApp.TaskSup`.)
+
+Sobre o **problema sutil**: o `total` é atualizado no próprio `handle_cast`, **antes** de o
+trabalho lento rodar — então ele conta quantos eventos foram **aceitos**, não quantos
+**concluíram** o trabalho lento. Isso costuma ser o que você quer ("recebi 1.000 eventos"),
+mas é importante ter consciência da diferença. Se o trabalho lento **falhar** (a Task
+crashar), o `total` já foi incrementado e **não** sabe disso — o contador fica otimista. Se a
+semântica que você precisa é "contar só o que de fato foi processado", o incremento do `total`
+tem que acontecer **dentro** da Task (mandando outra mensagem de volta ao `Metricas` quando o
+trabalho termina), ou o trabalho não deveria ter sido delegado. É o eterno trade-off entre
+_throughput_ (delegar e seguir) e garantia (esperar e confirmar).
+
+</details>
+
+## 📌 Resumo
+
+- **Benchmark decide entre alternativas.** Com a Benchee, compare `ips` (maior é melhor),
+  tempo (menor é melhor) e **memória** (use `memory_time:`) com uma **entrada realista**.
+- **Concatenar com `<>` num loop é O(n²)** de cópia — o `StringBuilder` da BEAM é a **iolist**
+  (`IO.iodata_to_binary/1`). O número mostrou 58x mais lento e 614x mais memória.
+- **Mailbox crescente = processo-funil.** O sinal número um é `:message_queue_len` alto e
+  crescente, visível com `Process.info(pid, :message_queue_len)`,
+  `:recon.proc_count(:message_queue_len, N)` (leve, **bom para produção**) ou pela coluna
+  **MsgQ** do `:observer`.
+- **Três correções** para o funil:
+  - **`handle_cast`** quando você **não precisa** da resposta (mas cuidado: cega o sintoma se o
+    processo for lento demais para a carga).
+  - **back-pressure** quando o `call` síncrono deve **frear** o produtor (e o _timeout_ protege
+    contra fila infinita).
+  - **tirar o trabalho do caminho quente** (delegar a uma `Task`/Oban) — costuma ser a melhor.
+- **Sempre meça de novo.** O ciclo só fecha com o "número depois": medir → decidir → otimizar →
+  **medir de novo**.
+
+| Sintoma | Ferramenta | O que olhar |
+|---|---|---|
+| "Qual implementação é melhor?" | Benchee | `ips`, tempo, `Memory usage` |
+| "Algo está lento em produção" | `:recon.proc_count/2` | maiores `:message_queue_len` |
+| "Quero ver um processo específico" | `Process.info/2` | `:message_queue_len`, `:memory` |
+| "Quero uma visão geral gráfica" | `:observer` | aba Processes, coluna MsgQ |
+
+## ➡️ Próximos passos
+
+Você fechou o ciclo de performance: sabe **medir** para escolher entre implementações,
+**diagnosticar** um gargalo de concorrência num sistema vivo e **corrigir** com a estratégia
+certa — confirmando sempre com um número. Mas todo esse cuidado com performance e inspeção só
+ganha sentido quando a aplicação **chega a um servidor de produção**, configurada, empacotada e
+rodando de forma repetível. É exatamente para lá que vamos agora: empacotar a aplicação numa
+release, configurar segredos em runtime, conteinerizar com Docker, rodar migrations com
+segurança e manter o sistema saudável.
+
+👉 [Deploy & produção](/docs/deploy-producao)

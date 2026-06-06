@@ -1,0 +1,529 @@
+---
+sidebar_position: 3
+title: "Livebook, Nx e o ecossistema de dados/IA"
+description: "Notebooks interativos com Livebook (incluindo conectar a um app rodando) e o stack numérico/IA do Elixir: Nx, Bumblebee, Axon e Explorer."
+---
+
+# Livebook, Nx e o ecossistema de dados/IA
+
+Se você vem de Python, provavelmente já abriu um **Jupyter Notebook** para experimentar uma
+ideia, e já usou **numpy** e **pandas** para mexer com números e tabelas. O ecossistema
+Elixir tem ferramentas equivalentes — só que rodando sobre a **BEAM**, a mesma máquina
+virtual concorrente e tolerante a falhas que você usou no resto do curso. O notebook se chama
+**Livebook**; o "numpy do Elixir" é o **Nx**; o "pandas do Elixir" é o **Explorer**; e ainda
+há **Bumblebee** (modelos de IA prontos) e **Axon** (redes neurais). Nesta lição você vai
+entender para que serve cada peça e — o mais legal — como **conectar um Livebook a um sistema
+Elixir que já está rodando** para inspecioná-lo ao vivo.
+
+## 🎯 O que você vai aprender
+
+- O que é o **Livebook** e por que ele é mais do que "o Jupyter do Elixir".
+- Como criar **células de código** e **células de Markdown**, e o que são **smart cells**.
+- Como **conectar** o Livebook a um nó/aplicação rodando para explorar o sistema **ao vivo**.
+- O papel de cada biblioteca do stack numérico/IA: **Nx**, **Bumblebee**, **Axon** e **Explorer**.
+- Quando, na prática, um dev Elixir recorre a cada uma delas.
+
+## 📖 Livebook: notebooks que são código Elixir de verdade
+
+**Livebook** é um aplicativo web de notebooks interativos, escrito em Elixir (com Phoenix
+LiveView por baixo). Cada notebook é um arquivo `.livemd` — Markdown puro, versionável no Git,
+legível fora do Livebook. Você instala e roda local com um único comando via a ferramenta
+`escript` do Elixir:
+
+```bash
+# Instala o Livebook como um "escript" (binário Elixir standalone)
+mix escript.install hex livebook
+
+# Sobe o servidor; ele abre o navegador automaticamente
+livebook server
+```
+
+A partir daí você cria notebooks no navegador. Cada notebook é dividido em **células**, e há
+dois tipos fundamentais:
+
+- **Célula de Markdown** — texto formatado: títulos, listas, links, fórmulas. É a "prosa" que
+  explica o que o notebook faz.
+- **Célula de código** — código Elixir que você **avalia** (atalho `Ctrl+Enter` / `Cmd+Enter`)
+  e cujo resultado aparece logo abaixo.
+
+```elixir
+# Uma célula de código comum: o valor da última expressão vira a saída exibida
+saudacao = "Olá, Livebook!"
+String.upcase(saudacao)
+# => "OLÁ, LIVEBOOK!"
+```
+
+Uma diferença importante em relação ao Jupyter: o Livebook gerencia **dependências por
+notebook**. No topo do notebook há uma célula de _setup_ onde você declara os pacotes Hex que
+aquele notebook usa, sem precisar de um projeto Mix ao redor:
+
+```elixir
+# Célula de setup (a primeira do notebook)
+Mix.install([
+  {:jason, "~> 1.4"}
+])
+```
+
+Ao avaliar essa célula, o Livebook baixa e compila as dependências ali mesmo. O notebook fica
+**autocontido**: quem abrir o `.livemd` recebe exatamente as mesmas versões.
+
+:::tip[Vindo de POO]
+Se você usa **Jupyter** com Python, o mapa mental é quase direto: célula de código, célula de
+Markdown, avaliar e ver o resultado embaixo. Três diferenças valem a virada de chave:
+
+1. **Reprodutibilidade embutida.** No Jupyter, dependências vivem fora do notebook (um
+   `requirements.txt`, um `conda env`). No Livebook, o `Mix.install/1` declara as versões
+   **dentro** do próprio arquivo — mandar o `.livemd` para um colega já leva as dependências.
+2. **Sem estado escondido por ordem de execução.** O famoso problema do Jupyter ("rodei a
+   célula 5 antes da 3 e agora nada bate") é muito menor: o Livebook rastreia as dependências
+   entre células e reavalia o que ficou desatualizado.
+3. **É a mesma BEAM.** O código no notebook roda na mesma máquina virtual dos seus serviços —
+   então dá para **conectar** o notebook a um sistema em produção e inspecioná-lo, algo que o
+   Jupyter não tem equivalente direto.
+:::
+
+## 📖 Smart cells: UI que gera código
+
+Um **smart cell** é uma célula especial com **interface gráfica** que **gera código Elixir**
+para você. Em vez de lembrar a API de uma biblioteca, você preenche formulários e o Livebook
+escreve o código correspondente — que fica visível e editável. É ótimo para aprender: você vê
+a UI e o código lado a lado.
+
+Exemplos de smart cells que vêm de bibliotecas do ecossistema:
+
+- **"Database connection"** e **"SQL query"** — configuram uma conexão e montam uma query.
+- **"Chart"** (via a lib `kino_vega_lite`) — desenha gráficos a partir de dados.
+- **"Map"** (via `kino_maplibre`) — desenha mapas interativos a partir de coordenadas.
+- **"Neural Network task"** (via `kino_bumblebee`) — roda modelos de IA com poucos cliques.
+
+A peça que torna tudo isso interativo se chama **Kino**: é a biblioteca que renderiza saídas
+ricas (tabelas, gráficos, inputs, frames que se atualizam) dentro do notebook. Quando uma
+célula devolve um `Kino.DataTable` ou um `Kino.Input`, o Livebook mostra um **widget**, não só
+texto.
+
+```elixir
+# Com a lib :kino instalada via Mix.install, uma tabela vira um widget navegável
+dados = [
+  %{linguagem: "Elixir", paradigma: "funcional"},
+  %{linguagem: "Java", paradigma: "orientado a objetos"}
+]
+
+Kino.DataTable.new(dados)
+# => renderiza uma tabela interativa (ordenável) no notebook
+```
+
+## 📖 O recurso matador: conectar a um app rodando
+
+Aqui está o que diferencia o Livebook de qualquer notebook tradicional. Como tudo é a **BEAM**,
+um notebook pode se **conectar a outro nó Erlang** — inclusive a um app Phoenix em
+desenvolvimento ou em produção — e executar código **dentro daquele sistema vivo**. Você
+inspeciona processos, consulta o banco via o `Repo` da aplicação, mede estado de um
+`GenServer`, tudo sem reiniciar nada.
+
+O mecanismo por trás é o mesmo que você já viu em concorrência: nós Erlang com nome e um
+**cookie** compartilhado formam um cluster e podem chamar funções uns dos outros.
+
+```bash
+# 1. Suba seu app com um nó NOMEADO e um cookie conhecido
+iex --sname meu_app --cookie segredo -S mix phx.server
+```
+
+No Livebook, em **Runtime settings**, você escolhe o runtime **"Attached node"** e informa o
+**nome do nó** (`meu_app@suamaquina`) e o **cookie** (`segredo`). A partir daí, o código das
+células roda **no nó do seu app**:
+
+```elixir
+# Rodando ATTACHED ao nó do app: você enxerga os módulos e o estado do sistema vivo
+
+# Quantos processos existem agora no sistema?
+length(Process.list())
+# => 312
+
+# Consultar o banco usando o Repo da própria aplicação (sem reabrir conexão)
+MinhaApp.Repo.aggregate(MinhaApp.Contas.Usuario, :count)
+# => 1843
+
+# Espiar o estado de um GenServer que está no ar
+:sys.get_state(MinhaApp.Cache)
+# => %{itens: %{...}, hits: 920, misses: 31}
+```
+
+:::note Por que isso é tão poderoso
+Em Java/Python, "depurar produção" costuma significar adicionar logs, fazer deploy e esperar.
+Na BEAM, como os processos são introspectíveis em tempo de execução, um Livebook anexado vira
+um **console de diagnóstico vivo**: você roda consultas reais, mede, testa uma hipótese e ajusta
+— sem derrubar o serviço. É a mesma capacidade de introspecção que você viu com `:observer` e
+`:sys.get_state/1`, agora num notebook reproduzível e compartilhável.
+:::
+
+:::warning Atenção em produção
+Anexar a um nó **executa código com os privilégios daquele nó**. Em produção, isso pede o mesmo
+cuidado de qualquer acesso administrativo: cookie forte, rede restrita e ciência de que uma
+consulta pesada (ou um `Repo.delete_all/1` digitado errado) afeta o sistema de verdade.
+:::
+
+## 📖 Nx: o "numpy" da BEAM
+
+**Nx** (_Numerical Elixir_) é a base do stack numérico. Ele traz **tensores** — arrays
+multidimensionais tipados — e operações vetorizadas sobre eles, exatamente o papel que o numpy
+cumpre em Python. Um tensor é só um dado imutável a mais; toda operação devolve um **novo**
+tensor.
+
+```elixir
+# Mix.install([{:nx, "~> 0.9"}])
+
+# Criar tensores a partir de listas (aninhadas viram matrizes)
+t = Nx.tensor([[1, 2, 3], [4, 5, 6]])
+Nx.shape(t)
+# => {2, 3}   (2 linhas, 3 colunas)
+
+# Operações são elemento a elemento e devolvem um NOVO tensor (imutabilidade!)
+Nx.add(t, 10)
+# => tensor [[11, 12, 13], [14, 15, 16]]
+
+# Reduções: somar tudo
+Nx.sum(t)
+# => tensor 21
+```
+
+O grande truque do Nx é o **backend**. Por padrão ele usa uma implementação em Elixir puro
+(boa para aprender), mas você pode trocar por **EXLA**, que compila as operações para código
+nativo via o compilador **XLA** do Google — e roda em **CPU ou GPU**. Você marca uma função com
+`defn` ("define numerical") e o Nx a compila como um grafo otimizado:
+
+```elixir
+# Mix.install([{:nx, "~> 0.9"}, {:exla, "~> 0.9"}])
+# Defina o EXLA como backend padrão:
+Nx.global_default_backend(EXLA.Backend)
+
+defmodule Calculo do
+  import Nx.Defn
+
+  # defn = função numérica: o corpo é compilado (JIT) para o backend ativo
+  defn normalizar(t) do
+    (t - Nx.mean(t)) / Nx.standard_deviation(t)
+  end
+end
+
+Calculo.normalizar(Nx.tensor([1.0, 2.0, 3.0, 4.0]))
+# => tensor com os valores normalizados (média 0, desvio 1)
+```
+
+Repare que dentro de `defn` você escreve `t - Nx.mean(t)` com operadores normais: o Nx
+sobrecarrega esses operadores para tensores e compila o conjunto. **Quando recorrer ao Nx?**
+Sempre que tiver cálculo numérico pesado: estatística, álgebra linear, processamento de sinais,
+ou como base para machine learning.
+
+## 📖 Explorer: o "pandas/polars" da BEAM
+
+**Explorer** é a biblioteca de **DataFrames** — tabelas com colunas nomeadas e tipadas, como o
+`DataFrame` do pandas. Por baixo ele usa a **Polars** (uma engine de dataframes em Rust,
+rapidíssima), então você ganha desempenho de Rust com uma API funcional em Elixir.
+
+```elixir
+# Mix.install([{:explorer, "~> 0.10"}])
+require Explorer.DataFrame, as: DF
+alias Explorer.Series
+
+# Criar um DataFrame a partir de colunas
+df =
+  DF.new(
+    cidade: ["SP", "RJ", "BH", "SP", "RJ"],
+    vendas: [100, 80, 50, 120, 90]
+  )
+
+# Pipeline funcional: agrupar por cidade e somar as vendas
+df
+|> DF.group_by("cidade")
+|> DF.summarise(total: Series.sum(vendas))
+# => DataFrame com cada cidade e seu total de vendas
+```
+
+Note como a API é **funcional e encadeável com o pipe** — bem no espírito do `Enum`/`Stream`
+que você já domina, mas operando sobre colunas inteiras de uma vez (vetorizado). **Quando
+recorrer ao Explorer?** Para ler CSV/Parquet, limpar e transformar tabelas de dados, fazer
+agregações e análises exploratórias — o trabalho clássico de "data wrangling".
+
+## 📖 Bumblebee e Axon: IA pronta e redes neurais
+
+Faltam as duas peças de _machine learning_:
+
+- **Axon** é a biblioteca para **construir e treinar redes neurais** sobre o Nx — o equivalente
+  a algo como Keras/PyTorch. Você a usa quando quer **definir e treinar** um modelo do zero.
+- **Bumblebee** é a camada de **modelos pré-treinados prontos**. Ele carrega modelos populares
+  (muitos do _Hugging Face_) e te entrega uma tarefa funcionando com poucas linhas:
+  classificação de texto, análise de sentimento, transcrição de áudio (Whisper), geração de
+  texto, classificação de imagens, e mais.
+
+```elixir
+# Mix.install([{:bumblebee, "~> 0.6"}, {:exla, "~> 0.9"}, {:nx, "~> 0.9"}])
+
+# Carregar um modelo pré-treinado de análise de sentimento e seu tokenizer
+{:ok, modelo} = Bumblebee.load_model({:hf, "distilbert-base-uncased-finetuned-sst-2-english"})
+{:ok, tokenizer} = Bumblebee.load_tokenizer({:hf, "distilbert-base-uncased"})
+
+# Montar uma "serving" (pipeline de inferência reutilizável)
+serving = Bumblebee.Text.text_classification(modelo, tokenizer)
+
+# Usar: classificar uma frase
+Nx.Serving.run(serving, "I absolutely love this course!")
+# => %{predictions: [%{label: "POSITIVE", score: 0.999}, %{label: "NEGATIVE", score: 0.001}]}
+```
+
+O detalhe que faz diferença na BEAM: o `Nx.Serving` não é só uma função — é uma abstração
+preparada para **produção concorrente**. Ele agrupa requisições (batching) e roda dentro da sua
+árvore de supervisão, então o mesmo modelo serve muitas requisições simultâneas de uma LiveView
+ou de uma API Phoenix, com a tolerância a falhas que você já conhece.
+
+:::tip[Vindo de POO]
+No mundo Python, o "stack de dados/IA" é um conjunto de bibliotecas que vivem **fora** da sua
+aplicação web: você treina num notebook, exporta um modelo e o serve num microserviço separado
+(Flask/FastAPI), muitas vezes com outra infra de fila e escalonamento. Em Elixir, o stack
+(**Nx + Explorer + Bumblebee + Axon**) roda **dentro da mesma BEAM** do seu Phoenix. Servir um
+modelo é só adicionar um `Nx.Serving` à sua árvore de supervisão — sem um serviço Python à
+parte, sem uma fila externa só para inferência. Menos peças móveis para a mesma capacidade.
+
+Mapa rápido de tradução:
+
+| Python                 | Elixir / BEAM            |
+|------------------------|--------------------------|
+| Jupyter Notebook       | **Livebook**             |
+| numpy                  | **Nx**                   |
+| pandas / polars        | **Explorer**             |
+| Hugging Face pipelines | **Bumblebee**            |
+| Keras / PyTorch        | **Axon**                 |
+:::
+
+## 📖 Mais peças do stack: Scholar e visualização
+
+Duas frentes complementam o stack de dados, e vale conhecê-las pelo nome:
+
+- **Scholar** — _machine learning_ **clássico** sobre o Nx: regressão linear/logística,
+  _clustering_ (k-means), kNN, métricas, pré-processamento. É o **"scikit-learn" do Elixir** —
+  quando o problema **não** pede rede neural, é aqui que você olha primeiro, e tudo roda
+  vetorizado (CPU/GPU) via Nx.
+- **VegaLite** (lib `vega_lite`) — visualização declarativa: você descreve o gráfico (eixos,
+  marcas, cores) e a lib renderiza. É o que alimenta o smart cell **"Chart"** do Livebook.
+- **Tucan** — uma camada de alto nível **sobre o VegaLite** com funções prontas
+  (`Tucan.scatter/3`, `Tucan.histogram/3`, etc.), no espírito do `seaborn` do Python — menos
+  código para os gráficos mais comuns.
+
+## 🧪 Experimente no IEx
+
+Você não precisa do Livebook para experimentar o Nx — dá para brincar no próprio IEx usando
+`Mix.install/1` (disponível desde o Elixir 1.12). Abra um `iex` e cole:
+
+```elixir
+# 1. Instalar o Nx no próprio IEx (baixa na primeira vez)
+iex> Mix.install([{:nx, "~> 0.9"}])
+:ok
+
+# 2. Criar um tensor e inspecionar sua forma
+iex> t = Nx.tensor([[1, 2], [3, 4]])
+iex> Nx.shape(t)
+{2, 2}
+
+# 3. Operações vetorizadas devolvem NOVOS tensores (o original não muda)
+iex> Nx.multiply(t, 2)
+#Nx.Tensor<
+  s32[2][2]
+  [
+    [2, 4],
+    [6, 8]
+  ]
+>
+
+iex> t  # continua intacto — imutabilidade vale para tensores também
+#Nx.Tensor<
+  s32[2][2]
+  [
+    [1, 2],
+    [3, 4]
+  ]
+>
+
+# 4. Reduções: soma total e média
+iex> Nx.sum(t)
+#Nx.Tensor<
+  s32
+  10
+>
+```
+
+O `s32` na saída é o **tipo** do tensor: inteiro com sinal de 32 bits. Tensores são **tipados**
+— diferente de uma lista comum, todos os elementos compartilham o mesmo tipo, e é isso que
+permite a vetorização rápida.
+
+:::note s32 aqui, s64 lá
+O `Nx.tensor/2` infere **`s32`** para inteiros por padrão. Já quando você converte uma coluna
+do **Explorer** para tensor com `Series.to_tensor/1` (como no mini-projeto), o resultado vem
+como **`s64`** — porque, no Explorer, inteiros são sempre `s64`. Não é um erro: cada porta de
+entrada tem seu padrão. Na dúvida, **confira o tipo na saída** e use `Nx.as_type/2` se precisar
+converter.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+
+- **Esquecer a célula de `Mix.install` (ou rodar código antes dela).** Se você avaliar uma
+  célula que usa `Nx` antes de instalar a dependência, vê:
+  `** (UndefinedFunctionError) function Nx.tensor/1 is undefined (module Nx is not available)`.
+  Leitura: o **módulo não existe** porque a dependência ainda não foi carregada — avalie a
+  célula de setup primeiro.
+
+- **Misturar tipos num tensor.** `Nx.tensor([1, 2.0])` **não** dá erro, mas o Nx **promove**
+  tudo para float (`f32`) silenciosamente. Se você esperava inteiros, o resultado vem como
+  `f32[2]` — confira o tipo na saída quando o cálculo "parecer estranho".
+
+- **Cookie/nome errados ao anexar o Livebook.** Se o nó não conecta, o erro típico é um
+  timeout ou `Could not connect to node`. Quase sempre é **cookie diferente** ou o app subiu
+  **sem** `--sname`/`--name`. Confira que ambos os lados usam o **mesmo cookie** e que o app foi
+  iniciado com nó nomeado.
+
+- **Esperar GPU sem EXLA.** O backend padrão do Nx é Elixir puro — funciona, mas é **lento**
+  para cargas grandes. Se a inferência/treino está arrastando, você provavelmente esqueceu de
+  adicionar `{:exla, "~> 0.9"}` e chamar `Nx.global_default_backend(EXLA.Backend)`.
+
+- **Confundir os papéis.** Não use Nx para mexer em tabelas de dados (isso é **Explorer**), nem
+  Explorer para álgebra linear (isso é **Nx**). E lembre: **Bumblebee** carrega modelos prontos;
+  **Axon** é para quando você quer **treinar** o seu.
+
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Os dois primeiros rodam no IEx com `Mix.install/1`; o
+terceiro é conceitual.
+
+**1. 🟢** No IEx, instale o Nx, crie o tensor `Nx.tensor([10, 20, 30, 40])` e descubra: (a) a
+**forma** (`shape`) dele e (b) a **soma** de todos os elementos. Quais funções você usou?
+
+**2. 🟡** Ainda no IEx, crie a matriz `Nx.tensor([[1, 2], [3, 4]])` e produza um **novo** tensor
+em que cada elemento foi elevado ao quadrado (dica: existe `Nx.pow/2` ou `Nx.multiply/2`).
+Depois confirme, inspecionando o tensor original, que ele **não** foi alterado. Que princípio
+do curso isso ilustra?
+
+**3. 🟡** Para cada cenário abaixo, diga **qual** ferramenta do stack você usaria — Livebook,
+Nx, Explorer, Bumblebee ou Axon — e por quê:
+(a) ler um CSV de 2 milhões de linhas e calcular a média de vendas por região;
+(b) transcrever um arquivo de áudio para texto usando um modelo Whisper;
+(c) explorar interativamente o estado de um GenServer num app Phoenix que já está no ar;
+(d) treinar do zero uma pequena rede neural para classificar dígitos manuscritos.
+
+**4. 🔴** Explique, com suas palavras, por que **conectar um Livebook a um nó rodando** é
+possível na BEAM mas não tem equivalente direto no Jupyter/Python. Cite os dois conceitos de
+concorrência do curso que tornam isso possível.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+iex> Mix.install([{:nx, "~> 0.9"}])
+:ok
+
+iex> t = Nx.tensor([10, 20, 30, 40])
+
+# (a) forma — vetor de 4 elementos
+iex> Nx.shape(t)
+{4}
+
+# (b) soma de todos os elementos
+iex> Nx.sum(t)
+#Nx.Tensor<
+  s32
+  100
+>
+```
+
+Funções usadas: `Nx.shape/1` (devolve a tupla com as dimensões) e `Nx.sum/1` (redução que soma
+tudo).
+
+**2.**
+
+```elixir
+iex> m = Nx.tensor([[1, 2], [3, 4]])
+
+# Elevar ao quadrado: multiplicar o tensor por ele mesmo (elemento a elemento)
+iex> quadrado = Nx.multiply(m, m)
+#Nx.Tensor<
+  s32[2][2]
+  [
+    [1, 4],
+    [9, 16]
+  ]
+>
+
+# O original continua intacto:
+iex> m
+#Nx.Tensor<
+  s32[2][2]
+  [
+    [1, 2],
+    [3, 4]
+  ]
+>
+```
+
+Isso ilustra a **imutabilidade**: nenhuma operação do Nx altera o tensor de entrada; cada
+operação devolve um **novo** tensor. É o mesmo princípio que vale para listas, maps e structs
+em todo o Elixir — agora aplicado a dados numéricos.
+
+**3.**
+
+- **(a) Explorer.** É _data wrangling_ sobre uma tabela grande: ler CSV, agrupar por região e
+  agregar. O Explorer (com a engine Polars por baixo) foi feito exatamente para isso.
+- **(b) Bumblebee.** Whisper é um **modelo pré-treinado**; o Bumblebee carrega o modelo e expõe
+  uma tarefa de transcrição pronta via `Nx.Serving`. Não há treino envolvido.
+- **(c) Livebook** (no modo **Attached node**). Conectar ao nó do app permite rodar
+  `:sys.get_state/1` e consultas reais dentro do sistema vivo, de forma interativa e
+  reproduzível.
+- **(d) Axon.** Treinar uma rede **do zero** é o território do Axon, que define a arquitetura e
+  o laço de treino sobre o Nx.
+
+**4.** No Jupyter/Python, o kernel é um processo isolado: para "entrar" num app já rodando você
+precisaria de gambiarras (anexar um debugger, expor um endpoint de introspecção). Na BEAM isso
+é nativo por dois motivos do curso:
+
+1. **Nós Erlang distribuídos** — qualquer nó com nome e o **mesmo cookie** pode se juntar a um
+   cluster e chamar funções remotas (`Node.connect/1`, RPC). O Livebook anexado é só mais um nó
+   no cluster.
+2. **Processos introspectíveis em runtime** — todo `GenServer`/processo pode ser inspecionado
+   ao vivo (`Process.list/0`, `:sys.get_state/1`) sem parar o sistema, porque o estado vive em
+   processos da BEAM, não em objetos opacos na memória.
+
+Juntando os dois: o notebook vira um nó que entra no cluster do app e enxerga seus processos
+diretamente — algo que o modelo de execução do Python não oferece de forma equivalente.
+
+</details>
+
+## 📌 Resumo
+
+- **Livebook** é o notebook interativo do Elixir: células de **código** e **Markdown**,
+  dependências autocontidas via `Mix.install/1`, e **smart cells** (UI que gera código).
+- O recurso único do Livebook: **anexar a um nó rodando** (runtime "Attached node") para
+  inspecionar um app **ao vivo** — graças a nós distribuídos + processos introspectíveis.
+- **Nx** = tensores e cálculo numérico vetorizado (o "numpy"); ganha velocidade com o backend
+  **EXLA** (CPU/GPU) e funções `defn` compiladas.
+- **Explorer** = DataFrames (o "pandas/polars"), com engine Polars em Rust e API funcional.
+- **Bumblebee** = modelos **pré-treinados** prontos (classificação, transcrição, etc.) servidos
+  com `Nx.Serving`. **Axon** = construir e **treinar** redes neurais do zero.
+- Tudo roda na **mesma BEAM** do seu Phoenix — sem um serviço Python separado para IA.
+
+| Ferramenta | Para quê | Equivalente Python |
+|---|---|---|
+| Livebook  | notebooks interativos, diagnóstico ao vivo | Jupyter |
+| Nx        | tensores, cálculo numérico                 | numpy |
+| Explorer  | DataFrames, _data wrangling_               | pandas / polars |
+| Bumblebee | modelos de IA pré-treinados                | Hugging Face |
+| Axon      | construir/treinar redes neurais            | Keras / PyTorch |
+
+## ➡️ Próximos passos
+
+Você já conhece o lado de **dados e IA** do ecossistema BEAM. Falta o outro extremo do espectro:
+levar Elixir para fora do servidor — **hardware, dispositivos embarcados e multimídia** — e um
+mapa de para onde seguir depois do curso.
+
+👉 [Nerves, multimídia e para onde ir](./nerves-e-alem)

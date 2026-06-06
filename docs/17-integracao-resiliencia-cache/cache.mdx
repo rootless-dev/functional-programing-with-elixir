@@ -1,0 +1,656 @@
+---
+sidebar_position: 4
+title: "Cache com ETS e Cachex"
+description: "Por que e quando cachear, cache em memória com ETS cru e TTL manual, o padrão cache-aside, Cachex (fetch com fallback, expiração, estatísticas), memoização e os perigos de invalidação, staleness e cache stampede."
+---
+
+# Cache com ETS e Cachex
+
+Nas lições anteriores você aprendeu a chamar APIs externas e a se proteger contra falhas
+com timeout, retry e circuit breaker. Mas há uma forma de resiliência ainda mais barata:
+**não fazer a chamada de novo**. Se você acabou de pedir a cotação do dólar há 2 segundos,
+pedir de novo é desperdício — paga latência, consome cota da API e arrisca um erro à toa.
+A solução é **guardar a resposta** num lugar rápido e reusá-la por um tempo. Isso é **cache**.
+
+Se você vem de POO, provavelmente já anotou um método com `@Cacheable` no Spring ou injetou
+um `IMemoryCache` no .NET e deixou o framework cuidar do resto. Em Elixir não existe esse
+"container mágico": o cache é só uma **tabela em memória** (ETS) guardada por um **processo**.
+Você vê — e controla — cada peça. E é mais simples do que parece.
+
+## 🎯 O que você vai aprender
+
+- **Por que e quando** cachear: respostas de APIs caras, dados "quentes" lidos o tempo todo.
+- Como montar um cache cru com **ETS**: tabela, `read_concurrency` e TTL manual.
+- O padrão **cache-aside**: olhar o cache, e só buscar na fonte quando faltar.
+- Usar **Cachex**, a forma prática de cachear em Elixir: `put`, `get`, `fetch` com fallback,
+  expiração (TTL), estatísticas e **limite de tamanho** (eviction).
+- **Memoizar** funções caras (lembrar o resultado de uma computação custosa).
+- Os três perigos clássicos: **invalidação**, **staleness** e **cache stampede** — e como o
+  Cachex ajuda.
+
+## 📖 Por que e quando cachear
+
+Cachear vale a pena quando o dado é **caro de obter** e **barato de reusar**. Dois cenários
+clássicos:
+
+- **Respostas de APIs caras.** Uma chamada HTTP leva dezenas ou centenas de milissegundos,
+  pode falhar e às vezes é cobrada por requisição. Se o dado muda devagar (cotação, catálogo,
+  configuração), guardar a resposta por alguns segundos ou minutos elimina a maioria das
+  chamadas.
+- **Dados "quentes".** Informações lidas muitas vezes por segundo (permissões de um usuário,
+  feature flags, o `Top 10` da home). Calcular ou buscar no banco toda vez é desperdício.
+
+A regra de ouro: **cacheie o que é lido muito mais do que é escrito, e que tolera estar um
+pouquinho desatualizado**. Se o dado muda a cada leitura, ou se precisa estar sempre exato ao
+centavo no mesmo instante, cache provavelmente não é a ferramenta certa.
+
+:::note O cache é um trade-off, não um almoço grátis
+Você troca **frescor** (o dado pode estar levemente velho) por **velocidade** e **custo**.
+Todo cache introduz a pergunta "e quando o dado original mudar?". Guarde isso — voltaremos a
+ela na seção de perigos.
+:::
+
+## 📖 Cache cru com ETS e TTL manual
+
+Você já conhece **ETS** (Erlang Term Storage) da lição de
+[ETS](/docs/concorrencia-otp/ets): uma tabela em memória, fora do heap de qualquer processo,
+acessível por várias linhas de execução ao mesmo tempo. É a base natural de um cache: leitura
+muito rápida e concorrente.
+
+Vamos criar a tabela. Para um cache, três opções importam:
+
+```elixir
+:ets.new(:meu_cache, [
+  :set,                     # uma chave -> um valor (sem duplicatas)
+  :public,                  # qualquer processo pode ler e escrever
+  :named_table,             # acessível pelo nome :meu_cache, não só pelo id
+  read_concurrency: true    # otimiza para MUITAS leituras concorrentes
+])
+```
+
+A opção `read_concurrency: true` é a mais relevante aqui: ela diz à BEAM para otimizar a
+tabela para o caso "muitos leitores ao mesmo tempo", que é exatamente o padrão de um cache.
+
+ETS guarda **tuplas**, e o primeiro elemento é a chave. Para implementar **TTL** (_time to
+live_, o tempo de validade) nós mesmos, guardamos junto o instante em que o valor **expira**.
+A tupla fica `{chave, valor, expira_em}`:
+
+```elixir
+defmodule CacheCru do
+  @tabela :cache_cru
+
+  # Cria a tabela. Chame uma vez ao iniciar a aplicação.
+  def iniciar do
+    :ets.new(@tabela, [:set, :public, :named_table, read_concurrency: true])
+  end
+
+  # Guarda valor com validade de `ttl_ms` milissegundos a partir de agora.
+  def put(chave, valor, ttl_ms) do
+    expira_em = agora_ms() + ttl_ms
+    :ets.insert(@tabela, {chave, valor, expira_em})
+    :ok
+  end
+
+  # Lê. Devolve {:ok, valor} se existir e ainda for válido; :erro caso contrário.
+  def get(chave) do
+    case :ets.lookup(@tabela, chave) do
+      [{^chave, valor, expira_em}] ->
+        if agora_ms() < expira_em do
+          {:ok, valor}
+        else
+          :ets.delete(@tabela, chave)  # expirou: limpa de forma preguiçosa
+          :erro
+        end
+
+      [] ->
+        :erro
+    end
+  end
+
+  defp agora_ms, do: System.monotonic_time(:millisecond)
+end
+```
+
+Repare em dois detalhes idiomáticos:
+
+- Usamos `System.monotonic_time/1` (relógio **monotônico**, sempre crescente) em vez de
+  `System.system_time/1`. O relógio do sistema pode "andar para trás" se o servidor ajustar a
+  hora — o monotônico nunca, então é a escolha certa para medir prazos.
+- A expiração é **preguiçosa** (_lazy_): só apagamos a entrada **quando alguém tenta lê-la** e
+  ela já venceu. É simples, mas tem um custo — entradas que ninguém mais lê ficam ocupando
+  memória até serem tocadas. Caches reais combinam isso com uma varredura periódica. O Cachex,
+  que veremos adiante, já cuida disso por você.
+
+## 📖 O padrão cache-aside
+
+Ter `get` e `put` é só metade da história. O padrão mais comum para **usar** um cache se chama
+**cache-aside** (ou _lazy loading_): o código olha o cache primeiro; se o dado estiver lá
+(_cache hit_), usa; se faltar (_cache miss_), busca na **fonte** (API, banco), **popula** o
+cache e devolve.
+
+```elixir
+defmodule Cotacao do
+  @ttl_ms :timer.seconds(30)
+
+  # Devolve a cotação, usando o cache quando possível.
+  def buscar(moeda) do
+    case CacheCru.get(moeda) do
+      {:ok, valor} ->
+        # CACHE HIT: dado quentinho, devolve sem tocar na API.
+        valor
+
+      :erro ->
+        # CACHE MISS: busca na fonte, popula o cache, devolve.
+        valor = buscar_na_api(moeda)
+        CacheCru.put(moeda, valor, @ttl_ms)
+        valor
+    end
+  end
+
+  # Simula uma chamada HTTP cara (latência + valor que muda).
+  defp buscar_na_api(_moeda) do
+    Process.sleep(200)                       # finge a latência da rede
+    Enum.random(490..510) / 100.0            # "cotação" fictícia
+  end
+end
+```
+
+O fluxo é sempre o mesmo: **olha o cache → se faltou, busca e popula**. A primeira chamada
+para `Cotacao.buscar("USD")` paga os 200 ms da "API"; as seguintes, dentro dos 30 segundos,
+voltam **instantâneas** do cache. Esse é o ganho.
+
+:::tip[Vindo de POO]
+No Spring você escreveria `@Cacheable("cotacoes")` em cima do método e o framework
+interceptaria a chamada: se a chave já existe no cache, ele **nem executa o método**; senão,
+executa e guarda o retorno. No .NET o `IMemoryCache.GetOrCreate(chave, factory)` faz o mesmo.
+
+A lógica é **idêntica** ao cache-aside que escrevemos à mão — a diferença é onde ela mora. Em
+Java/C# há um proxy/interceptador "mágico" gerado em tempo de execução que envolve seu objeto.
+Em Elixir **não há mágica nem objeto**: é uma tabela ETS e um processo que a guarda, e o
+`case CacheCru.get(...)` está visível no seu código. A função `Cachex.fetch/3` que veremos a
+seguir é o equivalente direto do `@Cacheable`/`GetOrCreate` — só que sem container escondido.
+:::
+
+## 📖 Cachex: a forma prática
+
+Escrever ETS na mão é ótimo para **entender** o que acontece, mas em produção você quer
+expiração automática, limites de tamanho, estatísticas e proteção contra _stampede_ — tudo de
+graça. É isso que o [Cachex](https://hexdocs.pm/cachex) entrega. Ele é, por baixo, ETS + um
+processo supervisor + utilitários.
+
+Adicione a dependência no `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:cachex, "~> 4.0"}
+  ]
+end
+```
+
+Um cache do Cachex é um processo. O jeito idiomático é colocá-lo na **árvore de supervisão**
+da sua aplicação, em `application.ex`:
+
+```elixir
+defmodule MinhaApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      # inicia um cache chamado :precos como filho supervisionado
+      {Cachex, name: :precos}
+    ]
+
+    Supervisor.start_link(children, strategy: :one_for_one, name: MinhaApp.Supervisor)
+  end
+end
+```
+
+Com o cache rodando, a API básica é direta:
+
+```elixir
+# Guardar e ler
+Cachex.put(:precos, "USD", 5.01)
+# => {:ok, true}
+
+Cachex.get(:precos, "USD")
+# => {:ok, 5.01}
+
+Cachex.get(:precos, "EUR")
+# => {:ok, nil}   <- chave ausente devolve {:ok, nil}, não erro
+
+# Guardar com TTL: expira em 30 segundos
+Cachex.put(:precos, "GBP", 6.40, expire: :timer.seconds(30))
+# => {:ok, true}
+```
+
+### `fetch/3`: cache-aside pronto
+
+O verdadeiro motivo de usar Cachex é `Cachex.fetch/3`. Você passa uma **função de fallback**
+que só roda no _cache miss_ — exatamente o cache-aside, mas sem o `case` na mão:
+
+```elixir
+Cachex.fetch(:precos, "USD", fn _chave ->
+  # Esta função SÓ executa se "USD" não estiver no cache.
+  valor = buscar_cotacao_na_api("USD")
+  {:commit, valor}    # :commit -> guarda no cache E devolve
+end)
+# 1ª chamada => {:commit, 5.01}   (foi à API e populou)
+# 2ª chamada => {:ok, 5.01}       (veio do cache, fallback NÃO rodou)
+```
+
+O retorno da função de fallback decide o que o Cachex faz:
+
+- `{:commit, valor}` — guarda no cache e devolve. O caso normal.
+- `{:commit, valor, opts}` — idem, com opções como `expire:` (TTL só para essa entrada).
+- `{:ignore, valor}` — devolve, mas **não** guarda. Útil quando a busca falhou e você não quer
+  cachear o erro.
+
+```elixir
+# Buscar com TTL e sem cachear falhas:
+Cachex.fetch(:precos, "USD", fn _chave ->
+  case buscar_cotacao_na_api("USD") do
+    {:ok, valor}   -> {:commit, valor, expire: :timer.seconds(30)}
+    {:error, _} = e -> {:ignore, e}   # não cacheia o erro
+  end
+end)
+```
+
+### Estatísticas
+
+Cache só ajuda se a **taxa de acerto** (_hit rate_) for boa. O Cachex coleta isso para você —
+basta ligar o **hook de estatísticas** (`Cachex.Stats`) ao iniciar o cache. No Cachex 4.x ele
+entra pela opção `hooks:`, usando o construtor `hook/1` de `Cachex.Spec`:
+
+```elixir
+import Cachex.Spec
+
+{Cachex, name: :precos, hooks: [hook(module: Cachex.Stats)]}
+```
+
+```elixir
+Cachex.stats(:precos)
+# => {:ok, %{hits: 980, misses: 20, hit_rate: 98.0, miss_rate: 2.0, ...}}
+```
+
+Uma taxa de acerto baixa significa que seu TTL é curto demais, ou que as chaves variam demais
+para caberem no cache. Medir é o que separa "achei que estava ajudando" de "está ajudando".
+
+### Limite de tamanho (eviction)
+
+TTL controla **quanto tempo** uma entrada vive, mas não **quantas** entradas existem. Sem um
+teto, um cache com chaves muito variadas (um por usuário, um por URL...) pode crescer até comer
+toda a memória do nó. A defesa é um **limite de tamanho** com _eviction_: quando o cache passa do
+máximo, o Cachex **descarta** entradas para caber de volta (pela política LRW — _Least Recently
+Written_, as mais antigas saem primeiro).
+
+No Cachex 4.x você liga isso por um **hook de poda**, também via `Cachex.Spec`:
+
+```elixir
+import Cachex.Spec
+
+# no máximo 10_000 entradas; ao estourar, o Cachex poda as mais antigas
+{Cachex, name: :precos, hooks: [hook(module: Cachex.Limit.Scheduled, args: {10_000, [], []})]}
+```
+
+O `Cachex.Limit.Scheduled` varre o cache periodicamente e poda quando ele passa do limite; há
+também o `Cachex.Limit.Evented`, que poda **reagindo** a cada escrita (mais imediato, um pouco
+mais custoso). A regra prática: ponha um limite sempre que as **chaves forem ilimitadas** — é o
+que impede um cache de virar um vazamento de memória lento.
+
+:::note Confira a forma na sua versão do Cachex
+A configuração de limite e de estatísticas mudou entre as versões maiores do Cachex (no 2.x havia
+uma opção `limit:`/`stats:` direta; no 4.x tudo passou para **hooks** via `Cachex.Spec`). Os
+exemplos aqui são para a **v4**; se a sua versão divergir, confira a `hexdocs` correspondente.
+:::
+
+## 📖 Memoização de funções caras
+
+**Memoização** é cache aplicado a uma função pura e custosa: você **lembra** o resultado para
+cada conjunto de argumentos, de modo que a segunda chamada com os mesmos argumentos não
+recalcula nada. A própria chave do cache pode ser o argumento.
+
+```elixir
+defmodule Fib do
+  # Cálculo "ingênuo" e exponencialmente caro de Fibonacci.
+  defp calcular(0), do: 0
+  defp calcular(1), do: 1
+  defp calcular(n), do: memo(n - 1) + memo(n - 2)
+
+  # Versão memoizada: cada n é calculado UMA vez na vida do cache.
+  def memo(n) do
+    {_status, valor} =
+      Cachex.fetch(:fib, n, fn n ->
+        {:commit, calcular(n)}
+      end)
+
+    valor
+  end
+end
+```
+
+Sem memoização, `calcular(40)` faz milhões de chamadas recursivas repetidas. Com `memo/1`,
+cada valor de `n` entra no cache na primeira vez e as recursões seguintes batem no cache —
+o custo desaba de exponencial para linear. É o mesmo truque da programação dinâmica, só que o
+"tabuleiro" é uma tabela ETS compartilhada entre processos.
+
+:::warning Memoize só funções puras
+Memoização assume que `f(x)` devolve **sempre** o mesmo resultado para o mesmo `x`. Isso vale
+para funções **puras** (Fibonacci, parse, formatação). **Não** memoize algo que depende do
+tempo, de I/O ou de estado mutável — você guardaria uma resposta que deveria mudar. Para dados
+de uma API que mudam devagar, prefira `fetch` **com TTL**, não memoização eterna.
+:::
+
+## 📖 Cuidados: invalidação, staleness e stampede
+
+Cache é fácil de adicionar e difícil de acertar. Três perigos aparecem em todo cache:
+
+**1. Invalidação.** "Só há duas coisas difíceis em computação: invalidação de cache e dar nome
+às coisas." Quando o dado **na fonte** muda, o cache fica com a versão antiga. Você precisa de
+uma estratégia para removê-la:
+
+```elixir
+Cachex.del(:precos, "USD")   # remove uma chave (ex.: após atualizar o preço)
+Cachex.clear(:precos)        # esvazia o cache inteiro
+```
+
+O TTL ajuda — uma entrada com 30 s de validade se conserta sozinha em no máximo 30 s. Mas se o
+dado precisa sumir **na hora** em que muda, você tem que invalidar **explicitamente** no ponto
+onde a escrita acontece.
+
+**2. Staleness (dado velho).** É a consequência aceita do cache: por até um TTL, você serve
+dado desatualizado. O remédio é **escolher o TTL conscientemente**: curto para dados que mudam
+rápido (segundos), longo para dados quase estáticos (minutos/horas). Não existe "TTL certo"
+universal — depende de quanto de desatualização o seu domínio tolera.
+
+**3. Cache stampede (debandada).** O cenário traiçoeiro: uma chave **muito** popular expira, e
+**no mesmo instante** mil requisições dão _cache miss_ e correm **todas juntas** para a fonte —
+derrubando a API ou o banco que o cache existia para proteger. A defesa é garantir que apenas
+**um** processo recalcule enquanto os demais esperam. O `Cachex.fetch/3` já faz isso por padrão:
+chamadas concorrentes para a **mesma chave ausente** são coordenadas, de modo que a função de
+fallback roda **uma vez** e todos recebem o mesmo resultado.
+
+Um detalhe importante: essa coordenação (o _single-flight_ do `fetch`) é **por nó**. Ela
+serializa as chamadas concorrentes **dentro da mesma BEAM**, mas o Cachex não fala com outros
+nós. Se você roda 5 instâncias, cada uma coordena as suas, e no pior caso a fonte ainda recebe
+**5** chamadas simultâneas (uma por nó), não mil. Para um _single-flight_ verdadeiramente
+**global** num cluster, você precisa de cache distribuído (o **Nebulex**, citado adiante).
+
+:::info Cache distribuído e multi-camada: Nebulex
+ETS e Cachex vivem na memória de **um** nó da BEAM. Se você roda várias instâncias, cada uma
+tem seu próprio cache (e cada uma pode ter um valor diferente). Quando você precisa de cache
+**compartilhado entre nós** de um cluster, ou de **camadas** (L1 local em ETS + L2 remoto em
+Redis), a biblioteca de referência é o [Nebulex](https://hexdocs.pm/nebulex). Ele oferece a
+mesma ideia com adaptadores distribuídos e replicação. Comece por Cachex; suba para Nebulex
+quando "um cache por nó" deixar de ser suficiente.
+:::
+
+## 🧪 Experimente no IEx
+
+Você não precisa de projeto para sentir o Cachex. Suba um IEx com a dependência usando
+`Mix.install`:
+
+```bash
+iex
+```
+
+```elixir
+# 1. Instala o Cachex nesta sessão do IEx
+iex> Mix.install([{:cachex, "~> 4.0"}])
+:ok
+
+# 2. Inicia um cache chamado :demo (fora de uma árvore de supervisão, só para brincar)
+iex> Cachex.start_link(name: :demo)
+# => {:ok, #PID<0.250.0>}
+
+# 3. put / get básicos
+iex> Cachex.put(:demo, :saudacao, "olá")
+{:ok, true}
+iex> Cachex.get(:demo, :saudacao)
+{:ok, "olá"}
+iex> Cachex.get(:demo, :inexistente)
+{:ok, nil}
+```
+
+Agora veja o `fetch` cache-aside em ação, medindo o tempo:
+
+```elixir
+# 4. Função de fallback "cara": dorme 300 ms antes de devolver
+iex> caro = fn _chave -> Process.sleep(300); {:commit, 42} end
+#Function<...>
+
+# Primeira chamada: paga os 300 ms (cache miss)
+iex> :timer.tc(fn -> Cachex.fetch(:demo, :resposta, caro) end)
+# => {300123, {:commit, 42}}   <- ~300 ms, em microssegundos
+
+# Segunda chamada: instantânea (cache hit, o fallback NEM rodou)
+iex> :timer.tc(fn -> Cachex.fetch(:demo, :resposta, caro) end)
+# => {7, {:ok, 42}}            <- ~7 microssegundos
+```
+
+E a expiração por TTL:
+
+```elixir
+# 5. Guarda com validade de 1 segundo
+iex> Cachex.put(:demo, :efemero, "some já", expire: :timer.seconds(1))
+{:ok, true}
+iex> Cachex.get(:demo, :efemero)
+{:ok, "some já"}
+
+# ...espere mais de 1 segundo e tente de novo:
+iex> Process.sleep(1100); Cachex.get(:demo, :efemero)
+{:ok, nil}                    # expirou e foi removido automaticamente
+```
+
+A queda de ~300000 para ~7 microssegundos entre a primeira e a segunda chamada do passo 4 é,
+literalmente, o cache fazendo seu trabalho.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Confundir "ausente" com "erro" no Cachex.** `Cachex.get/2` devolve `{:ok, nil}` para uma
+  chave que **não existe** — não `{:error, ...}`. Se você fizer
+  `{:ok, valor} = Cachex.get(:c, "x")`, o match **passa** mesmo com a chave ausente, e `valor`
+  vira `nil`. Trate o `nil` (ou use `fetch/3`, que é feito para o cache-aside).
+
+- **Confiar no valor "pelado" do fallback do `fetch`.** Se a função devolver o valor sem tupla
+  (`fn _ -> 42 end`), o Cachex 4.x o trata como `{:commit, 42}` e **guarda no cache** mesmo
+  assim — você não recebe erro, mas perde o controle sobre quando cachear (e cacheia até
+  respostas de erro). Seja explícito: devolva `{:commit, v}` para guardar ou `{:ignore, v}`
+  para não guardar — é a tupla que diz se a entrada entra no cache ou não.
+
+- **Iniciar o cache duas vezes / cache não iniciado.** Chamar `Cachex.put(:precos, ...)` antes
+  de iniciar `:precos` (ou se o nome estiver errado) estoura algo como
+  `(ArgumentError) errors were found at the given arguments: ... the table identifier does not
+  refer to an existing ETS table`. O cache é um processo: ele tem que estar **rodando** (na
+  árvore de supervisão ou via `start_link`) antes do primeiro uso.
+
+- **Usar relógio do sistema para TTL no cache na mão.** Em vez de `System.monotonic_time/1`,
+  usar `System.system_time/1` para calcular `expira_em` pode gerar prazos errados se o servidor
+  ajustar a hora (NTP, horário de verão). O relógio monotônico é o correto para medir duração.
+
+- **TTL infinito esperando staleness zero.** Sem `expire:`, a entrada vive até ser explicitamente
+  removida. Combine isso com esquecer de invalidar quando a fonte muda e você serve dado velho
+  **para sempre**. Ou ponha um TTL, ou invalide na escrita — idealmente os dois.
+
+- **Cachear o erro.** Se a API falhou e você guardou `{:error, :timeout}` com `:commit`, todo
+  mundo recebe o erro cacheado até ele expirar. Use `{:ignore, valor}` para devolver sem guardar
+  quando a busca não deu certo.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Para os que usam Cachex, suba o IEx com
+`Mix.install([{:cachex, "~> 4.0"}])` e `Cachex.start_link(name: :ex)`.
+
+**1. 🟢** Usando o cache do IEx, guarde a chave `:pi` com o valor `3.14` e TTL de 5 segundos.
+Leia logo em seguida, espere mais de 5 segundos e leia de novo. O que muda? Use `Cachex.put/4`
+com `expire:` e `Cachex.get/2`.
+
+**2. 🟡** Escreva uma função `quadrado_lento/1` que dorme 200 ms e devolve `n * n`. Depois crie
+`quadrado_memo/1` que use `Cachex.fetch/3` (cache `:quadrados`) para memoizá-la. Meça com
+`:timer.tc/1` a primeira e a segunda chamada de `quadrado_memo(9)` e confirme que a segunda é
+quase instantânea.
+
+**3. 🟡** Implemente no cache cru (ETS na mão) da lição uma função
+`CacheCru.get_or_put(chave, ttl_ms, fun)` que aplique o padrão cache-aside: se a chave existir e
+for válida, devolve o valor; senão, executa `fun` (sem argumentos), guarda o resultado com o TTL
+dado e o devolve.
+
+**4. 🔴** Simule um **cache stampede** e mostre que o `fetch/3` o evita. Crie uma função de
+fallback que **incrementa um contador** (use um `Agent` ou `:counters`) e dorme 300 ms.
+Dispare **50 tarefas concorrentes** (`Task.async/1`) buscando a **mesma chave ausente** com
+`Cachex.fetch/3` e, ao final, verifique quantas vezes o contador foi incrementado. Quantas
+deveriam ser, se o Cachex estiver coordenando as chamadas?
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+Cachex.put(:ex, :pi, 3.14, expire: :timer.seconds(5))
+# => {:ok, true}
+
+Cachex.get(:ex, :pi)
+# => {:ok, 3.14}        # ainda válido
+
+Process.sleep(5500)
+Cachex.get(:ex, :pi)
+# => {:ok, nil}         # expirou: o Cachex removeu a entrada automaticamente
+```
+
+O TTL faz a entrada "se limpar" sozinha: depois de 5 s, a leitura volta `nil` como se a chave
+nunca tivesse existido. Não precisamos invalidar na mão.
+
+**2.**
+
+```elixir
+quadrado_lento = fn n -> Process.sleep(200); n * n end
+
+quadrado_memo = fn n ->
+  {_status, valor} = Cachex.fetch(:ex, {:quad, n}, fn _ -> {:commit, quadrado_lento.(n)} end)
+  valor
+end
+
+:timer.tc(fn -> quadrado_memo.(9) end)
+# => {200345, 81}   <- ~200 ms na 1ª vez (executou o fallback)
+
+:timer.tc(fn -> quadrado_memo.(9) end)
+# => {12, 81}       <- microssegundos na 2ª vez (veio do cache)
+```
+
+Usamos a chave `{:quad, n}` (uma tupla) para não colidir com outras chaves do mesmo cache —
+qualquer termo Elixir serve de chave.
+
+**3.**
+
+```elixir
+defmodule CacheCru do
+  @tabela :cache_cru
+
+  def iniciar do
+    :ets.new(@tabela, [:set, :public, :named_table, read_concurrency: true])
+  end
+
+  def put(chave, valor, ttl_ms) do
+    :ets.insert(@tabela, {chave, valor, agora_ms() + ttl_ms})
+    :ok
+  end
+
+  def get(chave) do
+    case :ets.lookup(@tabela, chave) do
+      [{^chave, valor, expira_em}] ->
+        if agora_ms() < expira_em, do: {:ok, valor}, else: (:ets.delete(@tabela, chave); :erro)
+
+      [] ->
+        :erro
+    end
+  end
+
+  # Cache-aside: devolve do cache, ou executa fun, popula e devolve.
+  def get_or_put(chave, ttl_ms, fun) do
+    case get(chave) do
+      {:ok, valor} ->
+        valor
+
+      :erro ->
+        valor = fun.()
+        put(chave, valor, ttl_ms)
+        valor
+    end
+  end
+
+  defp agora_ms, do: System.monotonic_time(:millisecond)
+end
+
+CacheCru.iniciar()
+CacheCru.get_or_put(:agora, :timer.seconds(10), fn -> Process.sleep(200); :calculado end)
+# => :calculado        (1ª vez: executou a fun, pagou 200 ms)
+CacheCru.get_or_put(:agora, :timer.seconds(10), fn -> Process.sleep(200); :calculado end)
+# => :calculado        (2ª vez: instantâneo, veio do cache)
+```
+
+**4.**
+
+```elixir
+# Contador concorrente com Agent
+{:ok, contador} = Agent.start_link(fn -> 0 end)
+
+fallback = fn _chave ->
+  Agent.update(contador, &(&1 + 1))   # conta quantas vezes o fallback rodou
+  Process.sleep(300)                  # janela em que o stampede aconteceria
+  {:commit, :pronto}
+end
+
+# 50 tarefas concorrentes buscando a MESMA chave ausente
+resultados =
+  1..50
+  |> Enum.map(fn _ -> Task.async(fn -> Cachex.fetch(:ex, :disputada, fallback) end) end)
+  |> Task.await_many()
+
+Agent.get(contador, & &1)
+# => 1     <- o fallback rodou UMA vez só, apesar das 50 chamadas concorrentes
+```
+
+Embora 50 processos tenham pedido a mesma chave ausente ao mesmo tempo, o `Cachex.fetch/3`
+**coordena** as chamadas: apenas o primeiro executa o fallback (custoso), e os outros 49
+**esperam** e recebem o mesmo resultado. Por isso o contador marca `1`. Sem essa coordenação,
+ele marcaria `50` — e seriam 50 chamadas simultâneas à API, exatamente o _stampede_ que
+queríamos evitar.
+
+</details>
+
+## 📌 Resumo
+
+- **Cacheie** o que é **caro de obter** e **lido muito mais do que escrito**, tolerando ficar
+  um pouco desatualizado. É um trade-off frescor por velocidade/custo.
+- Um cache cru é **ETS** com `read_concurrency: true`, guardando `{chave, valor, expira_em}` e
+  comparando contra `System.monotonic_time/1` para o TTL.
+- **Cache-aside**: olha o cache; no _miss_, busca na fonte, popula e devolve.
+- **Cachex** entrega isso pronto: `put`/`get`, expiração via `expire:`, estatísticas pelo **hook**
+  `Cachex.Stats` (`hooks: [hook(module: Cachex.Stats)]`), **limite de tamanho** com `Cachex.Limit`,
+  e `fetch/3` com função de fallback (`{:commit, v}` guarda, `{:ignore, v}` não).
+- **Memoização** é cache de função pura — use `fetch/3`; nunca memoize algo que depende de
+  tempo, I/O ou estado.
+- Cuidados: **invalidação** (`Cachex.del`/`clear` + TTL), **staleness** (escolha o TTL com
+  consciência) e **cache stampede** (o `fetch/3` já coordena chamadas concorrentes à mesma
+  chave). Para cache **distribuído/multi-camada**, suba para o **Nebulex**.
+
+| Operação | ETS cru | Cachex |
+|---|---|---|
+| Criar/iniciar | `:ets.new(nome, [...])` | `{Cachex, name: nome}` na supervisão |
+| Guardar | `:ets.insert(t, {k, v, exp})` | `Cachex.put(c, k, v, expire: ms)` |
+| Ler | `:ets.lookup(t, k)` | `Cachex.get(c, k)` → `{:ok, v \| nil}` |
+| Cache-aside | `case get(k) do ...` na mão | `Cachex.fetch(c, k, fallback)` |
+| Invalidar | `:ets.delete(t, k)` | `Cachex.del(c, k)` / `Cachex.clear(c)` |
+| TTL | manual (`expira_em`) | automático (`expire:`) |
+
+## ➡️ Próximos passos
+
+Você tem agora todas as peças da resiliência: clientes HTTP, timeout/retry/circuit breaker e
+cache. Está na hora de **juntar tudo** num cliente de verdade — que chama uma API externa,
+se protege contra falhas e usa cache para ser rápido e econômico.
+
+👉 [Mini-projeto: cliente resiliente com cache](./mini-projeto)

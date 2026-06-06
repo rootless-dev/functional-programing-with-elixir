@@ -1,0 +1,665 @@
+---
+sidebar_position: 9
+title: "Paginação"
+description: "Paginar resultados com offset/limit e com keyset (cursor), e como expor isso em APIs."
+---
+
+# Paginação
+
+Você já sabe montar queries componíveis com o `Ecto.Query`. Mas em produção quase nenhuma
+listagem devolve a tabela inteira: ninguém quer carregar 500 mil posts de uma vez. A solução
+é **paginar** — entregar os dados em fatias. Parece trivial (`LIMIT 20 OFFSET 40` e pronto),
+mas existe uma armadilha de desempenho enorme escondida aí. Nesta lição vamos ver as **duas**
+estratégias de paginação, quando cada uma serve, e como expor isso de forma sã numa API.
+
+Se você vem de POO/Spring, já viu `Pageable` e `Page<T>` do Spring Data — a interface deles
+esconde exatamente as decisões que vamos discutir aqui. Vamos entender o que acontece por baixo.
+
+## 🎯 O que você vai aprender
+
+- Como paginar com **offset/limit** usando `limit` e `offset` no `Ecto.Query`.
+- **Por que o offset fica lento** em páginas profundas e o que é o problema de **drift**.
+- Como fazer **paginação por keyset (cursor)**: ordenar por uma chave estável, criar o **índice
+  composto** que a sustenta e buscar "depois do último visto" com comparação de colunas/tupla.
+- Como **codificar o cursor** em Base64 opaco (cuidando da serialização de `NaiveDateTime`) e
+  como varrer a tabela inteira com `Repo.stream/2` para **exportações**.
+- Por que **contar o total** (`count`) é caro em tabelas grandes e quais são as alternativas.
+- Como **expor a paginação numa API**: que metadados devolver (próxima página, próximo cursor).
+- As bibliotecas prontas **Flop** e **Scrivener**, e quando vale a pena usá-las.
+
+## 📖 Paginação por offset/limit
+
+A forma mais direta. Você decide o **tamanho da página** (`limit`) e quantas linhas **pular**
+(`offset`). A página `N` (começando em 1) pula `(N - 1) * tamanho` linhas.
+
+Vamos usar o schema `Post` do módulo (`title`, `views`, `timestamps()`):
+
+```elixir
+import Ecto.Query
+alias MeuApp.{Repo, Post}
+
+def listar_posts(pagina, por_pagina \\ 20) do
+  offset = (pagina - 1) * por_pagina
+
+  Post
+  |> order_by(desc: :inserted_at)   # ordem ESTÁVEL é obrigatória
+  |> limit(^por_pagina)
+  |> offset(^offset)
+  |> Repo.all()
+end
+```
+
+```elixir
+# Página 1: linhas 1..20
+listar_posts(1)
+
+# Página 3: pula 40, devolve linhas 41..60
+listar_posts(3)
+```
+
+Repare em dois detalhes que viram bug se você esquecer:
+
+1. **Sempre interpole valores com `^`** (`^por_pagina`, `^offset`). Isso vira parâmetro do
+   banco, protege contra SQL injection e foi explicado na lição de _queries_.
+2. **Sempre ordene.** Sem `order_by`, o banco não promete ordem nenhuma — a mesma página pode
+   vir embaralhada entre uma chamada e outra, e linhas podem aparecer repetidas ou sumir entre
+   páginas. `order_by` é o que dá sentido a "página 2".
+
+O SQL gerado é o que você esperaria:
+
+```sql
+SELECT p0."id", p0."title", ...
+FROM "posts" AS p0
+ORDER BY p0."inserted_at" DESC
+LIMIT $1 OFFSET $2
+```
+
+### O problema do offset: ele varre e descarta
+
+Aqui está a parte que o `Pageable` do Spring esconde de você. `OFFSET 100000` **não** é um
+salto mágico para a linha cem mil. O banco precisa **percorrer e descartar** as primeiras cem
+mil linhas (já ordenadas) para só então começar a devolver. Quanto mais fundo a página, mais
+trabalho jogado fora:
+
+```text
+OFFSET 0      → lê 20 linhas, devolve 20    (rápido)
+OFFSET 40     → lê 60 linhas, descarta 40   (ok)
+OFFSET 100000 → lê 100020 linhas, descarta 100000 ... (lento!)
+```
+
+O custo de cada página **cresce com a profundidade**. Em uma tabela de milhões de linhas,
+clicar em "última página" pode levar segundos. Esse é o motivo número um para não usar offset
+em listagens "infinitas" (feeds, timelines).
+
+### O problema do drift (deslocamento)
+
+Imagine que você está na página 2 (linhas 21..40, ordenadas por `inserted_at desc`). Entre
+ler a página 2 e a 3, **alguém insere um post novo** no topo. Agora tudo se deslocou uma
+posição: a linha que era a 40 virou a 41. Resultado:
+
+- O post que estava na posição 41 (primeiro da página 3) **escorrega** para a posição 42.
+- A página 3 começa repetindo o post que você **já viu** na página 2.
+
+Isso é o **drift**: como o offset conta **posições** e as posições mudam quando o conjunto
+muda, você vê itens duplicados (ou perde itens, se algo for apagado). Offset assume um mundo
+parado — e bancos de produção não param.
+
+:::tip[Vindo de POO]
+No Spring Data você escreve `repository.findAll(PageRequest.of(2, 20))` e recebe um
+`Page<Post>` com `getTotalPages()`, `getContent()`, etc. Limpo — mas é **exatamente** o
+offset ingênuo do SQL embaixo: o `PageRequest.of(pagina, tamanho)` vira `LIMIT/OFFSET`, com
+todos os problemas de lentidão profunda e drift que acabamos de ver. A diferença de
+mentalidade aqui não é de Elixir vs Java; é que o Ecto **não esconde** o trade-off de você.
+Uma `Ecto.Query` é só um dado: você vê o `offset(^o)` ali, explícito, e decide se ele serve.
+Quando precisar de escala de verdade, você troca a estratégia (keyset) trocando a forma da
+query — sem nenhum framework no caminho.
+:::
+
+## 📖 Paginação por keyset (cursor)
+
+A ideia que conserta os dois problemas: em vez de dizer "pule 40 linhas", diga **"me dê o que
+vem depois deste item específico"**. Esse "item de referência" é o **cursor**. Como o banco
+filtra por um **valor** (com `WHERE`) em vez de contar posições, ele usa o índice e não
+varre/descarta nada — e como o cursor é um valor fixo, inserções no topo não causam drift.
+
+O segredo é ordenar por uma chave **estável e única**. `inserted_at` sozinho não basta (dois
+posts podem ter o mesmo instante), então combinamos com o `id`, que é único. A "chave" da
+ordenação vira a **tupla** `(inserted_at, id)`.
+
+### A primeira página
+
+Sem cursor, é só ordenar e limitar:
+
+```elixir
+import Ecto.Query
+alias MeuApp.{Repo, Post}
+
+def primeira_pagina(por_pagina \\ 20) do
+  Post
+  |> order_by(asc: :inserted_at, asc: :id)
+  |> limit(^por_pagina)
+  |> Repo.all()
+end
+```
+
+### Montando o cursor
+
+O cursor é simplesmente os valores da chave de ordenação do **último item da página atual**.
+Pegamos o último post e extraímos `(inserted_at, id)`:
+
+```elixir
+def cursor_do_ultimo(posts) do
+  case List.last(posts) do
+    nil -> nil
+    %Post{inserted_at: at, id: id} -> {at, id}
+  end
+end
+```
+
+### A próxima página: "depois do cursor"
+
+Agora a query da próxima página filtra para pegar só o que vem **depois** da tupla do cursor.
+A comparação correta de tupla `(a, b) > (a0, b0)` é:
+
+```text
+a > a0   OU   (a == a0  E  b > b0)
+```
+
+Ou seja: ou o `inserted_at` é estritamente maior, **ou** é igual e aí o `id` desempata. Em
+Ecto isso fica assim:
+
+```elixir
+def proxima_pagina({ultimo_at, ultimo_id}, por_pagina \\ 20) do
+  Post
+  |> where(
+    [p],
+    p.inserted_at > ^ultimo_at or
+      (p.inserted_at == ^ultimo_at and p.id > ^ultimo_id)
+  )
+  |> order_by(asc: :inserted_at, asc: :id)
+  |> limit(^por_pagina)
+  |> Repo.all()
+end
+```
+
+O fluxo de uso encadeia uma página na outra usando o cursor:
+
+```elixir
+pagina1 = primeira_pagina(20)
+cursor1 = cursor_do_ultimo(pagina1)
+
+pagina2 = proxima_pagina(cursor1, 20)
+cursor2 = cursor_do_ultimo(pagina2)
+# ... e assim por diante
+```
+
+O SQL da próxima página usa `WHERE` (não `OFFSET`), então o banco salta direto pelo índice de
+`(inserted_at, id)` sem varrer o que ficou para trás:
+
+```sql
+SELECT ... FROM "posts" AS p0
+WHERE (p0."inserted_at" > $1)
+   OR (p0."inserted_at" = $1 AND p0."id" > $2)
+ORDER BY p0."inserted_at", p0."id"
+LIMIT $3
+```
+
+### O índice que sustenta o keyset
+
+Tem um detalhe **sem o qual nada disso vale**: o `WHERE (inserted_at, id) > (...)` só é rápido se
+existir um **índice** com exatamente essas colunas, **na mesma ordem** da sua cláusula `ORDER BY`.
+Sem ele, o Postgres volta a varrer a tabela — e o ganho do keyset evapora. Crie o índice composto
+numa migration:
+
+```elixir
+defmodule MeuApp.Repo.Migrations.AddPostsKeysetIndex do
+  use Ecto.Migration
+
+  def change do
+    # a ordem das colunas importa: deve casar com o ORDER BY (inserted_at, id)
+    create index(:posts, [:inserted_at, :id])
+  end
+end
+```
+
+Com esse índice, "ache o ponto e leia 20 linhas" é literalmente o que o banco faz — uma busca no
+índice (`O(log n)`) seguida de uma leitura sequencial curta. É **esse** índice que torna verdadeira
+a afirmação de que o keyset tem custo constante por página; sem ele, a afirmação não se sustenta.
+
+:::info Por que keyset escala
+Custo do keyset é **constante** por página: com um índice em `(inserted_at, id)`, buscar a
+página 1 e a página 50.000 custam praticamente o mesmo, porque sempre é "ache o ponto no
+índice e leia 20 linhas". E como o cursor é um **valor**, não uma posição, inserir posts no
+topo não desloca nada — **sem drift**. O preço a pagar: você só consegue navegar
+**sequencialmente** (próxima/anterior), não "pular para a página 37". Para feeds, scroll
+infinito e exportações, é exatamente o que você quer.
+:::
+
+:::note Paginação "para trás"
+A mesma ideia funciona ao contrário: para a **página anterior**, inverta a comparação
+(`<` no lugar de `>`) e a ordem (`order_by(desc: ...)`), pegue `por_pagina` itens e **reinverta**
+a lista no fim para devolvê-la na ordem original. Na prática, as libs (como o Flop) já fazem isso
+por você com cursores de "antes" e "depois".
+:::
+
+:::note Tuplas de verdade no SQL
+Postgres aceita comparar tuplas diretamente: `WHERE (inserted_at, id) > ($1, $2)`. Você pode
+gerar isso no Ecto com `fragment`, mas a forma `a > a0 or (a == a0 and b > b0)` que usamos é
+portável entre bancos e fácil de ler. Os dois produzem o mesmo resultado lógico.
+:::
+
+## 📖 Contagem total: por que `count` é caro
+
+A tentação clássica é, junto com a página, devolver "Página 2 de 1.250". Esse "de 1.250" sai
+de um `SELECT count(*)`:
+
+```elixir
+total = Repo.aggregate(Post, :count, :id)
+# ou: Repo.one(from p in Post, select: count(p.id))
+```
+
+O problema: em Postgres, `count(*)` **não** é uma leitura instantânea de metadado. Por causa
+do modelo de concorrência (MVCC), o banco precisa **verificar quais linhas são visíveis** para
+a sua transação — o que, sem otimizações, significa varrer a tabela (ou um índice inteiro).
+Em milhões de linhas, esse `count` pode demorar **mais** que a própria busca da página.
+
+Alternativas, da mais simples à mais robusta:
+
+1. **Não conte.** Em scroll infinito (keyset), o usuário nunca vê "página X de Y". Você só
+   precisa saber **se existe próxima página** — e isso é barato (veja a próxima seção).
+2. **Contagem aproximada.** Postgres mantém uma estimativa em `pg_class.reltuples`, atualizada
+   pelo `ANALYZE`. Ler isso é instantâneo:
+   ```elixir
+   query = "SELECT reltuples::bigint FROM pg_class WHERE relname = 'posts'"
+   %{rows: [[estimativa]]} = Repo.query!(query)
+   # estimativa ~= número de linhas (aproximado)
+   ```
+   Ótimo para "cerca de 1,2 mi de resultados" quando o número exato não importa.
+3. **Contador materializado.** Mantenha um campo `posts_count` atualizado por transação (como
+   na lição de `Ecto.Multi`) ou por trigger. Leitura O(1), custo movido para a escrita.
+
+:::warning
+Não chame `Repo.aggregate(Tabela, :count, :id)` sem pensar só porque "a UI pede o total". Numa
+tabela grande, esse `count` pode ser a query mais lenta da sua página. Decida conscientemente:
+você **precisa** do número exato, ou um "tem mais resultados" / estimativa resolve?
+:::
+
+## 📖 Expondo paginação numa API
+
+A regra de ouro: a resposta não deve só trazer os dados; deve trazer **metadados** suficientes
+para o cliente buscar a próxima fatia **sem adivinhar**.
+
+Um truque comum para saber se há próxima página **sem** um `count`: peça **um item a mais** do
+que o tamanho da página (`limit` de `por_pagina + 1`). Se vier o item extra, existe próxima
+página; você o remove dos dados e usa o último item **real** como cursor.
+
+```elixir
+import Ecto.Query
+alias MeuApp.{Repo, Post}
+
+def pagina_api(cursor, por_pagina \\ 20) do
+  query =
+    Post
+    |> order_by(asc: :inserted_at, asc: :id)
+    |> limit(^(por_pagina + 1))   # pede 1 a mais para "espiar" a próxima página
+
+  query = aplicar_cursor(query, cursor)
+  linhas = Repo.all(query)
+
+  # Se voltou item extra, há próxima página; descartamos o extra.
+  tem_proxima? = length(linhas) > por_pagina
+  pagina = Enum.take(linhas, por_pagina)
+
+  %{
+    data: pagina,
+    proximo_cursor: if(tem_proxima?, do: codificar_cursor(List.last(pagina))),
+    tem_proxima: tem_proxima?
+  }
+end
+
+# Sem cursor (primeira página), não filtra.
+defp aplicar_cursor(query, nil), do: query
+
+defp aplicar_cursor(query, {at, id}) do
+  where(
+    query,
+    [p],
+    p.inserted_at > ^at or (p.inserted_at == ^at and p.id > ^id)
+  )
+end
+
+# Em uma API real, codifique o cursor em algo opaco (Base64) para o cliente
+# não depender da estrutura interna — veja `codificar_cursor/1` abaixo.
+defp codificar_cursor(%Post{inserted_at: at, id: id}), do: cursor_encode({at, id})
+```
+
+### Codificando o cursor em Base64 de verdade
+
+O cursor que mandamos ao cliente deve ser **opaco**: ele guarda e devolve a string sem saber (nem
+depender de) o que tem dentro. A receita é **serializar** a tupla `(inserted_at, id)` e
+**codificar em Base64 _URL-safe_** (para caber numa query string sem escapar nada). O cuidado
+central está no `inserted_at`: como `timestamps()` usa `:naive_datetime` por padrão, ele é um
+`%NaiveDateTime{}` — um struct, que **não** vira JSON sozinho. Converta-o para **string ISO 8601**
+na ida e faça o `from_iso8601/1` na volta:
+
+```elixir
+# Tupla {NaiveDateTime, id}  ->  string Base64 opaca
+def cursor_encode({%NaiveDateTime{} = at, id}) do
+  %{"at" => NaiveDateTime.to_iso8601(at), "id" => id}
+  |> Jason.encode!()
+  |> Base.url_encode64(padding: false)
+end
+
+# String Base64  ->  {:ok, {NaiveDateTime, id}} | :error
+def cursor_decode(nil), do: {:ok, nil}
+
+def cursor_decode(cursor) when is_binary(cursor) do
+  with {:ok, json} <- Base.url_decode64(cursor, padding: false),
+       {:ok, %{"at" => at_iso, "id" => id}} <- Jason.decode(json),
+       {:ok, at} <- NaiveDateTime.from_iso8601(at_iso) do
+    {:ok, {at, id}}
+  else
+    _ -> :error   # cursor adulterado/inválido: trate como "sem cursor" ou rejeite
+  end
+end
+```
+
+```elixir
+# Ida e volta:
+cursor = cursor_encode({~N[2026-06-01 12:00:00], 100})
+# => "eyJhdCI6IjIwMjYtMDYtMDFUMTI6MDA6MDAiLCJpZCI6MTAwfQ"
+
+cursor_decode(cursor)
+# => {:ok, {~N[2026-06-01 12:00:00], 100}}
+```
+
+Dois pontos de atenção: (1) **sempre valide** o decode (`with ... else _ -> :error`) — o cursor
+viaja pelo cliente e pode chegar truncado ou adulterado, e você não quer estourar uma exceção por
+causa de uma string inválida; (2) se você usar `:utc_datetime`, troque `NaiveDateTime` por
+`DateTime` e o `from_iso8601/1` correspondente. O Base64 **não é segurança** — é só opacidade; se
+o cursor não pode ser forjado, **assine-o** (ex.: com `Phoenix.Token`).
+
+Uma resposta JSON típica fica assim (keyset / cursor):
+
+```json
+{
+  "data": [ { "id": 41, "title": "..." }, "..." ],
+  "page": {
+    "next_cursor": "eyJpbnNlcnRlZF9hdCI6...",
+    "has_next": true
+  }
+}
+```
+
+O cliente guarda o `next_cursor` e o manda de volta para pedir a próxima fatia. Se você usasse
+offset, o equivalente seria devolver `{ "page": 2, "per_page": 20, "total_pages": 63 }` — note
+que isso exige o `count` caro para preencher `total_pages`.
+
+:::tip[Vindo de POO]
+O `Page<T>` do Spring Data entrega `content`, `number`, `totalPages`, `totalElements` — tudo
+de uma vez, sempre com o `count`. É cômodo, mas amarra você ao modelo de offset + contagem
+total. A abordagem por cursor inverte isso: a resposta carrega o **estado mínimo** (um cursor
+opaco) para continuar de onde parou. Pense no cursor como um _bookmark_ que o servidor entrega
+ao cliente — sem servidor com sessão, sem "lembrar" em que página o cliente está. É REST de
+verdade: cada requisição traz tudo que precisa.
+:::
+
+## 📖 Exportar tudo: `Repo.stream/2` em transação
+
+Paginação serve para entregar fatias a um **cliente**. Mas e quando você precisa percorrer a
+tabela **inteira** — gerar um CSV de 2 milhões de linhas, reindexar tudo, migrar dados? Carregar
+tudo com `Repo.all/1` traz a tabela inteira para a memória de uma vez e pode derrubar o nó. A
+ferramenta certa é o `Repo.stream/2`: ele devolve um **`Stream`** que busca as linhas em lotes do
+banco, processando-as **sob demanda**, sem nunca segurar tudo na memória.
+
+Há uma regra importante: `Repo.stream/2` **só funciona dentro de uma transação**
+(`Repo.transaction/1`), porque ele se apoia num **cursor do banco**, que existe enquanto a
+transação está aberta.
+
+```elixir
+import Ecto.Query
+alias MeuApp.{Repo, Post}
+
+def exportar_todos_os_posts(caminho) do
+  Repo.transaction(fn ->
+    Post
+    |> order_by(asc: :inserted_at, asc: :id)   # ordem estável também aqui
+    |> Repo.stream(max_rows: 500)              # busca em lotes de 500 do banco
+    |> Stream.map(fn post -> "#{post.id},#{post.title}\n" end)
+    |> Stream.into(File.stream!(caminho))      # grava direto no arquivo
+    |> Stream.run()
+  end)
+end
+```
+
+O `max_rows:` controla o tamanho de cada lote trazido do banco (o _default_ é 500). Como tudo é
+preguiçoso, a memória usada é o tamanho de **um lote**, não da tabela inteira — você exporta
+milhões de linhas com pegada de memória constante. É o complemento natural do keyset: keyset para
+quando um **humano** navega; `Repo.stream/2` para quando uma **máquina** varre tudo de uma vez.
+
+:::note A transação envolve a exportação inteira
+Como a varredura roda dentro de `Repo.transaction/1`, ela mantém uma transação aberta do começo ao
+fim. Para exportações muito longas, isso pode segurar recursos do banco (e brigar com o _autovacuum_
+do Postgres). Para esses casos extremos, uma alternativa é paginar por **keyset em lotes**, cada
+lote numa transação curta — mas para a grande maioria das exportações, `Repo.stream/2` é o caminho
+direto.
+:::
+
+## 📖 Bibliotecas prontas: Flop e Scrivener
+
+Você raramente vai escrever isso na mão em todo projeto. Dois pacotes do ecossistema cobrem o
+trabalho repetido:
+
+- **Flop** (`{:flop, "~> 0.26"}`) — paginação (offset **e** cursor), além de ordenação e
+  filtros vindos de parâmetros, com validação. Você configura os campos pagináveis/ordenáveis
+  no schema e o Flop monta a query e devolve metadados prontos (incluindo cursores). É a opção
+  mais completa e a recomendada para APIs novas.
+- **Scrivener** (`{:scrivener_ecto, "~> 2.7"}`) — clássico e simples, focado em **offset**.
+  Adiciona `Repo.paginate/2` e devolve uma struct `%Scrivener.Page{}` com `entries`,
+  `page_number`, `total_pages`, `total_entries`. Muito usado com UIs de "página 1, 2, 3...".
+
+Em uma frase: **Scrivener** se você quer o modelo numerado clássico (e aceita o custo do
+`count`/offset); **Flop** se você quer cursor, filtros e ordenação dirigidos por parâmetros —
+especialmente em APIs e tabelas grandes. Entender o que fizemos à mão acima é o que te deixa
+escolher (e configurar) qualquer uma das duas com segurança.
+
+## 🧪 Experimente no IEx
+
+Mesmo sem um banco gigante, dá para **ver as queries** que cada estratégia gera com
+`Repo.to_sql/2` (que não executa nada, só mostra o SQL). Cole no `iex -S mix`:
+
+```elixir
+iex> import Ecto.Query
+Ecto.Query
+
+# 1. Offset: repare no LIMIT/OFFSET no SQL
+iex> q = MeuApp.Post |> order_by(desc: :inserted_at) |> limit(20) |> offset(40)
+iex> {sql, params} = MeuApp.Repo.to_sql(:all, q)
+iex> sql
+# => "SELECT ... FROM \"posts\" AS p0 ORDER BY p0.\"inserted_at\" DESC LIMIT 20 OFFSET 40"
+iex> params
+# => []
+
+# 2. Keyset: repare que NÃO há OFFSET, só WHERE + ORDER BY + LIMIT
+iex> at = ~U[2026-06-01 12:00:00Z]
+iex> q2 =
+...>   MeuApp.Post
+...>   |> where([p], p.inserted_at > ^at or (p.inserted_at == ^at and p.id > ^100))
+...>   |> order_by(asc: :inserted_at, asc: :id)
+...>   |> limit(20)
+iex> {sql2, params2} = MeuApp.Repo.to_sql(:all, q2)
+iex> sql2 =~ "OFFSET"
+# => false
+iex> params2
+# => [~N[2026-06-01 12:00:00], ~N[2026-06-01 12:00:00], 100]
+# (o `at` aparece 2x — uma para o `>` e outra para o `==`; o Ecto casteia
+#  o `~U` para `~N`, pois `timestamps()` usa `:naive_datetime` por padrão)
+
+# 3. A diferença de filosofia em uma linha:
+#    offset conta POSIÇÕES (lento e com drift);
+#    keyset filtra por VALOR (rápido e estável).
+```
+
+Se você tiver dados de verdade, troque `to_sql/2` por `Repo.all/1` e compare os tempos de
+`OFFSET 0` versus `OFFSET 100000` — a diferença fica óbvia.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Paginar sem `order_by`.** Sem ordem explícita, o banco não garante ordem alguma. Você verá
+  páginas embaralhadas, itens repetidos entre páginas e itens que somem. **Toda** paginação
+  precisa de uma ordem estável.
+- **Keyset com chave não-única.** Ordenar só por `inserted_at` (sem o `id` de desempate) faz
+  itens com o mesmo instante "grudarem" na fronteira da página: alguns somem, outros repetem.
+  A chave do cursor tem que ser **única** — por isso `(inserted_at, id)`.
+- **Comparar a tupla errado.** Escrever só `p.inserted_at > ^at` (esquecendo o desempate por
+  `id`) pula ou repete itens na borda. A condição correta é
+  `a > a0 or (a == a0 and b > b0)`.
+- **Esquecer o `^` na interpolação.** Algo como `limit(20)` literal funciona, mas
+  `limit(por_pagina)` sem `^` dá o erro de compilação da query:
+  `** (Ecto.Query.CompileError) variable "por_pagina" is not a valid query expression`.
+  Valores que vêm de variáveis **precisam** de `^`.
+- **`count(*)` em toda requisição.** Em tabela grande, o `count` para preencher "página X de Y"
+  pode ser a parte mais lenta da resposta. Prefira "tem próxima?" (item a mais) ou uma
+  estimativa.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Você pode validar a forma das queries com
+`Repo.to_sql(:all, query)` mesmo sem dados.
+
+**1. 🟢** Escreva uma função `pagina_offset(pagina, por_pagina)` que devolva a query (não o
+resultado) para a página `pagina` de `Post`, ordenada por `inserted_at` decrescente, usando
+`limit` e `offset`. Lembre do `^` e da ordem estável.
+
+**2. 🟡** Escreva `proxima(cursor, por_pagina)` para paginação por keyset **ascendente** por
+`(inserted_at, id)`, onde `cursor` é a tupla `{inserted_at, id}` do último item visto. A função
+deve devolver a query que pega os itens **depois** do cursor.
+
+**3. 🟡** Escreva `cursor_do_ultimo(posts)` que recebe a lista de posts de uma página e devolve
+a tupla `{inserted_at, id}` do último item, ou `nil` se a lista estiver vazia.
+
+**4. 🔴** Escreva `pagina_com_flag(cursor, por_pagina)` que pede `por_pagina + 1` itens e
+devolve um map `%{data: lista, tem_proxima: boolean}` — onde `data` tem no máximo `por_pagina`
+itens e `tem_proxima` indica se havia um item a mais. (Assuma que já existe a função
+`aplicar_cursor(query, cursor)` da lição.)
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+import Ecto.Query
+alias MeuApp.Post
+
+def pagina_offset(pagina, por_pagina) do
+  deslocamento = (pagina - 1) * por_pagina
+
+  Post
+  |> order_by(desc: :inserted_at)
+  |> limit(^por_pagina)
+  |> offset(^deslocamento)
+end
+```
+
+A ordem por `inserted_at` decrescente é o que torna "página 2" determinística. Sem ela, o
+resultado seria imprevisível.
+
+**2.**
+
+```elixir
+import Ecto.Query
+alias MeuApp.Post
+
+def proxima({at, id}, por_pagina) do
+  Post
+  |> where(
+    [p],
+    p.inserted_at > ^at or (p.inserted_at == ^at and p.id > ^id)
+  )
+  |> order_by(asc: :inserted_at, asc: :id)
+  |> limit(^por_pagina)
+end
+```
+
+O `or (p.inserted_at == ^at and p.id > ^id)` é o desempate que evita pular ou repetir itens
+com o mesmo `inserted_at`.
+
+**3.**
+
+```elixir
+alias MeuApp.Post
+
+def cursor_do_ultimo(posts) do
+  case List.last(posts) do
+    nil -> nil
+    %Post{inserted_at: at, id: id} -> {at, id}
+  end
+end
+```
+
+Usamos `List.last/1` porque o **último** item da página (na ordem da query) é o ponto de
+partida da próxima. O `case` trata a página vazia devolvendo `nil` (não há próxima).
+
+**4.**
+
+```elixir
+import Ecto.Query
+alias MeuApp.{Repo, Post}
+
+def pagina_com_flag(cursor, por_pagina) do
+  linhas =
+    Post
+    |> order_by(asc: :inserted_at, asc: :id)
+    |> limit(^(por_pagina + 1))   # 1 a mais para espiar a próxima
+    |> aplicar_cursor(cursor)
+    |> Repo.all()
+
+  tem_proxima? = length(linhas) > por_pagina
+
+  %{
+    data: Enum.take(linhas, por_pagina),
+    tem_proxima: tem_proxima?
+  }
+end
+```
+
+Pedir `por_pagina + 1` é o truque para saber se há próxima página **sem** um `count`: se voltou
+o item extra, há mais; `Enum.take/2` corta de volta ao tamanho real da página.
+
+</details>
+
+## 📌 Resumo
+
+| Aspecto | **Offset/limit** | **Keyset/cursor** |
+|---|---|---|
+| Como | `limit(^n) \|> offset(^o)` | `where(...)` "depois do último" + `order_by` + `limit` |
+| Pular para página N | Sim (`offset`) | Não (só sequencial) |
+| Custo em página profunda | Cresce (varre e descarta) | Constante (usa índice) |
+| Drift se dados mudam | Sim (duplica/perde itens) | Não (cursor é valor fixo) |
+| Precisa de chave única | Não | Sim (ex.: `(inserted_at, id)`) |
+| Bom para | UI numerada, tabelas pequenas | feeds, scroll infinito, tabelas grandes |
+
+- **Sempre** ordene por uma chave estável; no keyset, ela tem que ser **única**, e crie o
+  **índice composto** `create index(:posts, [:inserted_at, :id])` que faz o keyset ser O(1).
+- **Interpole** valores com `^` (`limit(^n)`, `offset(^o)`).
+- Exponha o cursor como string **Base64 opaca** (serialize o `NaiveDateTime` como ISO 8601 e
+  **valide** o decode); para varrer a tabela inteira, use `Repo.stream/2` dentro de
+  `Repo.transaction/1`.
+- `count(*)` é **caro** em tabelas grandes: prefira "tem próxima?" (peça 1 item a mais) ou uma
+  estimativa via `pg_class.reltuples`.
+- Em APIs, devolva **metadados**: `next_cursor` + `has_next` (keyset) ou `page`/`total_pages`
+  (offset, com o custo do `count`).
+- Prontos do ecossistema: **Scrivener** (offset clássico, página numerada) e **Flop** (cursor,
+  filtros e ordenação por parâmetros — ideal para APIs e escala).
+
+## ➡️ Próximos passos
+
+Você fechou a parte teórica do Ecto: descreveu o banco (migrations), mapeou tabelas (schemas),
+validou dados (changesets), consultou e associou (queries/associações), garantiu atomicidade
+(transações/`Multi`) e agora pagina com eficiência. Hora de juntar tudo: vamos modelar o
+domínio que vai sustentar o resto do curso.
+
+👉 [Mini-projeto: o schema do TaskFlow](./mini-projeto)

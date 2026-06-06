@@ -1,0 +1,775 @@
+---
+sidebar_position: 5
+title: "Mini-projeto: cliente resiliente com cache"
+description: "Um cliente para a API pública do ViaCEP que junta Req, timeout + retry com backoff, circuit breaker e cache com TTL — tudo supervisionado e testado isolando a rede."
+---
+
+# Mini-projeto: cliente resiliente com cache
+
+Chegou a hora de juntar **tudo** o que vimos neste módulo numa peça só. O alvo é um problema
+bem real: consultar um **CEP** na API pública do [ViaCEP](https://viacep.com.br). Parece
+trivial — é só um `GET` — mas uma API externa é território hostil: ela demora, cai, devolve
+erro intermitente e cobra (em tempo) cada chamada repetida. Um cliente **ingênuo** trava o
+sistema inteiro quando o ViaCEP fica lento; um cliente **resiliente** continua de pé.
+
+Vamos construir esse cliente camada por camada: **Req** para a chamada HTTP, **timeout +
+retry com backoff** para tolerar lentidão e falhas transitórias, um **circuit breaker** simples
+para parar de bater numa porta que claramente está fechada, e **cache com TTL** para nunca
+consultar o mesmo CEP duas vezes em sequência. No fim, **testamos tudo isolando a rede** com
+`Req.Test`, sem depender do ViaCEP estar no ar.
+
+## 🎯 O que você vai aprender
+
+- Como montar um **cliente HTTP** com `Req` para uma API real, tratando os formatos de resposta.
+- Como configurar **timeout** e **retry com backoff exponencial** direto no `Req`.
+- Como escrever um **circuit breaker** simples como um `GenServer` supervisionado.
+- Como adicionar **cache com TTL** (com `Cachex`, e a alternativa em `ETS` puro).
+- Como **organizar a árvore de supervisão** para que cada peça reinicie sozinha.
+- Como **testar isolando a rede** com `Req.Test`, simulando sucesso, lentidão e falha.
+
+## 📖 O plano em uma figura
+
+Antes do código, o desenho. Uma chamada a `Cep.buscar/1` atravessa **três guardas** em ordem,
+e só toca a rede no último caso:
+
+```text
+Cep.buscar("01001000")
+      │
+      ▼
+1) CACHE  ──hit──► devolve na hora (sem rede)
+      │ miss
+      ▼
+2) CIRCUIT BREAKER  ──aberto──► {:error, :circuito_aberto}  (sem rede)
+      │ fechado
+      ▼
+3) REQ (timeout + retry/backoff) ──► ViaCEP
+      │
+      ├─ {:ok, dados}  ─► grava no cache + registra sucesso no breaker
+      └─ {:error, _}   ─► registra falha no breaker (pode abrir o circuito)
+```
+
+Repare na **divisão de responsabilidades**: o cache evita trabalho repetido, o breaker evita
+trabalho **inútil** (bater numa API caída), e o Req cuida de fazer a chamada dar certo apesar
+de soluços. Cada peça resolve um problema diferente e não sabe da existência das outras.
+
+## 📖 Passo 0: o projeto e as dependências
+
+Crie um projeto novo com árvore de supervisão (a flag `--sup`, porque vamos supervisionar o
+breaker e o cache):
+
+```bash
+mix new cep_resiliente --sup
+cd cep_resiliente
+```
+
+Adicione as dependências no `mix.exs`:
+
+```elixir
+defp deps do
+  [
+    {:req, "~> 0.5"},
+    {:cachex, "~> 4.0"},
+    {:jason, "~> 1.4"},
+    # usada só nos testes: o stub do `Req.Test` (Passo 6) depende do Plug
+    {:plug, "~> 1.0", only: :test}
+  ]
+end
+```
+
+```bash
+mix deps.get
+```
+
+`Req` é o cliente HTTP; `Cachex` é o cache com TTL; `Jason` é o parser de JSON (o `Req` o usa
+por baixo para decodificar a resposta automaticamente). O `Plug` entra só em teste: o stub de
+rede do `Req.Test` (Passo 6) é montado como um plug, e sem essa dependência ele falha com
+`missing plug dependency`.
+
+## 📖 Passo 1: a chamada crua com Req (timeout + retry)
+
+Comecemos pela camada mais baixa: a função que **realmente** fala com o ViaCEP. Toda a
+resiliência de transporte — timeout e retry com backoff — vive aqui, configurada de forma
+**declarativa** no próprio `Req`.
+
+```elixir
+defmodule CepResiliente.ViaCep do
+  @moduledoc "Acesso bruto ao ViaCEP via Req, com timeout e retry."
+
+  @base_url "https://viacep.com.br/ws"
+
+  @doc """
+  Consulta um CEP (somente dígitos) no ViaCEP.
+
+  Devolve `{:ok, mapa}` com os dados do endereço, `{:error, :nao_encontrado}`
+  quando o CEP não existe, ou `{:error, motivo}` para falhas de transporte.
+  """
+  def consultar(cep) do
+    req =
+      Req.new(
+        base_url: @base_url,
+        # corta a chamada se o ViaCEP não responder em 3 segundos
+        receive_timeout: 3_000,
+        # tenta de novo em falhas transitórias, com espera crescente
+        retry: :transient,
+        max_retries: 3,
+        # backoff exponencial COM jitter: o Req chama esta função (aridade 1) com o
+        # número da tentativa começando em 0; o :rand.uniform/1 espalha o "thundering herd"
+        retry_delay: fn tentativa -> :rand.uniform(200 * 2 ** tentativa) end
+      )
+
+    case Req.get(req, url: "/#{cep}/json/") do
+      # o ViaCEP responde 200 com {"erro": true} quando o CEP não existe
+      {:ok, %Req.Response{status: 200, body: %{"erro" => true}}} ->
+        {:error, :nao_encontrado}
+
+      {:ok, %Req.Response{status: 200, body: body}} ->
+        {:ok, body}
+
+      {:ok, %Req.Response{status: status}} ->
+        {:error, {:status_http, status}}
+
+      {:error, exception} ->
+        {:error, Exception.message(exception)}
+    end
+  end
+end
+```
+
+Três pontos de resiliência só nessa função:
+
+- **`receive_timeout: 3_000`** — em vez de esperar para sempre, desistimos depois de 3 segundos.
+  Sem isso, uma chamada lenta poderia segurar um processo indefinidamente.
+- **`retry: :transient`** — o Req tenta de novo automaticamente em erros **transitórios**
+  (timeouts de conexão, `500`, `502`, `503`, `429`...), mas **não** em erros definitivos como um
+  `404`. Repetir um `404` seria perda de tempo.
+- **`retry_delay`** — o **backoff exponencial com jitter**: o `Req` chama essa função (de
+  **aridade 1**) com o número da tentativa **começando em `0`**. Sem o `:rand.uniform/1`, a 1ª
+  retentativa esperaria ~200ms, a 2ª ~400ms, a 3ª ~800ms; com ele, cada espera é um valor
+  **aleatório** até esse teto, para que mil clientes que falharam juntos não voltem todos no mesmo
+  instante (o _thundering herd_). A ideia é dar **folga crescente** para um pico de carga passar,
+  em vez de socar a API caída com retentativas imediatas. (O backoff embutido do `Req`, sem um
+  `retry_delay` próprio, é exponencial **puro**, sem jitter.)
+
+:::tip[Vindo de POO]
+Em Java/C# com `HttpClient`, montar isto à mão é uma cerimônia: um `CancellationTokenSource`
+para o timeout, um laço `for` com `Thread.sleep(Math.pow(2, i))` para o backoff, e um `catch`
+filtrando **quais** exceções valem retry. Aqui não há laço nem flag mutável — você **descreve**
+a política (`retry: :transient`, `max_retries: 3`, `retry_delay: ...`) e o `Req` a executa. É a
+diferença entre **imperativo** ("faça este passo, depois durma, depois repita") e
+**declarativo** ("estas são as regras; aplique-as").
+:::
+
+## 📖 Passo 2: o circuit breaker como GenServer
+
+Retry resolve falhas **passageiras**. Mas e se o ViaCEP estiver **fora do ar** por minutos?
+Aí cada chamada vai esgotar os 3 retries antes de falhar — desperdiçando ~3 segundos por
+requisição e empilhando processos travados. O **circuit breaker** corta esse desperdício: depois
+de N falhas seguidas, ele **abre** e passa a recusar chamadas **na hora**, sem tocar na rede.
+Após um tempo de descanso, deixa **uma** chamada passar para testar se a API voltou.
+
+São três estados clássicos:
+
+- **`:fechado`** (normal) — chamadas passam. Falhas seguidas são contadas.
+- **`:aberto`** (falhou demais) — chamadas são recusadas na hora por um período de descanso.
+- **`:meio_aberto`** (testando) — passou o descanso; **uma** chamada de teste é permitida. Se
+  der certo, volta a `:fechado`; se falhar, volta a `:aberto`.
+
+Vamos modelá-lo como um `GenServer` que guarda esse estado:
+
+```elixir
+defmodule CepResiliente.Breaker do
+  @moduledoc "Circuit breaker simples: fechado → aberto → meio_aberto."
+  use GenServer
+
+  # abre o circuito após 3 falhas seguidas
+  @limite_falhas 3
+  # tempo de descanso (ms) antes de tentar de novo
+  @descanso_ms 10_000
+
+  defstruct estado: :fechado, falhas: 0, abriu_em: nil
+
+  # ---- API pública ----
+
+  def start_link(opts) do
+    nome = Keyword.get(opts, :name, __MODULE__)
+    GenServer.start_link(__MODULE__, :ok, name: nome)
+  end
+
+  @doc """
+  Executa `fun` apenas se o circuito permitir.
+
+  Devolve o resultado de `fun` (espera-se `{:ok, _}` ou `{:error, _}`),
+  ou `{:error, :circuito_aberto}` se o breaker estiver recusando chamadas.
+  """
+  def chamar(breaker \\ __MODULE__, fun) when is_function(fun, 0) do
+    case GenServer.call(breaker, :permitir?) do
+      :ok ->
+        resultado = fun.()
+        registrar(breaker, resultado)
+        resultado
+
+      :recusado ->
+        {:error, :circuito_aberto}
+    end
+  end
+
+  defp registrar(breaker, {:ok, _}), do: GenServer.cast(breaker, :sucesso)
+  defp registrar(breaker, {:error, _}), do: GenServer.cast(breaker, :falha)
+
+  @doc "Inspeciona o estado atual (útil em testes e no IEx)."
+  def estado(breaker \\ __MODULE__), do: GenServer.call(breaker, :estado)
+
+  # ---- callbacks ----
+
+  @impl true
+  def init(:ok), do: {:ok, %__MODULE__{}}
+
+  @impl true
+  def handle_call(:permitir?, _from, %{estado: :fechado} = s) do
+    {:reply, :ok, s}
+  end
+
+  def handle_call(:permitir?, _from, %{estado: :aberto, abriu_em: t0} = s) do
+    if System.monotonic_time(:millisecond) - t0 >= @descanso_ms do
+      # passou o descanso: deixa UMA chamada de teste passar
+      {:reply, :ok, %{s | estado: :meio_aberto}}
+    else
+      {:reply, :recusado, s}
+    end
+  end
+
+  def handle_call(:permitir?, _from, %{estado: :meio_aberto} = s) do
+    # já há uma chamada de teste em andamento: recusa as demais
+    {:reply, :recusado, s}
+  end
+
+  def handle_call(:estado, _from, s), do: {:reply, s.estado, s}
+
+  @impl true
+  def handle_cast(:sucesso, _s) do
+    # qualquer sucesso fecha o circuito e zera o contador
+    {:noreply, %__MODULE__{estado: :fechado, falhas: 0}}
+  end
+
+  def handle_cast(:falha, %{falhas: falhas} = s) do
+    novas = falhas + 1
+
+    if novas >= @limite_falhas do
+      {:noreply, %{s | estado: :aberto, falhas: novas,
+                       abriu_em: System.monotonic_time(:millisecond)}}
+    else
+      {:noreply, %{s | falhas: novas}}
+    end
+  end
+end
+```
+
+Note que usamos `System.monotonic_time/1`, **não** `DateTime.utc_now/0`: tempo monotônico nunca
+"anda para trás" (não sofre com ajuste de relógio/NTP), então é o certo para medir **duração de
+descanso**. E o estado todo vive **dentro** do GenServer — nenhuma variável global, nenhum
+`static` mutável: o processo **é** o estado.
+
+:::tip[Vindo de POO]
+Um circuit breaker em Java costuma ser um objeto com campos mutáveis (`volatile int failures`)
+protegidos por `synchronized` ou `AtomicInteger`, porque várias threads tocam o mesmo objeto ao
+mesmo tempo. Aqui o GenServer **serializa** todo acesso: ele processa uma mensagem por vez, na
+ordem em que chegam. Não existe condição de corrida no contador de falhas porque **não há
+memória compartilhada** — só mensagens entrando numa fila. O "lock" desapareceu porque o
+problema que ele resolvia desapareceu.
+:::
+
+## 📖 Passo 3: o cache com TTL
+
+Mesmo com tudo funcionando, consultar o **mesmo** CEP cinco vezes seguidas é desperdício: o
+endereço de `01001-000` não muda entre uma chamada e a próxima. Um **cache com TTL** (time to
+live) guarda a resposta por alguns minutos e a serve **sem rede**. Vamos usar o **Cachex**, que
+já cuida de expiração, limpeza e concorrência para nós.
+
+O Cachex é iniciado pela árvore de supervisão (Passo 4). O uso é direto — `fetch/3` faz o padrão
+"pega do cache; se não tiver, calcula, guarda e devolve":
+
+```elixir
+defmodule CepResiliente.Cache do
+  @moduledoc "Cache de CEPs com TTL, sobre o Cachex."
+
+  @cache :cep_cache
+  # guarda cada CEP por 10 minutos
+  @ttl :timer.minutes(10)
+
+  @doc """
+  Devolve o valor do cache para `cep`; se não houver, executa `fun`,
+  guarda o resultado (só se for `{:ok, _}`) e o devolve.
+  """
+  def buscar(cep, fun) when is_function(fun, 0) do
+    case Cachex.get(@cache, cep) do
+      {:ok, nil} ->
+        # cache miss: calcula e, se deu certo, guarda com TTL
+        resultado = fun.()
+        if match?({:ok, _}, resultado), do: Cachex.put(@cache, cep, resultado, expire: @ttl)
+        resultado
+
+      {:ok, valor} ->
+        # cache hit: devolve sem tocar na rede
+        valor
+    end
+  end
+
+  @doc "Limpa o cache inteiro (útil em testes)."
+  def limpar, do: Cachex.clear(@cache)
+end
+```
+
+Uma decisão de design importante: **só cacheamos sucessos** (`match?({:ok, _}, resultado)`). Se
+guardássemos um `{:error, ...}`, um soluço momentâneo do ViaCEP ficaria "grudado" por 10
+minutos, mesmo depois de a API voltar. Erros são transitórios; cacheá-los transformaria uma
+falha passageira numa falha persistente.
+
+:::note[E se eu não quiser uma dependência? ETS puro]
+Dá para fazer o mesmo cache com **ETS** da biblioteca padrão, sem dependência extra. A ideia: uma
+tabela ETS guarda `{cep, valor, expira_em}`, e na leitura você compara `expira_em` com o relógio
+atual. O esqueleto:
+
+```elixir
+# criação (na inicialização): :ets.new(:cep_cache, [:named_table, :public, read_concurrency: true])
+
+def buscar_ets(cep, fun) do
+  agora = System.monotonic_time(:millisecond)
+
+  case :ets.lookup(:cep_cache, cep) do
+    [{^cep, valor, expira_em}] when expira_em > agora ->
+      valor
+
+    _ ->
+      resultado = fun.()
+
+      if match?({:ok, _}, resultado) do
+        :ets.insert(:cep_cache, {cep, resultado, agora + 600_000})
+      end
+
+      resultado
+  end
+end
+```
+
+Funciona, mas você fica responsável por **expirar** entradas vencidas (elas continuam ocupando
+memória até serem sobrescritas). O Cachex faz essa limpeza sozinho — por isso, para cache de
+verdade, costuma valer a dependência.
+:::
+
+## 📖 Passo 4: a árvore de supervisão
+
+Agora montamos as peças que precisam **viver** durante a aplicação: o cache e o breaker. Ambos
+entram na árvore de supervisão, então se algum cair, o supervisor o reinicia — e o serviço
+continua de pé.
+
+```elixir
+defmodule CepResiliente.Application do
+  @moduledoc false
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      # cache nomeado :cep_cache, iniciado pelo Cachex
+      {Cachex, name: :cep_cache},
+      # nosso circuit breaker, sob o nome padrão (módulo)
+      CepResiliente.Breaker
+    ]
+
+    opts = [strategy: :one_for_one, name: CepResiliente.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+A estratégia `:one_for_one` é a certa aqui: cache e breaker são **independentes**: se o breaker
+morrer, não há motivo para reiniciar o cache junto. Cada filho reinicia sozinho.
+
+:::note
+Confira que o `mix.exs` aponta para esse módulo de aplicação — com `mix new --sup` ele já vem
+configurado: `mod: {CepResiliente.Application, []}` dentro de `application/0`. Sem isso, o
+supervisor não sobe e `:cep_cache`/`Breaker` não existem em runtime.
+:::
+
+## 📖 Passo 5: o orquestrador — juntando as três camadas
+
+Falta a peça que **encadeia** tudo na ordem do diagrama: cache → breaker → rede. Este é o
+módulo público que o resto do sistema usa.
+
+```elixir
+defmodule CepResiliente.Cep do
+  @moduledoc "Fachada pública: busca de CEP resiliente, com cache + breaker + retry."
+
+  alias CepResiliente.{Cache, Breaker, ViaCep}
+
+  @doc """
+  Busca um CEP de forma resiliente.
+
+  Aceita CEP com ou sem máscara ("01001-000" ou "01001000").
+  Devolve `{:ok, dados}`, `{:error, :nao_encontrado}`, `{:error, :cep_invalido}`,
+  `{:error, :circuito_aberto}` ou `{:error, motivo}`.
+  """
+  def buscar(cep_bruto) do
+    case normalizar(cep_bruto) do
+      {:ok, cep} ->
+        # 1) cache primeiro; em caso de miss, passa pelo breaker
+        Cache.buscar(cep, fn ->
+          # 2) breaker decide se a chamada pode tocar a rede
+          Breaker.chamar(fn ->
+            # 3) a chamada de fato (com timeout + retry do Req)
+            ViaCep.consultar(cep)
+          end)
+        end)
+
+      :error ->
+        {:error, :cep_invalido}
+    end
+  end
+
+  # mantém só os 8 dígitos; valida o tamanho
+  defp normalizar(cep) do
+    digitos = String.replace(cep, ~r/\D/, "")
+    if String.length(digitos) == 8, do: {:ok, digitos}, else: :error
+  end
+end
+```
+
+Leia o aninhamento de fora para dentro, que é a ordem das guardas: o `Cache.buscar` é a camada
+externa (hit aqui evita **tudo**); só no miss ele chama a função que passa pelo `Breaker.chamar`
+(que pode recusar sem tocar a rede); e só se o breaker permitir é que `ViaCep.consultar` roda de
+fato. Cada camada **embrulha** a próxima — é composição de funções pura, sem herança nem
+framework.
+
+## 📖 Na prática: rodando no IEx
+
+Suba `iex -S mix` (a árvore de supervisão sobe junto) e experimente contra o ViaCEP real:
+
+```elixir
+# 1. Busca um CEP válido — 1ª vez vai à rede
+iex> CepResiliente.Cep.buscar("01001-000")
+{:ok,
+ %{
+   "cep" => "01001-000",
+   "logradouro" => "Praça da Sé",
+   "bairro" => "Sé",
+   "localidade" => "São Paulo",
+   "uf" => "SP",
+   ...
+ }}
+
+# 2. Mesma busca de novo — agora vem do CACHE, sem rede (resposta instantânea)
+iex> CepResiliente.Cep.buscar("01001000")
+{:ok, %{"cep" => "01001-000", ...}}
+
+# 3. CEP que não existe — o ViaCEP devolve {"erro": true}
+iex> CepResiliente.Cep.buscar("99999999")
+{:error, :nao_encontrado}
+
+# 4. CEP malformado — barrado antes de qualquer rede
+iex> CepResiliente.Cep.buscar("123")
+{:error, :cep_invalido}
+
+# 5. Espiar o estado do breaker
+iex> CepResiliente.Breaker.estado()
+:fechado
+```
+
+Repare no passo 2: a segunda chamada para o **mesmo** CEP (mesmo sem a máscara — `normalizar/1`
+deixa as duas iguais) não toca a rede. É o cache fazendo seu trabalho.
+
+## 📖 Passo 6: testando sem tocar a rede
+
+Aqui está o pulo do gato. Um teste que **chama o ViaCEP de verdade** é lento, instável e falha
+quando você está sem internet. Com **`Req.Test`** nós **interceptamos** a chamada HTTP e
+devolvemos uma resposta de mentira — sucesso, erro ou lentidão, sob nosso controle.
+
+Para isso, a função `consultar/1` precisa aceitar um **stub** de teste. Pequeno ajuste no
+`ViaCep`: aceitar opções extras e repassá-las ao `Req.new`.
+
+```elixir
+# em CepResiliente.ViaCep — versão testável
+def consultar(cep, opts \\ []) do
+  req =
+    [
+      base_url: @base_url,
+      receive_timeout: 3_000,
+      retry: :transient,
+      max_retries: 3,
+      retry_delay: fn tentativa -> :rand.uniform(200 * 2 ** tentativa) end
+    ]
+    |> Keyword.merge(opts)
+    |> Req.new()
+
+  # ... o restante (case Req.get ...) continua igual
+end
+```
+
+Em `config/test.exs`, ligamos o modo de teste do Req e dizemos que `ViaCep` deve usar o stub:
+
+```elixir
+# config/test.exs
+import Config
+
+config :cep_resiliente, CepResiliente.ViaCep, plug: {Req.Test, CepResiliente.ViaCep}
+```
+
+E o `ViaCep` lê essa config para injetar o `plug` automaticamente em teste:
+
+```elixir
+# no topo de consultar/1, antes do Req.new:
+opts = Keyword.merge(Application.get_env(:cep_resiliente, __MODULE__, []), opts)
+```
+
+Agora o teste define **o que** a "rede" responde, sem rede nenhuma:
+
+```elixir
+defmodule CepResiliente.CepTest do
+  use ExUnit.Case, async: true
+
+  alias CepResiliente.Cep
+
+  setup do
+    # cada teste começa com cache limpo, para um não contaminar o outro
+    CepResiliente.Cache.limpar()
+    :ok
+  end
+
+  test "busca um CEP válido e devolve os dados" do
+    # stub: responde 200 com um JSON de mentira
+    Req.Test.stub(CepResiliente.ViaCep, fn conn ->
+      Req.Test.json(conn, %{"cep" => "01001-000", "localidade" => "São Paulo"})
+    end)
+
+    assert {:ok, %{"localidade" => "São Paulo"}} = Cep.buscar("01001-000")
+  end
+
+  test "CEP inexistente devolve :nao_encontrado" do
+    Req.Test.stub(CepResiliente.ViaCep, fn conn ->
+      Req.Test.json(conn, %{"erro" => true})
+    end)
+
+    assert {:error, :nao_encontrado} = Cep.buscar("99999999")
+  end
+
+  test "a segunda chamada vem do cache (a rede é tocada uma vez só)" do
+    # contamos quantas vezes o stub é chamado
+    pid = self()
+
+    Req.Test.stub(CepResiliente.ViaCep, fn conn ->
+      send(pid, :bateu_na_rede)
+      Req.Test.json(conn, %{"cep" => "01001-000"})
+    end)
+
+    assert {:ok, _} = Cep.buscar("01001000")
+    assert {:ok, _} = Cep.buscar("01001000")
+
+    # a rede foi tocada UMA vez; a 2ª chamada veio do cache
+    assert_received :bateu_na_rede
+    refute_received :bateu_na_rede
+  end
+
+  test "CEP malformado nem chega na rede" do
+    Req.Test.stub(CepResiliente.ViaCep, fn _conn ->
+      flunk("não deveria ter chamado a rede")
+    end)
+
+    assert {:error, :cep_invalido} = Cep.buscar("123")
+  end
+end
+```
+
+O teste do **cache** é o mais instrutivo: o stub manda uma mensagem (`:bateu_na_rede`) para o
+processo de teste **toda vez** que é chamado. Como esperamos **dois** `Cep.buscar` mas só **um**
+`assert_received`, provamos que a segunda chamada **não** tocou a rede — veio do cache. O
+`refute_received` confirma que não há uma segunda mensagem na fila.
+
+:::tip[Vindo de POO]
+Em Java você injetaria uma `interface HttpClient` e passaria um **mock** (Mockito) nos testes,
+configurando `when(client.get(...)).thenReturn(...)`. `Req.Test` segue o mesmo princípio de
+**inverter a dependência da rede**, mas o ponto de injeção é uma **opção de configuração**
+(`plug:`), não um construtor — você não precisa reescrever o código de produção para receber um
+objeto. É a mesma ideia de "dublê de teste", com bem menos andaime.
+:::
+
+## ⚠️ Erros comuns
+
+:::warning
+**Cachear erros.** Se o `Cache.buscar` guardasse `{:error, ...}`, um soluço de 1 segundo no
+ViaCEP ficaria "preso" no cache por 10 minutos: a API já voltou, mas seu cliente continua
+devolvendo o erro velho. **Só cacheie sucessos** (`match?({:ok, _}, resultado)`).
+:::
+
+Outros tropeços frequentes neste projeto:
+
+- **Ordem das camadas invertida.** Se você colocar o breaker **por fora** do cache, um circuito
+  aberto bloquearia até as respostas que já estão em cache — e o cache existe justamente para
+  servir sem rede. A ordem certa é **cache → breaker → rede**: o cache é a guarda mais externa.
+
+- **`receive_timeout` esquecido.** Sem ele, o Req usa o tempo padrão (15s). Uma única chamada
+  lenta pode segurar um processo por quinze segundos inteiros. Defina um timeout **curto e
+  explícito**.
+
+- **Retry em erro definitivo.** `retry: :transient` é proposital: ele **não** repete um `404` nem
+  um `400`. Se você forçar `retry: :safe_transient` errado ou um predicado caseiro que aceita
+  tudo, vai gastar 3 tentativas batendo num erro que **nunca** vai mudar.
+
+- **Tempo de parede no breaker.** Usar `System.system_time/1` (relógio de parede) para medir o
+  descanso é furada: um ajuste de NTP pode fazer o tempo "voltar" e travar (ou destravar) o
+  circuito na hora errada. Use **`System.monotonic_time/1`** para durações.
+
+- **Cache contaminando testes.** Como o cache é um processo **global**, um teste pode deixar um
+  CEP guardado e o próximo teste pegá-lo por engano. Limpe no `setup` com `Cache.limpar()`, como
+  fizemos.
+
+## ✏️ Desafios
+
+Estes desafios estendem o projeto. Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Adicione uma função `CepResiliente.Cep.invalidar/1` que remove um CEP específico do
+cache (por exemplo, depois de saber que ele mudou). Use `Cachex.del/2`.
+
+**2. 🟡** Escreva um teste que prove que o **circuit breaker abre** após 3 falhas seguidas. Faça
+o stub do `Req.Test` responder com erro `500` e verifique, ao final, que
+`CepResiliente.Breaker.estado()` virou `:aberto`. (Dica: o stub pode usar
+`Req.Test.transport_error/2` ou responder status 500; e lembre que o Req faz retries — pode ser
+mais simples uma chamada direta a `Breaker.chamar/2` devolvendo `{:error, _}` três vezes.)
+
+**3. 🟡** O breaker tem limites fixos em atributos de módulo (`@limite_falhas`, `@descanso_ms`).
+Torne-os **configuráveis** por `start_link/1`, lendo de `opts` (com os valores atuais como
+padrão), para poder afinar o comportamento sem editar o módulo.
+
+**4. 🔴** Implemente um **fallback**: quando `Cep.buscar/1` falhar por `:circuito_aberto`,
+tente devolver uma versão **possivelmente expirada** do cache (um "stale-while-error"). Para
+isso, guarde também a hora de expiração e mantenha o valor no cache um tempo extra, devolvendo-o
+**apenas** quando a chamada normal falhar. Descreva a estratégia e mostre o trecho central.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** Uma função fina sobre o `Cachex.del/2`, normalizando o CEP do mesmo jeito que `buscar/1`:
+
+```elixir
+def invalidar(cep_bruto) do
+  case normalizar(cep_bruto) do
+    {:ok, cep} -> Cachex.del(:cep_cache, cep)
+    :error -> {:error, :cep_invalido}
+  end
+end
+```
+
+Depois disso, a próxima `buscar/1` daquele CEP será um cache miss e irá à rede de novo.
+
+**2.** Chamando o breaker diretamente com uma função que sempre falha, três vezes:
+
+```elixir
+test "o breaker abre após 3 falhas seguidas" do
+  falhar = fn -> {:error, :boom} end
+
+  assert {:error, :boom} = CepResiliente.Breaker.chamar(falhar)
+  assert {:error, :boom} = CepResiliente.Breaker.chamar(falhar)
+  assert {:error, :boom} = CepResiliente.Breaker.chamar(falhar)
+
+  # os casts são assíncronos; uma chamada síncrona garante que já foram processados
+  CepResiliente.Breaker.estado()
+
+  assert CepResiliente.Breaker.estado() == :aberto
+end
+```
+
+Como `registrar/2` usa `GenServer.cast` (assíncrono), fazemos uma chamada **síncrona**
+(`estado/0`) antes do assert: como o GenServer processa mensagens em ordem, quando o `estado/0`
+responde, os três casts de falha **já** foram aplicados.
+
+**3.** Lemos os limites de `opts` no `start_link` e os guardamos no estado, em vez de usar os
+atributos de módulo:
+
+```elixir
+defstruct estado: :fechado, falhas: 0, abriu_em: nil,
+          limite_falhas: 3, descanso_ms: 10_000
+
+def start_link(opts) do
+  nome = Keyword.get(opts, :name, __MODULE__)
+  GenServer.start_link(__MODULE__, opts, name: nome)
+end
+
+@impl true
+def init(opts) do
+  estado = %__MODULE__{
+    limite_falhas: Keyword.get(opts, :limite_falhas, 3),
+    descanso_ms: Keyword.get(opts, :descanso_ms, 10_000)
+  }
+
+  {:ok, estado}
+end
+```
+
+E nos callbacks trocamos `@limite_falhas`/`@descanso_ms` por `s.limite_falhas`/`s.descanso_ms`.
+Agora dá para iniciar, por exemplo, `Breaker.start_link(limite_falhas: 5, descanso_ms: 30_000)`.
+
+**4.** A estratégia **stale-while-error**: guardamos cada entrada com um TTL **longo** (digamos
+30 min), mas anotamos junto a hora em que ela "esfria" (10 min). Em uma busca normal, só
+servimos do cache se ainda estiver **fresca**; mas se a chamada à rede falhar com
+`:circuito_aberto`, aceitamos a versão **velha** (entre 10 e 30 min) como último recurso. O
+núcleo:
+
+```elixir
+def buscar(cep_bruto) do
+  with {:ok, cep} <- normalizar(cep_bruto) do
+    case resultado_normal(cep) do
+      {:error, :circuito_aberto} ->
+        # circuito aberto: tenta servir uma versão velha, se existir
+        case Cachex.get(:cep_cache, cep) do
+          {:ok, {:ok, _dados} = stale} -> stale
+          _ -> {:error, :circuito_aberto}
+        end
+
+      outro ->
+        outro
+    end
+  else
+    :error -> {:error, :cep_invalido}
+  end
+end
+```
+
+A ideia central: **falhar com dado velho é melhor do que falhar sem dado nenhum**, desde que o
+chamador saiba que pode estar desatualizado (na prática, você devolveria algo como
+`{:ok, dados, :stale}` para sinalizar). É um padrão clássico de resiliência: degradar a
+qualidade da resposta em vez de derrubar a funcionalidade.
+
+</details>
+
+## 📌 Resumo
+
+- O cliente atravessa **três guardas** em ordem — **cache → circuit breaker → rede** — e só toca
+  o ViaCEP quando realmente precisa.
+- **Req** concentra a resiliência de transporte de forma **declarativa**: `receive_timeout`,
+  `retry: :transient`, `max_retries` e `retry_delay` (backoff exponencial **com jitter**, via uma
+  função de aridade 1 que recebe o número da tentativa).
+- O **circuit breaker** é um `GenServer` com três estados (`:fechado`, `:aberto`,
+  `:meio_aberto`); ele para de bater numa API caída e a testa de novo após um descanso, medindo
+  o tempo com `System.monotonic_time/1`.
+- O **cache com TTL** (Cachex) serve respostas sem rede e **só guarda sucessos** — erros nunca
+  são cacheados. Há a alternativa com **ETS puro** para evitar a dependência.
+- Cache e breaker vivem na **árvore de supervisão** (`:one_for_one`), então reiniciam sozinhos.
+- Os testes usam **`Req.Test`** para **isolar a rede**, simulando sucesso, CEP inexistente,
+  lentidão e falha — provando inclusive que o cache evita a segunda ida à rede.
+
+| Peça | Resolve | Ferramenta |
+|---|---|---|
+| Timeout + retry/backoff | falhas e lentidão **transitórias** | `Req` (declarativo) |
+| Circuit breaker | parar de bater numa API **caída** | `GenServer` supervisionado |
+| Cache com TTL | evitar **chamadas repetidas** | `Cachex` (ou ETS) |
+| Supervisão | reiniciar peças que caem | `Supervisor` `:one_for_one` |
+| Teste sem rede | velocidade e estabilidade | `Req.Test` |
+
+## ➡️ Próximos passos
+
+Você construiu um cliente que **continua de pé** quando a API externa não está — e o cobriu com
+testes que rodam sem internet. Mas escrever código resiliente é só metade do trabalho: como
+**garantir** que ele permaneça assim quando o projeto cresce e várias pessoas mexem nele? É aí
+que entram formatação automática, análise estática (Credo, Dialyzer), checagem de segurança e um
+**pipeline de CI/CD** que roda tudo isso a cada commit. O próximo módulo é sobre transformar
+"funciona na minha máquina" em "funciona, e o robô prova a cada push".
+
+👉 [Qualidade de código & CI/CD](/docs/qualidade-e-ci)

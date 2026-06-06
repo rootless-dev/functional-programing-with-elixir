@@ -1,0 +1,549 @@
+---
+sidebar_position: 2
+title: "Umbrella apps e organização de projetos"
+description: "Projetos umbrella: o que são, como criar com mix new --umbrella, dependências in_umbrella, e — o mais importante — quando NÃO usar (contextos já dão fronteiras)."
+---
+
+# Umbrella apps e organização de projetos
+
+Você já construiu projetos Mix de tamanho real: o TaskFlow tem domínio, web, jobs, GraphQL,
+tudo num só `mix.exs`. Em algum momento alguém da sua equipe vai dizer "esse projeto está
+grande demais, vamos quebrar em vários sub-projetos". No mundo Java/C# isso seria um
+multi-módulo Maven ou uma _solution_ com vários `.csproj`. No mundo Elixir, a ferramenta
+equivalente é o **projeto umbrella** ("guarda-chuva"). Mas — e este é o ponto mais importante
+da lição — em Elixir você quase nunca precisa dele, porque **contextos** (que você viu no
+módulo de Phoenix) já dão fronteiras dentro de um app só. Esta lição mostra o que é um
+umbrella, como criar, e principalmente **quando não usar**.
+
+## 🎯 O que você vai aprender
+
+- O que é um **projeto umbrella**: várias apps Mix sob um `mix.exs` guarda-chuva.
+- O que `apps/`, `_build/` e `deps/` **compartilhados** significam na prática.
+- Como **criar** um umbrella com `mix new --umbrella` e adicionar apps dentro.
+- Como uma app depende de outra com `{:outra_app, in_umbrella: true}`.
+- A diferença entre **umbrella**, **path deps** e **monorepo**.
+- Por que **contextos** resolvem 90% dos casos e **quando** o umbrella ainda compensa.
+- Como o TaskFlow **poderia** virar umbrella (web + core de domínio) — e se valeria a pena.
+
+## 📖 O que é um projeto umbrella
+
+Um projeto umbrella é um projeto Mix que, em vez de conter **um** aplicativo, contém
+**vários** — cada um na sua própria pasta dentro de `apps/`, cada um com seu próprio
+`mix.exs`. Por cima de todos eles existe um `mix.exs` "guarda-chuva" que não tem código de
+produção: ele só **agrupa** as apps e compartilha algumas configurações.
+
+A estrutura de um umbrella chamado `taskflow_umbrella` fica assim:
+
+```text
+taskflow_umbrella/
+├── mix.exs                 # mix.exs guarda-chuva (apps_path: "apps")
+├── config/                 # config COMPARTILHADA por todas as apps
+│   └── config.exs
+├── _build/                 # diretório de build ÚNICO (compartilhado)
+├── deps/                   # dependências baixadas UMA vez (compartilhadas)
+└── apps/
+    ├── taskflow/           # app de domínio (core)
+    │   ├── mix.exs
+    │   └── lib/taskflow.ex
+    └── taskflow_web/       # app web (Phoenix)
+        ├── mix.exs
+        └── lib/taskflow_web.ex
+```
+
+Os três detalhes que definem o umbrella:
+
+1. **`apps/`** — cada subpasta é uma app Mix **completa e independente**, com seu próprio
+   `mix.exs`, `lib/`, `test/`. Você poderia copiar qualquer uma delas para fora e ela viraria
+   um projeto normal.
+2. **`_build/` compartilhado** — todas as apps compilam para o **mesmo** diretório de build.
+   Isso significa que `mix compile` na raiz compila tudo de uma vez, e uma app enxerga os
+   artefatos da outra.
+3. **`deps/` compartilhado** — as dependências externas (Hex) são baixadas **uma única vez**
+   na raiz e ficam disponíveis para todas as apps. Você não baixa `phoenix` duas vezes.
+
+O `mix.exs` guarda-chuva é minúsculo. O que o torna um umbrella é a chave `apps_path`:
+
+```elixir
+# taskflow_umbrella/mix.exs
+defmodule TaskflowUmbrella.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      apps_path: "apps",          # <- isto marca o projeto como umbrella
+      version: "0.1.0",
+      start_permanent: Mix.env() == :prod,
+      deps: deps()
+    ]
+  end
+
+  # Dependências comuns a TODAS as apps do umbrella ficam aqui.
+  defp deps do
+    [
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
+    ]
+  end
+end
+```
+
+Repare que **não há** `app:` nem `def application` — o guarda-chuva não é uma aplicação OTP,
+é só um agrupador. Quem é aplicação OTP de verdade são as apps dentro de `apps/`.
+
+## 📖 Criando um umbrella com `mix new --umbrella`
+
+Você cria o guarda-chuva com a flag `--umbrella`:
+
+```bash
+mix new taskflow_umbrella --umbrella
+cd taskflow_umbrella
+```
+
+Isso gera o `mix.exs` guarda-chuva e a pasta `apps/` vazia. Agora você entra em `apps/` e
+cria cada app como um projeto Mix normal:
+
+```bash
+cd apps
+mix new taskflow                 # app de domínio (core)
+mix new taskflow_web --sup       # app web (com árvore de supervisão)
+```
+
+Cada `mix new` ali dentro detecta que está num umbrella e ajusta o `mix.exs` da app para
+**apontar para a raiz** nas configurações compartilhadas. O `mix.exs` de uma app filha tem
+estas linhas extras comparado a um projeto solto:
+
+```elixir
+# apps/taskflow_web/mix.exs
+defmodule TaskflowWeb.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :taskflow_web,
+      version: "0.1.0",
+      build_path: "../../_build",   # <- aponta para o _build compartilhado
+      config_path: "../../config/config.exs",  # <- config compartilhada
+      deps_path: "../../deps",      # <- deps compartilhadas
+      lockfile: "../../mix.lock",   # <- lockfile único
+      # ... resto igual a um projeto normal
+      deps: deps()
+    ]
+  end
+end
+```
+
+Essas quatro linhas (`build_path`, `config_path`, `deps_path`, `lockfile`) são o que faz a
+app "morar dentro" do guarda-chuva em vez de ser independente.
+
+:::tip Atalho para Phoenix: `mix phx.new --umbrella`
+Se o projeto **já nasce** com Phoenix e você quer a separação domínio/web desde o início, o
+gerador faz tudo de uma vez: `mix phx.new taskflow --umbrella` cria o guarda-chuva já com as
+duas apps prontas em `apps/` — uma de domínio (`taskflow`) e uma web (`taskflow_web`, com a
+dependência `in_umbrella: true` já declarada). É o caminho mais curto, mas o conselho de
+**"comece simples"** continua valendo: só use se um dos gatilhos abaixo realmente se aplica.
+:::
+
+:::tip[Vindo de POO]
+Se você vem de Java/C#, o paralelo é direto. Um **umbrella** é como um **projeto multi-módulo
+do Maven** (um `pom.xml` pai com `<modules>` e vários `pom.xml` filhos) ou uma **solution do
+Visual Studio** (`.sln`) com vários `.csproj` dentro. O `mix.exs` guarda-chuva é o `pom.xml`
+pai / o arquivo `.sln`; cada app em `apps/` é um módulo/projeto filho. O `deps/` compartilhado
+é o `.m2` ou as `<dependencies>` herdadas; o `_build/` compartilhado é como um `target/` ou
+`bin/` único para a solution toda. A diferença de mentalidade: em Java a tentação é criar um
+módulo por **camada** (um `-domain`, um `-service`, um `-web`, um `-dto`...) quase por reflexo.
+Em Elixir isso é considerado **excesso de cerimônia** — como você vai ver, um app só com
+**contextos** geralmente basta.
+:::
+
+## 📖 Dependências entre apps: `in_umbrella`
+
+A app web precisa chamar o domínio. Dentro de um umbrella, uma app depende de outra com a
+opção `in_umbrella: true` em vez de versão ou caminho:
+
+```elixir
+# apps/taskflow_web/mix.exs
+defp deps do
+  [
+    {:phoenix, "~> 1.7"},
+    {:taskflow, in_umbrella: true}   # <- depende da app irmã
+  ]
+end
+```
+
+`in_umbrella: true` diz ao Mix: "esta dependência é outra app **deste mesmo umbrella** —
+encontre-a em `apps/taskflow`". A partir daí o módulo `Taskflow` (o contexto de domínio) fica
+disponível para o `taskflow_web` chamar:
+
+```elixir
+# apps/taskflow_web/lib/taskflow_web/controllers/task_controller.ex
+defmodule TaskflowWeb.TaskController do
+  use TaskflowWeb, :controller
+
+  def index(conn, _params) do
+    # Chama a app de domínio como se fosse uma dependência qualquer.
+    tarefas = Taskflow.listar_tarefas()
+    render(conn, :index, tarefas: tarefas)
+  end
+end
+```
+
+A direção da seta importa: `taskflow_web` depende de `taskflow`, **nunca o contrário**. O
+domínio não conhece a web. Isso é exatamente a fronteira que você quer — só que o umbrella a
+torna **física** (uma app não consegue compilar contra a outra se não declarar a dependência).
+
+:::note `in_umbrella` versus `path`
+Existe também `{:taskflow, path: "../taskflow"}`, que aponta para um caminho no disco.
+A diferença é sutil: `in_umbrella: true` é o jeito específico do umbrella (faz a app herdar
+`_build`, `deps` e config compartilhados); `path:` é um mecanismo mais geral, usado entre
+projetos **independentes** que não fazem parte de um umbrella. Dentro de um umbrella, use
+`in_umbrella: true`.
+:::
+
+## 📖 Comandos: a raiz orquestra, mas você pode mirar
+
+Na raiz do umbrella, os comandos Mix agem sobre **todas** as apps de uma vez:
+
+```bash
+mix deps.get      # baixa deps de todas as apps (uma vez, em deps/)
+mix compile       # compila todas as apps, respeitando a ordem de dependência
+mix test          # roda os testes de todas as apps
+```
+
+E você pode rodar um comando **só numa app** com `mix cmd` ou entrando na pasta:
+
+```bash
+# de dentro da app:
+cd apps/taskflow && mix test
+
+# ou a partir da raiz, mirando uma app:
+mix cmd --app taskflow mix test
+```
+
+O Mix calcula a **ordem de compilação** sozinho a partir das dependências `in_umbrella`:
+como `taskflow_web` depende de `taskflow`, o domínio compila primeiro. É o mesmo cálculo de
+ordem topológica que o `mvn` faz com `<modules>`.
+
+## 📖 Quando NÃO usar umbrella (leia isto antes de criar um)
+
+Aqui está o conselho mais importante da lição, e o que mais surpreende quem vem de POO:
+**na maioria dos casos você não precisa de um umbrella.** O motivo é que Elixir e Phoenix já
+te dão fronteiras **dentro de um app só** — os **contextos**.
+
+Um **contexto** (que você viu em [Contextos no Phoenix](/docs/phoenix-fundamentos/contextos))
+é um módulo que agrupa funções relacionadas e expõe uma API pública para o resto do sistema,
+escondendo schemas e detalhes internos. `Taskflow.Accounts`, `Taskflow.Projects`,
+`Taskflow.Notifications` — cada um é uma fronteira de domínio, com seu próprio "façade", tudo
+no **mesmo** app. Você ganha organização e desacoplamento **sem** a cerimônia de várias apps,
+vários `mix.exs` e configuração compartilhada.
+
+Compare os dois caminhos para o mesmo objetivo — separar domínio de web:
+
+| Você quer... | Com **contextos** (1 app) | Com **umbrella** (N apps) |
+|---|---|---|
+| Fronteira de domínio | módulo `Taskflow.Accounts` | app `apps/accounts` |
+| Esconder internos | API pública do contexto | API pública da app |
+| Custo de manutenção | **baixo** (1 `mix.exs`) | **alto** (N `mix.exs`, config) |
+| Compila por partes | não (app único) | sim (por app) |
+| Deploy separado | não | sim (releases por app) |
+
+A regra prática: **comece com um app e contextos.** Só promova para umbrella quando houver um
+**ganho real e concreto** — não "para ficar organizado", porque contextos já organizam.
+
+Os ganhos reais que justificam um umbrella são poucos e específicos:
+
+- **Deploy independente.** Você quer empacotar a app web e a app de _workers_ (Oban) como
+  **releases separadas**, que sobem em máquinas diferentes e escalam de forma independente. O
+  Mix permite definir **uma release por app** (`mix release web`, `mix release jobs`), cada uma
+  incluindo só as apps que precisa — esse controle fino é um dos principais motivos práticos
+  para um umbrella.
+- **Isolamento de compilação forte.** Você quer que seja **impossível** a app web acessar um
+  módulo interno do domínio sem declarar a dependência — o compilador vira o guardião da
+  fronteira (mais forte que a disciplina de só chamar a API do contexto).
+- **Fronteiras de equipe/build.** Times diferentes "donos" de apps diferentes, com ciclos de
+  build/teste que você quer rodar isoladamente em CI.
+
+Se **nenhum** desses se aplica, fique com **um app + contextos**. É o conselho oficial da
+documentação do Phoenix, e a experiência da comunidade convergiu nisso depois de uma fase em
+que "tudo virava umbrella".
+
+:::warning Umbrella não dá isolamento de runtime
+Um engano comum: achar que apps de umbrella são processos separados, isolados em memória, como
+microsserviços. **Não são.** Todas as apps de um umbrella rodam na **mesma BEAM, no mesmo nó**,
+no mesmo espaço de memória. O umbrella separa **código e build**, não **runtime**. Se você quer
+isolamento de runtime de verdade (processos/máquinas separados), isso é outra coisa — são nós
+distribuídos ou serviços separados, não um umbrella.
+:::
+
+## 📖 Umbrella x path deps x monorepo
+
+Três conceitos parecidos que vale separar com clareza:
+
+- **Umbrella** — várias apps Mix sob **um** `mix.exs` guarda-chuva, com `_build`/`deps`/config
+  **compartilhados**. É **um repositório, um projeto Mix**, várias apps acopladas pela ferramenta.
+
+- **Path deps** — projetos Mix **totalmente independentes** (cada um com seu `_build` e `deps`
+  próprios) onde um declara o outro com `{:lib, path: "../lib"}`. Útil para desenvolver uma
+  biblioteca local junto de quem a consome, sem publicar no Hex. **Não** compartilham build.
+
+- **Monorepo** — um termo de **organização de repositório Git**, não uma ferramenta Mix. É a
+  prática de guardar vários projetos no mesmo repositório. Um monorepo Elixir pode conter
+  vários projetos Mix soltos, conectados por **path deps**, **ou** pode ser um único umbrella —
+  são camadas diferentes. "Monorepo" responde "quantos repositórios Git?"; "umbrella/path/app
+  único" responde "como o Mix enxerga o código?".
+
+| | Umbrella | Path deps | Monorepo |
+|---|---|---|---|
+| É uma ferramenta Mix? | sim | sim (opção `path:`) | não (é estratégia de repo) |
+| `_build`/`deps` compartilhados? | sim | não | depende |
+| Vários `mix.exs`? | sim | sim | depende |
+| Um comando compila tudo? | sim (na raiz) | não | depende |
+| Quando usar | deploy/isolamento real | lib local + consumidor | qualquer estratégia de repo |
+
+## 📖 O TaskFlow poderia virar umbrella?
+
+O TaskFlow (o capstone do curso, em [Projeto final](/docs/projeto-final)) hoje é **um app só**
+com vários contextos: `Taskflow.Accounts`, `Taskflow.Projects`, `Taskflow.Tasks`,
+`Taskflow.Notifications`, mais a camada `TaskflowWeb` (controllers, LiveView, GraphQL). Está
+organizado por **contextos** — e está ótimo assim.
+
+Como ficaria se virasse umbrella? Provavelmente em **duas** apps (não uma por contexto — isso
+seria exagero):
+
+```text
+taskflow_umbrella/
+└── apps/
+    ├── taskflow/        # CORE: contextos, schemas Ecto, regras de negócio, Repo
+    └── taskflow_web/    # WEB: Phoenix, LiveView, controllers, GraphQL, canais
+```
+
+A app `taskflow_web` dependeria de `taskflow` com `in_umbrella: true`, e o domínio nunca
+conheceria a web. A fronteira "web não vaza para o domínio" passaria a ser garantida pelo
+**compilador**.
+
+**Mas vale a pena para o TaskFlow?** Honestamente, **não** — e é importante dizer. O TaskFlow
+roda como **uma** aplicação, faz **um** deploy, é mantido por **uma** pessoa (você). Nenhum dos
+três gatilhos (deploy separado, isolamento forte por equipe, fronteiras de build) se aplica. O
+ganho de separar `taskflow` de `taskflow_web` num umbrella seria pequeno, e o custo (dois
+`mix.exs`, config compartilhada, mais atrito no dia a dia) seria real. Os contextos já dão a
+fronteira que importa. **Conclusão:** o TaskFlow deve continuar como um app com contextos. Saber
+fazer o umbrella é importante; saber **não** fazer quando não precisa é mais importante ainda.
+
+## 🧪 Experimente no IEx
+
+Crie um umbrella de brinquedo e observe a estrutura — cole no terminal:
+
+```bash
+mix new lojinha_umbrella --umbrella
+cd lojinha_umbrella/apps
+mix new estoque             # app de domínio
+mix new vitrine             # app que "consome" o domínio
+cd ..
+```
+
+Liste a estrutura para ver o guarda-chuva e as duas apps:
+
+```bash
+ls -la            # vê: mix.exs, config/, apps/
+ls apps           # vê: estoque  vitrine
+```
+
+Agora abra `apps/vitrine/mix.exs` e adicione a dependência da app irmã dentro de `deps`:
+
+```elixir
+# apps/vitrine/mix.exs
+defp deps do
+  [
+    {:estoque, in_umbrella: true}
+  ]
+end
+```
+
+Coloque uma função no domínio (`apps/estoque/lib/estoque.ex`):
+
+```elixir
+defmodule Estoque do
+  def itens, do: ["café", "leite", "pão"]
+end
+```
+
+E compile tudo a partir da raiz:
+
+```bash
+mix deps.get
+mix compile
+# ==> estoque              <- compila estoque ANTES de vitrine
+# Compiling 1 file (.ex)
+# ==> vitrine
+# Compiling 1 file (.ex)
+```
+
+Por fim, abra o IEx na raiz e chame o domínio — repare que **as duas apps** estão carregadas
+no mesmo nó:
+
+```elixir
+# iex -S mix   (rodado na raiz do umbrella)
+iex> Estoque.itens()
+["café", "leite", "pão"]
+
+# As duas apps estão na MESMA BEAM:
+iex> Application.started_applications() |> Enum.map(&elem(&1, 0)) |> Enum.filter(& &1 in [:estoque, :vitrine])
+[:vitrine, :estoque]
+```
+
+A última linha confirma o ponto do warning: `estoque` e `vitrine` rodam no mesmo nó, não
+isoladas. O umbrella separou o **código**, não o **runtime**.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Criar a app dentro da pasta errada.** O `mix new minha_app` precisa ser rodado **de dentro
+  de `apps/`**. Se você rodar na raiz do umbrella, cria um projeto Mix solto no lugar errado e
+  o Mix não o reconhece como app do umbrella. Sintoma: a app não aparece em `mix compile` e o
+  `in_umbrella: true` de outra app falha com
+  `** (Mix) No project found at apps/minha_app`.
+
+- **Dependência circular entre apps.** Se `taskflow` depende de `taskflow_web` **e**
+  `taskflow_web` depende de `taskflow`, o Mix não consegue ordenar a compilação e erra:
+  `** (Mix) Could not sort dependencies. There are cycles in the dependency graph`.
+  A direção tem que ser uma só: web → domínio, **nunca** domínio → web.
+
+- **Achar que `in_umbrella` funciona fora do umbrella.** `{:lib, in_umbrella: true}` num projeto
+  que **não** é umbrella resulta em
+  `** (Mix) Dependency lib does not exist in the umbrella` (ou erro de path). Fora do umbrella,
+  o equivalente é `{:lib, path: "../lib"}`.
+
+- **Esquecer que a config é compartilhada.** Em `apps/x/mix.exs` o `config_path` aponta para
+  `../../config/config.exs` da **raiz**. Se você criar um `config/config.exs` **dentro** de uma
+  app esperando que ele valha só para ela, vai se confundir: a config que manda é a da raiz.
+  Configs específicas de app ainda funcionam via `config :nome_da_app, ...`, mas o **arquivo**
+  é o da raiz.
+
+- **Criar umbrella "para ficar organizado".** O erro conceitual mais caro. Se você não tem
+  deploy separado nem isolamento forte como necessidade, você está pagando o custo de N
+  `mix.exs` para ganhar o que **contextos** já te davam de graça. Comece com um app.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução.
+
+**1. 🟢** Crie um umbrella `blog_umbrella` com **duas** apps em `apps/`: `core` (domínio) e
+`web` (que vai consumir o domínio). Liste a estrutura e identifique onde fica o `mix.exs`
+guarda-chuva. Quais quatro chaves no `mix.exs` de `web` apontam para a raiz?
+
+**2. 🟡** Faça a app `web` depender da app `core` via `in_umbrella: true`. Adicione a `core`
+uma função `Core.titulo/0` que devolva `"Meu Blog"`. A partir da raiz, compile tudo e mostre,
+com um trecho de IEx, que `web` consegue chamar `Core.titulo()`.
+
+**3. 🟡** Você tem um app Phoenix `loja` com os contextos `Loja.Catalogo`, `Loja.Pedidos` e
+`Loja.Clientes`, tudo num app só. Seu colega sugere "vamos transformar cada contexto numa app
+de umbrella". Escreva 3–4 frases argumentando se isso compensa, citando o que os contextos já
+oferecem e qual seria o **único** gatilho que justificaria o umbrella.
+
+**4. 🔴** Desenhe (em texto/pseudoestrutura) como o **TaskFlow** ficaria como umbrella **se** o
+requisito fosse: "os jobs do Oban precisam rodar numa release **separada**, escalando
+independente da web". Quantas apps você criaria, quais seriam, e qual app dependeria de qual?
+Explique por que esse requisito específico **justifica** o umbrella, ao contrário do TaskFlow
+de hoje.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```bash
+mix new blog_umbrella --umbrella
+cd blog_umbrella/apps
+mix new core
+mix new web
+cd ..
+ls          # => apps  config  mix.exs  README.md
+ls apps     # => core  web
+```
+
+O `mix.exs` guarda-chuva fica na **raiz** (`blog_umbrella/mix.exs`) e tem `apps_path: "apps"`
+em vez de `app:`. As quatro chaves no `apps/web/mix.exs` que apontam para a raiz são
+`build_path`, `config_path`, `deps_path` e `lockfile` — elas fazem a app compartilhar
+`_build`, config, `deps` e o `mix.lock` do guarda-chuva.
+
+**2.**
+
+```elixir
+# apps/web/mix.exs
+defp deps do
+  [
+    {:core, in_umbrella: true}
+  ]
+end
+```
+
+```elixir
+# apps/core/lib/core.ex
+defmodule Core do
+  def titulo, do: "Meu Blog"
+end
+```
+
+```bash
+mix deps.get
+mix compile     # compila core ANTES de web (por causa de in_umbrella)
+iex -S mix
+```
+
+```elixir
+iex> Core.titulo()
+"Meu Blog"
+```
+
+`web` enxerga `Core` porque declarou `{:core, in_umbrella: true}` — sem isso, chamar
+`Core.titulo()` daria `** (UndefinedFunctionError) function Core.titulo/0 is undefined`.
+
+**3.** Não compensa. Os três contextos `Loja.Catalogo`, `Loja.Pedidos` e `Loja.Clientes` já
+são fronteiras de domínio: cada um expõe uma API pública e esconde seus schemas, dentro de um
+app só, sem cerimônia. Transformar cada um numa app traria três `mix.exs`, config compartilhada
+e mais atrito, em troca de quase nada — a loja faz **um** deploy e roda como **uma** aplicação.
+O **único** gatilho que justificaria o umbrella seria a necessidade de **deploy/escala
+independente** (por exemplo, empacotar `Pedidos` como uma release separada que escala sozinha) —
+e, mesmo aí, eu separaria em duas apps no máximo, não uma por contexto.
+
+**4.** Estrutura com **três** apps:
+
+```text
+taskflow_umbrella/
+└── apps/
+    ├── taskflow/         # CORE: contextos, schemas, regras de negócio, Repo
+    ├── taskflow_web/     # WEB: Phoenix/LiveView/GraphQL  -> depende de taskflow
+    └── taskflow_jobs/    # WORKERS: Oban e workers         -> depende de taskflow
+```
+
+`taskflow_web` e `taskflow_jobs` **ambos** dependem de `taskflow` (`in_umbrella: true`); o core
+não depende de ninguém. Com isso você gera **duas releases**: uma com `taskflow + taskflow_web`
+(a API/UI) e outra com `taskflow + taskflow_jobs` (os workers). Esse requisito justifica o
+umbrella porque há um **ganho concreto de deploy/escala**: a release de jobs sobe em máquinas
+próprias e escala conforme a fila do Oban cresce, sem mexer na web. É exatamente o gatilho
+"deploy independente" — diferente do TaskFlow de hoje, onde tudo faz um deploy só e contextos
+bastam.
+
+</details>
+
+## 📌 Resumo
+
+- **Umbrella** = várias apps Mix em `apps/`, sob um `mix.exs` guarda-chuva (`apps_path: "apps"`),
+  com **`_build`, `deps`, config e `mix.lock` compartilhados**.
+- Crie com `mix new nome --umbrella`; crie cada app **dentro de `apps/`** com `mix new app`.
+- Uma app depende de outra com `{:app_irma, in_umbrella: true}`; a seta vai sempre **web → domínio**.
+- Na raiz, `mix compile`/`mix test` agem sobre tudo, na ordem certa; `mix cmd --app x` mira uma app.
+- **Contextos** já dão fronteiras de domínio dentro de **um app só** — use-os primeiro.
+- Só promova para umbrella com **ganho real**: deploy independente, isolamento forte de
+  compilação, ou fronteiras de equipe/build. "Para organizar" **não** é motivo.
+- Umbrella separa **código/build**, **não runtime**: todas as apps rodam na **mesma BEAM**.
+- **Umbrella** (um projeto Mix, build compartilhado) ≠ **path deps** (projetos independentes) ≠
+  **monorepo** (estratégia de repositório Git).
+- O **TaskFlow** poderia virar umbrella (core + web), mas **não compensa**: ele faz um deploy só.
+
+## ➡️ Próximos passos
+
+Você já sabe organizar projetos grandes — e, mais importante, sabe quando **não** precisa de um
+umbrella. A seguir vamos sair do código de produção e explorar o lado de **experimentação,
+dados e IA** da BEAM: notebooks interativos com Livebook e computação numérica com Nx.
+
+👉 [Livebook, Nx e o ecossistema de dados/IA](./livebook-e-nx)

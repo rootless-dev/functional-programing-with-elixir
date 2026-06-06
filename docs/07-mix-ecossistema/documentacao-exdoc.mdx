@@ -1,0 +1,555 @@
+---
+sidebar_position: 5
+title: "Documentação com ExDoc"
+description: "Documentar código com @moduledoc e @doc, gerar um site HTML com ExDoc e dar os primeiros passos com typespecs."
+---
+
+# Documentação com ExDoc
+
+No Elixir, documentação não é um arquivo solto que ninguém atualiza: ela mora **dentro**
+do código, é tratada como dado de primeira classe pela linguagem e vira um site HTML
+bonito com um único comando. Nesta lição você vai aprender a documentar de verdade — do
+jeito que a comunidade Elixir faz.
+
+## 🎯 O que você vai aprender
+
+- Como documentar módulos com `@moduledoc` e funções com `@doc`, usando **Markdown**.
+- Boas práticas: o que escrever, o que **não** escrever e por que.
+- Como adicionar a dependência **ExDoc** e gerar um site com `mix docs`.
+- Por que os exemplos `iex>` dentro do `@doc` viram **doctests** (testes de verdade).
+- Os primeiros passos com **typespecs**: `@spec`, `@type` e uma menção ao **Dialyzer**.
+
+## 📖 Documentação é código: `@moduledoc` e `@doc`
+
+Em Elixir, você documenta com **atributos de módulo**. `@moduledoc` descreve o módulo
+inteiro; `@doc` descreve a função **logo abaixo** dele. O texto é **Markdown**, então você
+pode usar títulos, listas, blocos de código e ênfase normalmente.
+
+```elixir
+defmodule Calculadora do
+  @moduledoc """
+  Operações aritméticas simples.
+
+  Este módulo serve de exemplo para mostrar como se documenta
+  código em Elixir com `@moduledoc` e `@doc`.
+  """
+
+  @doc """
+  Soma dois números.
+
+  ## Exemplos
+
+      iex> Calculadora.soma(2, 3)
+      5
+
+      iex> Calculadora.soma(-1, 1)
+      0
+  """
+  def soma(a, b), do: a + b
+
+  @doc """
+  Divide `a` por `b`.
+
+  Devolve `{:ok, resultado}` ou `{:error, :divisao_por_zero}`.
+  """
+  def divide(_a, 0), do: {:error, :divisao_por_zero}
+  def divide(a, b), do: {:ok, a / b}
+end
+```
+
+Três detalhes importantes:
+
+- O texto entre `"""` é uma **heredoc**: uma string de múltiplas linhas. É a forma idiomática
+  de escrever documentação.
+- O `@doc` precisa vir **imediatamente antes** da definição da função que ele documenta.
+- Aquele bloco indentado com `iex>` dentro de `## Exemplos` não é decoração: ele vira um
+  **doctest** (já já chegamos lá).
+
+Para marcar uma função como **não documentada** de propósito (interna, não faz parte da API
+pública), use `@doc false`:
+
+```elixir
+@doc false
+def funcao_interna(x), do: x * 2
+```
+
+:::tip[Vindo de POO]
+Se você vem de Java, isso é o equivalente ao **Javadoc** (`/** ... */`); em C#, aos
+comentários **XML** (`/// <summary>`). A diferença é profunda: lá a documentação é um
+**comentário** que o compilador ignora; aqui o `@doc` é **dado real** anexado à função,
+acessível em tempo de execução. No IEx você digita `h Enum.map` e lê a doc na hora — porque
+ela está **dentro** do `.beam` compilado, não num site à parte. E, melhor ainda, os exemplos
+viram testes automáticos: um Javadoc desatualizado mente em silêncio; um `@doc` com exemplo
+errado **quebra a suíte de testes**.
+:::
+
+## 📖 Lendo documentação no próprio terminal
+
+Como a doc é dado, o IEx consegue mostrá-la com o _helper_ `h`:
+
+```elixir
+iex> h String.upcase
+
+                    def upcase(string, mode \\ :default)
+
+  @spec upcase(t(), :default | :ascii | :greek | :turkic) :: t()
+
+Converte todos os caracteres de string para maiúsculas...
+```
+
+Isso já funciona para **todo** o Elixir e para qualquer biblioteca que você instalar — sem
+abrir o navegador. É um ótimo motivo para documentar bem o **seu** código também.
+
+## 📖 Boas práticas de documentação
+
+Documentar mal é quase tão ruim quanto não documentar. Algumas diretrizes que a comunidade
+Elixir segue:
+
+- **Descreva o "o quê" e o "porquê", não o "como".** O código já mostra o como. A doc
+  explica a intenção, o contrato e os casos de borda.
+- **Sempre inclua uma seção `## Exemplos`** com `iex>`. Além de ajudar quem lê, ela vira
+  doctest e garante que o exemplo continua correto.
+- **Documente o que a função devolve**, em especial os formatos `{:ok, _}` / `{:error, _}`.
+- **Use Markdown de verdade:** referências a outras funções com crases (`` `outra_funcao/1` ``)
+  viram links no site gerado.
+- **Primeira linha curta e direta.** Ferramentas usam a primeira linha como resumo em listas.
+- **Não documente o óbvio.** `@doc "Soma a com b"` para `def soma(a, b)` não agrega nada;
+  prefira gastar a doc com o que **não** é evidente.
+
+## 📖 ExDoc: gerando um site HTML
+
+Tudo isso fica ainda melhor quando vira um **site navegável**. A ferramenta oficial é o
+**ExDoc** — a mesma que gera a documentação que você lê em `hexdocs.pm`. Ela é uma
+dependência **de desenvolvimento** (você não a entrega em produção), então a declaramos com
+`only: :dev`.
+
+No seu `mix.exs`, dentro de `deps/0`:
+
+```elixir
+defp deps do
+  [
+    {:ex_doc, "~> 0.34", only: :dev, runtime: false}
+  ]
+end
+```
+
+- `only: :dev` — a dependência só existe no ambiente de desenvolvimento.
+- `runtime: false` — ela não precisa ser iniciada junto com a sua aplicação; é uma
+  ferramenta de linha de comando, não parte do sistema em execução.
+
+É boa prática também preencher alguns campos do `project/0` para o site ficar completo:
+
+```elixir
+def project do
+  [
+    app: :minha_app,
+    version: "0.1.0",
+    elixir: "~> 1.19",
+    deps: deps(),
+    name: "Minha App",
+    source_url: "https://github.com/voce/minha_app",
+    docs: [
+      main: "Minha App",
+      extras: ["README.md"]
+    ]
+  ]
+end
+```
+
+- `main:` define qual página abre primeiro (pode ser um módulo ou um dos `extras`).
+- `extras:` inclui arquivos Markdown soltos (como o `README.md`) no site.
+
+Agora instale a dependência e gere a documentação:
+
+```bash
+mix deps.get
+mix docs
+```
+
+O `mix docs` cria uma pasta `doc/` com o site pronto. Abra o `doc/index.html` no navegador:
+
+```bash
+open doc/index.html      # macOS
+# xdg-open doc/index.html  # Linux
+```
+
+Você verá uma página com a barra de busca, a lista de módulos e, para cada função, a doc
+renderizada a partir dos seus `@doc`. **Lembre de adicionar `doc/` ao `.gitignore`** — é
+um artefato gerado, não código-fonte.
+
+## 📖 Os exemplos `iex>` viram testes: doctests
+
+Aqui está um dos recursos mais elegantes do Elixir. Aquele bloco que escrevemos na doc:
+
+```elixir
+@doc """
+## Exemplos
+
+    iex> Calculadora.soma(2, 3)
+    5
+"""
+```
+
+não é só ilustrativo. Se você criar um teste que chama `doctest Calculadora`, o Elixir
+**executa** cada linha `iex>` e **confere** se a saída bate com o que está escrito:
+
+```elixir
+defmodule CalculadoraTest do
+  use ExUnit.Case
+  doctest Calculadora
+end
+```
+
+Rodando `mix test`, o Elixir roda `Calculadora.soma(2, 3)`, compara com `5` e falha se algo
+divergir. O efeito é poderoso: sua documentação **nunca** fica desatualizada sem você
+perceber, porque um exemplo errado quebra o build.
+
+:::note
+Vamos nos aprofundar em testes — e nos doctests — no **Módulo 08**. Por enquanto, basta
+guardar a ideia: **escrever bons exemplos na doc já é escrever testes**. Dois pássaros, uma
+heredoc.
+:::
+
+## 📖 Typespecs: dizendo os tipos com `@spec` e `@type`
+
+Elixir é de tipagem dinâmica, mas você pode **anotar** os tipos esperados de uma função com
+`@spec`. Isso não muda o comportamento em tempo de execução — é documentação formal que
+ferramentas (e humanos) conseguem ler.
+
+A sintaxe é `@spec nome(tipos_dos_args) :: tipo_de_retorno`:
+
+```elixir
+@spec soma(number(), number()) :: number()
+def soma(a, b), do: a + b
+```
+
+Alguns tipos comuns: `integer()`, `float()`, `number()`, `boolean()`, `atom()`,
+`String.t()` (string), `list()`, `map()`. Você combina alternativas com `|`:
+
+```elixir
+@spec divide(number(), number()) :: {:ok, float()} | {:error, :divisao_por_zero}
+def divide(_a, 0), do: {:error, :divisao_por_zero}
+def divide(a, b), do: {:ok, a / b}
+```
+
+Quando um tipo aparece em vários lugares, dê um nome a ele com `@type`:
+
+```elixir
+defmodule Usuario do
+  @type t :: %__MODULE__{nome: String.t(), idade: non_neg_integer()}
+  defstruct [:nome, :idade]
+
+  @spec maior_de_idade?(t()) :: boolean()
+  def maior_de_idade?(%__MODULE__{idade: idade}), do: idade >= 18
+end
+```
+
+Por convenção, o tipo principal de uma struct chama-se `t`. Repare que `@spec` e `@doc` se
+complementam: o `@doc` explica em português, o `@spec` declara o contrato de tipos. O ExDoc
+mostra os dois lado a lado no site.
+
+:::tip[Vindo de POO]
+Em Java/C# os tipos são **obrigatórios** e o compilador os verifica. Em Elixir, os
+typespecs são **opcionais**: tradicionalmente a linguagem não os checava sozinha — eles eram
+documentação formal, e quem fazia a verificação por **análise estática** era uma ferramenta
+separada, o **Dialyzer**. Isso vem mudando: o Elixir 1.18+ traz um **tipador nativo** que já
+emite alguns avisos de tipo no próprio compilador (veremos adiante). De todo jeito, é menos
+rígido que a tipagem estática de POO, e também menos burocrático: você anota onde traz valor.
+:::
+
+## 📖 Dialyzer: análise estática (menção breve)
+
+O **Dialyzer** é uma ferramenta da máquina virtual Erlang que faz **análise estática**:
+ele lê seu código e seus `@spec` e aponta inconsistências de tipo — por exemplo, uma função
+que, segundo o `@spec`, devolve um `integer()`, mas em algum caminho devolve `nil`. No mundo
+Elixir, geralmente usamos o Dialyzer através do wrapper **Dialyxir**, também uma dependência
+de dev:
+
+```elixir
+defp deps do
+  [
+    {:ex_doc, "~> 0.34", only: :dev, runtime: false},
+    {:dialyxir, "~> 1.4", only: [:dev], runtime: false}
+  ]
+end
+```
+
+```bash
+mix deps.get
+mix dialyzer
+```
+
+Para ver o Dialyzer "fazendo seu trabalho", imagine uma função cujo `@spec` **mente**: ele
+promete devolver um `integer()`, mas há um caminho que devolve `nil`.
+
+```elixir
+@spec dobro(integer()) :: integer()
+def dobro(nil), do: nil       # ❌ o spec disse integer(), mas aqui sai nil
+def dobro(n), do: n * 2
+```
+
+Ao rodar `mix dialyzer`, ele aponta a contradição entre o `@spec` e o código (saída
+resumida):
+
+```bash
+lib/exemplo.ex:2:invalid_contract
+The @spec for the function does not match the success typing of the function.
+
+Function: Exemplo.dobro/1
+Success typing: @spec dobro(nil | integer()) :: nil | integer()
+
+Total errors: 1, Skipped: 0, Unnecessary Skips: 0
+done (warnings were emitted)
+```
+
+Repare: o Dialyzer **inferiu** o tipo real (`nil | integer()`) e comparou com o que você
+**declarou** (`integer()`) — daí o aviso. Para passar limpo, ou o `@spec` admite `nil` no
+retorno, ou a função para de devolver `nil`.
+
+:::note
+**A primeira execução do `mix dialyzer` é lenta.** Antes de analisar o seu código, ele
+constrói uma **PLT** (_Persistent Lookup Table_): uma tabela com os tipos de toda a biblioteca
+padrão e das dependências. Isso leva alguns minutos **na primeira vez**; depois, a PLT fica em
+cache e as execuções seguintes são rápidas. Não estranhe a demora inicial.
+:::
+
+Não vamos nos aprofundar aqui — o importante é saber que **typespecs + Dialyzer** dão a você
+uma rede de segurança parecida (mas opcional) com a de uma linguagem estaticamente tipada,
+sem abrir mão do dinamismo do Elixir.
+
+:::tip[Elixir 1.18+: tipos nativos chegando]
+O Dialyzer foi, por muito tempo, a **única** forma de checagem de tipos em Elixir — mas isso
+está mudando. A partir do **Elixir 1.18**, a linguagem ganhou um **sistema de tipos próprio**
+(_set-theoretic types_), em evolução a cada versão. O **compilador** já emite avisos para
+certos erros de tipo (por exemplo, casar com um padrão que nunca pode ocorrer), **sem** você
+instalar nada. Por enquanto, o sistema nativo é **complementar** ao Dialyzer, não um
+substituto completo. A direção, porém, é clara: cada vez mais checagem de tipos "de fábrica".
+Ou seja, typespecs não servem só ao Dialyzer — eles também alimentam, gradualmente, o tipador
+nativo.
+:::
+
+## 🧪 Experimente no IEx
+
+Você pode explorar a documentação de bibliotecas que **já vêm** com o Elixir, sem instalar
+nada. Abra o IEx (`iex`) e experimente o _helper_ `h`:
+
+```elixir
+# 1. Ver a doc de uma função da biblioteca padrão
+iex> h Enum.map
+
+# 2. Ver a doc de um módulo inteiro
+iex> h String
+
+# 3. Ver o typespec de uma função (vem da própria biblioteca)
+iex> h Map.get
+
+# 4. Definir um módulo documentado direto no IEx
+iex> defmodule Saudacao do
+...>   @doc "Devolve uma saudação para `nome`."
+...>   @spec ola(String.t()) :: String.t()
+...>   def ola(nome), do: "Olá, #{nome}!"
+...> end
+{:module, Saudacao, ...}
+
+# 5. Ler a doc que você acabou de escrever
+iex> h Saudacao.ola
+* def ola(nome)
+  @spec ola(String.t()) :: String.t()
+Devolve uma saudação para nome.
+
+# 6. Chamar a função
+iex> Saudacao.ola("Ana")
+"Olá, Ana!"
+```
+
+Repare que o IEx já mostra o `@spec` junto com a descrição — a documentação está mesmo
+**dentro** do módulo compilado.
+
+## ⚠️ Erros comuns
+
+:::warning
+**Doctest que falha por causa do formato da saída.** O doctest compara a saída **exatamente**
+como o IEx a imprimiria. Um erro clássico:
+
+```elixir
+@doc """
+    iex> Calculadora.soma(2, 3)
+    "5"
+"""
+```
+
+Isso **falha**: `soma(2, 3)` devolve o inteiro `5`, não a string `"5"`. A linha esperada
+deveria ser `5`, sem aspas. Quando um doctest reclamar, confira primeiro o **formato** do
+valor (inteiro vs. string, `:ok` vs. `{:ok, _}`).
+:::
+
+Outros tropeços frequentes:
+
+- **`@doc` longe da função.** O `@doc` documenta a função **imediatamente** abaixo dele. Se
+  você puser código no meio, a doc se perde (ou documenta a função errada).
+- **Esquecer `only: :dev` no ExDoc.** Sem isso, o ExDoc vai parar em produção sem necessidade,
+  inchando o build. ExDoc é ferramenta de desenvolvimento.
+- **Não rodar `mix deps.get` antes de `mix docs`.** Se a dependência não foi baixada, o
+  comando `mix docs` simplesmente não existe ainda. Baixe as deps primeiro.
+- **Confundir `@spec` com checagem em tempo de execução.** O `@spec` **não** valida nada
+  sozinho — se você passar um tipo errado, o Elixir não reclama por causa do spec. Quem
+  verifica é o Dialyzer, à parte.
+- **Versionar a pasta `doc/`.** Ela é gerada por `mix docs`; coloque-a no `.gitignore`.
+
+## ✏️ Exercícios
+
+Para os exercícios de ExDoc, crie um projeto rápido com `mix new docs_lab` e edite os
+arquivos lá. Tente cada um **antes** de abrir a solução.
+
+**1. 🟢** Crie um módulo `Texto` com uma função `gritar/1` que recebe uma string e a devolve
+em maiúsculas com `"!"` no fim (ex.: `gritar("oi")` → `"OI!"`). Escreva um `@moduledoc`, um
+`@doc` com uma seção `## Exemplos` contendo um `iex>` e o resultado correto.
+
+**2. 🟢** Adicione um `@spec` à função `gritar/1` do exercício anterior, declarando que ela
+recebe uma `String.t()` e devolve uma `String.t()`.
+
+**3. 🟡** No `mix.exs` de um projeto, adicione o ExDoc como dependência de desenvolvimento
+(com `only: :dev` e `runtime: false`) e configure `docs: [main: ...]`. Em seguida, descreva
+os dois comandos de terminal necessários para gerar e abrir o site.
+
+**4. 🟡** Escreva um módulo de teste com `use ExUnit.Case` e `doctest Texto` para o módulo do
+exercício 1. Explique, em uma frase, o que acontece se você trocar o resultado esperado no
+`iex>` por um valor errado e rodar `mix test`.
+
+**5. 🔴** Crie um módulo `Conta` com uma struct de campos `:saldo` (um `integer()`). Defina
+um `@type t` para a struct, e uma função `sacar/2` com `@spec` que receba uma `t()` e um
+`pos_integer()` e devolva `{:ok, t()} | {:error, :saldo_insuficiente}`. Implemente a função.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```elixir
+defmodule Texto do
+  @moduledoc """
+  Funções utilitárias para manipulação de texto.
+  """
+
+  @doc """
+  Devolve `string` em maiúsculas, com um ponto de exclamação no fim.
+
+  ## Exemplos
+
+      iex> Texto.gritar("oi")
+      "OI!"
+  """
+  def gritar(string), do: String.upcase(string) <> "!"
+end
+```
+
+**2.**
+
+```elixir
+@doc """
+Devolve `string` em maiúsculas, com um ponto de exclamação no fim.
+
+## Exemplos
+
+    iex> Texto.gritar("oi")
+    "OI!"
+"""
+@spec gritar(String.t()) :: String.t()
+def gritar(string), do: String.upcase(string) <> "!"
+```
+
+O `@spec` vai **logo antes** da definição da função (a ordem entre `@doc` e `@spec` não
+importa, desde que ambos fiquem acima do `def`).
+
+**3.**
+
+```elixir
+defp deps do
+  [
+    {:ex_doc, "~> 0.34", only: :dev, runtime: false}
+  ]
+end
+
+def project do
+  [
+    app: :docs_lab,
+    version: "0.1.0",
+    elixir: "~> 1.19",
+    deps: deps(),
+    docs: [main: "Texto"]
+  ]
+end
+```
+
+Comandos no terminal:
+
+```bash
+mix deps.get   # baixa o ExDoc
+mix docs       # gera o site na pasta doc/
+```
+
+Depois é só abrir `doc/index.html` no navegador (ex.: `open doc/index.html` no macOS).
+
+**4.**
+
+```elixir
+defmodule TextoTest do
+  use ExUnit.Case
+  doctest Texto
+end
+```
+
+Se você trocar o resultado esperado (ex.: escrever `"oi!"` em vez de `"OI!"` no `iex>`),
+`mix test` vai **falhar**: o doctest executa `Texto.gritar("oi")`, obtém `"OI!"` e compara
+com o valor escrito na doc, que agora não bate. É exatamente isso que mantém a documentação
+sempre correta.
+
+**5.**
+
+```elixir
+defmodule Conta do
+  @type t :: %__MODULE__{saldo: integer()}
+  defstruct saldo: 0
+
+  @doc """
+  Saca `valor` da conta.
+
+  Devolve `{:ok, conta}` com o saldo atualizado, ou
+  `{:error, :saldo_insuficiente}` se não houver saldo.
+  """
+  @spec sacar(t(), pos_integer()) :: {:ok, t()} | {:error, :saldo_insuficiente}
+  def sacar(%__MODULE__{saldo: saldo} = conta, valor) when saldo >= valor do
+    {:ok, %{conta | saldo: saldo - valor}}
+  end
+
+  def sacar(%__MODULE__{}, _valor), do: {:error, :saldo_insuficiente}
+end
+```
+
+Repare como `@type t`, `@spec` e o `@doc` trabalham juntos: o tipo nomeia a struct, o spec
+declara o contrato e a doc explica o comportamento em português. O `pos_integer()` documenta
+que o valor sacado é um inteiro positivo.
+
+</details>
+
+## 📎 Resumo
+
+- Documentação em Elixir é **código**: `@moduledoc` documenta o módulo, `@doc` documenta a
+  função abaixo dele, tudo em **Markdown**.
+- A doc é **dado em tempo de execução**: você a lê no IEx com `h NomeDaFuncao`.
+- **ExDoc** (`{:ex_doc, ..., only: :dev, runtime: false}`) gera um site HTML com `mix docs`,
+  na pasta `doc/` — lembre de ignorá-la no Git.
+- Exemplos `iex>` na doc viram **doctests**: com `doctest Modulo`, eles são executados por
+  `mix test` e mantêm a documentação sempre correta (mais sobre isso no Módulo 08).
+- **Typespecs** (`@spec`, `@type`) são documentação **formal e opcional** de tipos; o
+  **Dialyzer** (via `dialyxir`) os verifica por **análise estática**, sem custo em tempo de
+  execução. No Elixir 1.18+, um **tipador nativo** (set-theoretic types) já emite alguns avisos
+  de tipo direto no compilador, de forma complementar ao Dialyzer.
+
+## ➡️ Próximos passos
+
+Você já sabe documentar e gerar um site com seu código. O próximo passo no ecossistema Mix é
+automatizar tarefas e empacotar programas de linha de comando — criando suas próprias tarefas
+`mix` e gerando executáveis com `escript`.
+
+👉 [Tarefas Mix e escript](./tarefas-mix-e-escript)

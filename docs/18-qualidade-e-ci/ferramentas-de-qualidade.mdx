@@ -1,0 +1,761 @@
+---
+sidebar_position: 2
+title: "Ferramentas de qualidade: format, Credo e Sobelow"
+description: "As ferramentas do dia a dia para manter um código Elixir limpo, consistente e seguro: mix format, Credo, Sobelow, ExCoveralls e git hooks — tudo pronto para rodar no CI."
+---
+
+# Ferramentas de qualidade: format, Credo e Sobelow
+
+No mundo POO você provavelmente já passou por um pull request reprovado porque "o
+Checkstyle reclamou" ou porque o SonarQube apontou um _code smell_. Elixir tem um
+ecossistema equivalente de ferramentas de qualidade — só que mais enxuto e, em boa parte,
+**já embutido** no Mix. Nesta lição você vai montar o kit que todo projeto Elixir sério
+usa: o formatador oficial, o linter **Credo**, o scanner de segurança **Sobelow**, a
+cobertura de testes com **ExCoveralls** e um **git hook** que roda tudo antes de cada
+commit. No fim, a mesma sequência de comandos vai virar o coração do seu pipeline de CI.
+
+## 🎯 O que você vai aprender
+
+- Usar `mix format` no dia a dia e `mix format --check-formatted` para **falhar o CI** quando
+  alguém esquece de formatar.
+- Configurar o `.formatter.exs` e conectá-lo ao que você já viu no módulo de ferramentas.
+- Instalar e rodar o **Credo**: `mix credo`, `mix credo --strict`, `mix credo suggest` e o
+  arquivo `.credo.exs`.
+- Entender as **categorias** de checks do Credo (consistency, readability, refactoring,
+  warnings) e como **tratar ou ignorar** um check específico.
+- Rodar o **Sobelow** para varrer vulnerabilidades em apps Phoenix e o `mix deps.audit`
+  (pacote `:mix_audit`) para achar CVEs nas dependências.
+- Medir cobertura de testes com **ExCoveralls** (com piso mínimo) e encaixar o **Dialyzer**
+  (que você já conhece) no mesmo fluxo.
+- Amarrar tudo num **git hook** de pré-commit — versionado via `core.hooksPath` ou
+  `git_hooks`.
+
+## 📖 `mix format`: o fim das discussões de estilo
+
+O `mix format` vem **dentro do Mix** — não é uma dependência. Ele reescreve seus arquivos
+seguindo um único estilo canônico do Elixir: indentação, espaçamento, quebra de linhas
+longas, parênteses. Não há "preferências"; o formato é o que a comunidade inteira usa.
+
+```bash
+# Formata o projeto inteiro, no lugar (sobrescreve os arquivos)
+mix format
+```
+
+A primeira vez que você roda isso num projeto antigo, prepare-se para um diff grande. Depois
+disso, o ideal é deixar o **editor formatar ao salvar** (via ElixirLS, como você viu em
+[Ferramentas do dia a dia](/docs/ambiente/ferramentas)) — assim você quase nunca precisa
+rodar o comando na mão.
+
+### O `.formatter.exs`
+
+Toda a configuração do formatador mora num arquivo na raiz do projeto chamado
+`.formatter.exs`. O `mix new` já o cria. Um exemplo típico de um projeto Phoenix:
+
+```elixir
+# .formatter.exs
+[
+  # Importa regras de formatação de bibliotecas (ex.: o "import_deps" do Phoenix e do Ecto
+  # ensina o formatador a NÃO botar parênteses em macros como `field` e `get "/"`).
+  import_deps: [:ecto, :ecto_sql, :phoenix],
+  # Plugins de formatação — o Phoenix usa um para formatar templates HEEx
+  plugins: [Phoenix.LiveView.HTMLFormatter],
+  # Quais arquivos o `mix format` deve tocar (globs).
+  inputs: [
+    "*.{ex,exs}",
+    "{config,lib,test}/**/*.{ex,exs}",
+    "priv/*/seeds.exs"
+  ]
+]
+```
+
+Os campos mais usados:
+
+- **`inputs`** — a lista de _globs_ de arquivos a formatar. Se um arquivo não casa com nenhum
+  glob, `mix format` o **ignora**.
+- **`import_deps`** — importa a configuração de formatação de dependências. Isso é o que faz
+  `field :nome, :string` (uma macro do Ecto) ficar **sem** parênteses, do jeito idiomático.
+- **`plugins`** — formatadores extras, como o de templates HEEx do LiveView.
+- **`locals_without_parens`** — lista de funções/macros suas que devem ficar sem parênteses
+  (útil para DSLs internas).
+
+### `--check-formatted`: a versão de CI
+
+O segredo para o CI é a flag `--check-formatted`. Em vez de **reescrever** os arquivos, ela
+apenas **verifica** se já estão formatados e sai com código de erro se não estiverem — sem
+tocar em nada:
+
+```bash
+# No CI: não modifica nada, só falha se algo estiver fora do padrão.
+mix format --check-formatted
+```
+
+Se tudo estiver formatado, ele não imprime nada e sai com status `0`. Se algo estiver fora,
+ele lista os arquivos problemáticos e sai com status `1`, **quebrando o build** — exatamente
+o que você quer para impedir que código mal formatado entre na `main`.
+
+:::tip[Vindo de POO]
+No mundo Java/JS você normalmente junta **duas** ferramentas: um _formatador_ (Prettier,
+google-java-format) e um _linter_ que também reclama de estilo (ESLint, Checkstyle). Em
+Elixir esses papéis são **separados e ambos opinativos**: o `mix format` cuida de
+**formatação mecânica** (espaços, quebras) e não tem opções — você não configura "aspas
+simples ou duplas", o estilo é único. Quem cuida de **estilo de design e legibilidade** é o
+Credo (a seguir), que é o primo do SonarQube/SpotBugs. Resultado: zero bikeshedding sobre
+formatação, porque literalmente não há o que configurar.
+:::
+
+## 📖 Credo: o linter de design e legibilidade
+
+O `mix format` deixa o código **bonito**, mas não opina sobre **design**: ele não reclama de
+uma função gigante, de um `if` aninhado profundo, de um nome de variável ruim ou de um
+`IO.inspect/2` esquecido. Quem faz isso é o **Credo** — um linter de análise estática focado
+em consistência, legibilidade e refatoração.
+
+### Instalando
+
+O Credo é uma dependência só de desenvolvimento e teste:
+
+```elixir
+# mix.exs
+defp deps do
+  [
+    {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
+  ]
+end
+```
+
+```bash
+mix deps.get
+# Gera um .credo.exs com a configuração padrão (opcional, mas recomendado):
+mix credo gen.config
+```
+
+### Rodando
+
+```bash
+# Análise padrão: mostra só os problemas que o Credo considera relevantes.
+mix credo
+```
+
+A saída agrupa os achados por **categoria**, com um cabeçalho para cada uma e a letra da
+categoria entre colchetes em cada achado (`[C]` consistency, `[R]` readability, `[F]`
+refactoring, `[W]` warning). Um trecho real:
+
+```
+Checking 42 source files ...
+
+  Refactoring opportunities
+┃
+┃ [F] Function is too complex (cyclomatic complexity is 12, max is 9).
+┃       lib/loja/carrinho.ex:23:7 #(Loja.Carrinho.calcular_total)
+┃
+  Code Readability
+┃
+┃ [R] Modules should have a @moduledoc tag.
+┃       lib/loja/carrinho.ex:1:1 #(Loja.Carrinho)
+
+Please report incorrect results: https://github.com/rrrene/credo/issues
+
+Analysis took 0.4 seconds (0.1s to load, 0.3s running 52 checks on 42 files)
+54 mods/funs, found 1 code readability issue, 1 refactoring opportunity
+```
+
+Cada achado mostra a **letra da categoria** entre colchetes (`[F]`, `[R]`, etc.), a
+mensagem do check, e na linha de baixo o **arquivo:linha:coluna** exato seguido do módulo
+ou função entre `#(...)`. É só ir lá e arrumar.
+
+### `--strict`: o modo do CI
+
+Por padrão, `mix credo` esconde os achados de **baixa prioridade** para não te afogar. No CI
+você quer ver **tudo** e falhar em qualquer issue. Para isso existe o `--strict`:
+
+```bash
+# Mostra TODOS os checks e sai com status != 0 se houver QUALQUER problema.
+mix credo --strict
+```
+
+Esse é o comando que vai para o pipeline. Sem `--strict`, o Credo só falha o build em
+problemas mais graves; com `--strict`, qualquer sugestão de legibilidade derruba o build.
+
+:::note O Credo não modifica seu código
+Diferente do `mix format`, o Credo **nunca reescreve** nada — ele só **aponta**. A correção é
+sempre sua. Isso é proposital: estilo de design exige julgamento humano, e nem toda sugestão
+deve ser seguida cegamente (veja "como ignorar um check" mais adiante).
+:::
+
+## 📖 As categorias de checks do Credo
+
+O Credo organiza seus checks em quatro grandes categorias. Entender isso ajuda a ler a saída
+e a decidir o que ligar/desligar:
+
+| Categoria | Letra | O que cobre | Exemplos |
+|---|---|---|---|
+| **Consistency** | `[C]` | Padronização interna do projeto | Mistura de espaços e tabs; uso inconsistente de `,` em parâmetros |
+| **Readability** | `[R]` | Facilidade de leitura | Falta de `@moduledoc`; linha longa demais; nome de alias confuso |
+| **Refactoring** | `[F]` | Complexidade e estrutura | Função muito complexa (alta complexidade ciclomática); `case`/`if` aninhados demais |
+| **Warnings** | `[W]` | Coisas provavelmente erradas | `IO.inspect` esquecido; operação cujo resultado é ignorado; código inalcançável |
+
+A categoria **Warnings** é a mais importante: ela pega coisas que costumam ser **bugs de
+verdade** — como um `Enum.map/2` cujo resultado você esqueceu de usar, ou um `IO.inspect`
+de depuração que vazou para produção. Trate `[W]` como prioridade máxima.
+
+### `mix credo suggest` e a visão detalhada
+
+`mix credo suggest` é, na prática, o mesmo que `mix credo` (é o comando padrão por baixo dos
+panos): ele **sugere** melhorias e lista os achados. Em torno dele há subcomandos úteis:
+
+```bash
+# Explica em profundidade UM achado, apontando o LOCAL no formato arquivo:linha:coluna.
+mix credo explain lib/loja/carrinho.ex:23:7
+
+# Mostra debug útil: versão, config carregada e a lista de checks ATIVOS com seus parâmetros.
+mix credo info
+
+# Lista os achados agrupados POR check (uma visão "por regra" em vez de por arquivo).
+mix credo list
+
+# Restringe por categoria:
+mix credo --only readability
+mix credo --ignore refactoring   # roda tudo MENOS refactoring
+```
+
+O `mix credo explain` recebe a **localização** de um achado (`arquivo:linha:coluna`) e abre
+uma explicação didática do **porquê** daquele check existir — ótimo para aprender o "jeito
+Elixir" enquanto corrige. Para saber **quais checks estão ligados** (e com que parâmetros),
+use `mix credo info`; para revisar os achados **regra por regra**, use `mix credo list`.
+
+## 📖 O arquivo `.credo.exs` e como ignorar checks
+
+O `.credo.exs` (gerado por `mix credo gen.config`) é onde você customiza o linter. A estrutura
+essencial:
+
+```elixir
+# .credo.exs
+%{
+  configs: [
+    %{
+      name: "default",
+      # Quais arquivos analisar / ignorar.
+      files: %{
+        included: ["lib/", "test/", "config/"],
+        excluded: [~r"/_build/", ~r"/deps/"]
+      },
+      # `true` aqui equivale a rodar sempre em modo --strict.
+      strict: true,
+      checks: [
+        # Ligar/ajustar um check: passar opções como segundo elemento da tupla.
+        {Credo.Check.Readability.MaxLineLength, max_length: 120},
+
+        # DESLIGAR um check globalmente: segundo elemento `false`.
+        {Credo.Check.Readability.ModuleDoc, false}
+      ]
+    }
+  ]
+}
+```
+
+Três níveis de "ignorar", do mais amplo ao mais cirúrgico:
+
+**1. Desligar um check no projeto inteiro** — coloque `false` no `.credo.exs`, como o
+`ModuleDoc` acima. Use quando o check simplesmente não combina com o seu projeto.
+
+**2. Excluir arquivos/pastas** — ajuste `files.excluded`. Útil para código gerado ou
+migrações que você não controla.
+
+**3. Ignorar uma linha específica** — para silenciar **um** ponto sem afetar o resto do
+projeto, use um comentário mágico na linha anterior:
+
+```elixir
+# Esta linha tem um IO.inspect proposital (logging de debug temporário aprovado).
+# credo:disable-for-next-line Credo.Check.Warning.IoInspect
+IO.inspect(payload, label: "webhook")
+```
+
+Outras variações: `# credo:disable-for-this-file NomeDoCheck` (arquivo inteiro) e blocos
+`# credo:disable-for-lines:5 NomeDoCheck`.
+
+:::warning Ignorar é o último recurso, não o primeiro
+A tentação de "silenciar o linter" é grande quando o build está vermelho e você tem pressa.
+Mas cada `disable` é uma dívida. Antes de ignorar, pergunte: **o Credo está certo?** Na
+maioria das vezes, refatorar a função de 60 linhas é melhor do que esconder o aviso de
+complexidade. Reserve o `disable` para casos genuínos (um `IO.inspect` de debug aprovado, um
+falso positivo) e **sempre** explique com um comentário o porquê.
+:::
+
+## 📖 Sobelow: scanner de segurança para Phoenix
+
+Enquanto o Credo cuida de design, o **Sobelow** é um scanner de **segurança estática**
+especializado em aplicações **Phoenix**. Ele varre seu código procurando vulnerabilidades
+clássicas: SQL injection, XSS em templates, CSRF mal configurado, segredos hardcoded,
+travessia de diretório (path traversal), `Code.eval_string` perigoso, etc.
+
+```elixir
+# mix.exs — também só em dev/test
+defp deps do
+  [
+    {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false}
+  ]
+end
+```
+
+```bash
+mix deps.get
+
+# Varredura de segurança do app inteiro.
+mix sobelow
+
+# No CI: --exit define o LIMIAR DE CONFIANÇA (confidence) a partir do qual o comando
+# retorna status != 0. Os valores são low | medium | high (NÃO é severidade).
+mix sobelow --exit low      # falha se houver QUALQUER achado (confiança low ou acima)
+mix sobelow --exit high     # falha só nos achados de confiança alta (high)
+```
+
+Cada achado do Sobelow vem com uma **confiança** (_confidence_): `High` (vermelho), `Medium`
+(amarelo) ou `Low` (verde) — o quão certo o scanner está de que aquilo é mesmo um problema.
+O `--exit low` é o mais rígido: como inclui a confiança mais baixa, qualquer achado derruba
+o build. A saída lista cada achado com a vulnerabilidade, o arquivo e essa nota de confiança:
+
+```
+  XSS - Raw HTML
+  Confidence: High
+  File: lib/loja_web/controllers/page_html.ex
+  Line: 14
+```
+
+Se você analisar um achado e concluir que é um **falso positivo** (acontece bastante com
+segurança estática), pode marcá-lo como aceito para não poluir os próximos relatórios:
+
+```bash
+# Gera um arquivo .sobelow-skips com os achados que você revisou e aceitou.
+mix sobelow -i XSS.Raw --mark-skip-all
+```
+
+:::note Sobelow é específico de Phoenix
+Se o seu projeto **não** é Phoenix (uma lib pura, um app OTP sem web), o Sobelow não tem o que
+analisar — ele entende controllers, templates HEEx, routers e a config do endpoint. Para
+projetos não-Phoenix, o trio `format` + `Credo` + `Dialyzer` já cobre o essencial — e o
+`mix deps.audit` (abaixo) vale para **qualquer** projeto, Phoenix ou não.
+:::
+
+### `mix deps.audit`: vulnerabilidades nas dependências
+
+O Sobelow olha o **seu** código; ele não sabe se uma das suas **dependências** tem um CVE
+conhecido. Quem cobre isso é o pacote **`:mix_audit`**, que cruza o seu `mix.lock` com uma
+base pública de vulnerabilidades e falha se alguma dep estiver afetada. Vale para qualquer
+projeto Elixir.
+
+```elixir
+# mix.exs — também só em dev/test, ferramenta de CLI
+defp deps do
+  [
+    {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
+  ]
+end
+```
+
+```bash
+mix deps.get
+
+# Varre o mix.lock atrás de dependências com vulnerabilidades conhecidas.
+# Sai com status != 0 se encontrar alguma — perfeito para travar o CI.
+mix deps.audit
+```
+
+:::note `mix deps.audit` ≠ `mix hex.audit`
+São tarefas diferentes: `mix deps.audit` (do `:mix_audit`) procura **vulnerabilidades**
+conhecidas nas suas dependências; o `mix hex.audit` (embutido no Hex) só avisa sobre pacotes
+**aposentados** (_retired_). No portão de segurança você quer o **`mix deps.audit`**.
+:::
+
+## 📖 Dialyzer e ExCoveralls: completando o fluxo
+
+Duas peças que se encaixam no mesmo pipeline. O **Dialyzer** você já conhece do módulo de
+tipos — ele usa _success typing_ para encontrar código **comprovadamente errado** (chamadas
+que nunca podem dar certo, padrões que nunca casam). No fluxo de qualidade ele entra como
+mais um comando de checagem:
+
+```bash
+# (via dialyxir, já visto em Typespecs e Dialyzer)
+mix dialyzer
+```
+
+> Revisão: o Dialyzer foi ensinado em detalhe em
+> [Typespecs e Dialyzer](/docs/metaprogramacao-e-tipos/typespecs-e-dialyzer). Aqui ele é só
+> mais uma etapa do pipeline — não vamos repetir como ele funciona.
+
+O **ExCoveralls** mede **cobertura de testes**: que porcentagem do seu código foi de fato
+executada pela suíte de testes (que você viu no [módulo de Testes](/docs/testes)).
+
+```elixir
+# mix.exs
+def project do
+  [
+    # ...
+    test_coverage: [tool: ExCoveralls],
+    deps: deps()
+  ]
+end
+
+# No Elixir 1.19, os ambientes preferidos de cada task ficam em `def cli`
+# (o antigo `preferred_cli_env` dentro de `def project` está deprecado).
+def cli do
+  [
+    preferred_envs: [
+      coveralls: :test,
+      "coveralls.html": :test
+    ]
+  ]
+end
+
+defp deps do
+  [
+    {:excoveralls, "~> 0.18", only: :test}
+  ]
+end
+```
+
+```bash
+# Roda os testes e mostra a cobertura por arquivo no terminal.
+mix coveralls
+
+# Gera um relatório HTML navegável em cover/excoveralls.html
+mix coveralls.html
+
+# No CI: o próprio `mix coveralls` falha se a cobertura total ficar abaixo
+# do mínimo configurado no coveralls.json (veja o "minimum_coverage" abaixo).
+# Em projetos umbrella, agregue a cobertura de todos os apps com --umbrella:
+mix coveralls --umbrella
+```
+
+Um exemplo de saída de `mix coveralls`:
+
+```
+----------------
+COV    FILE                                  LINES RELEVANT   MISSED
+ 92.3% lib/loja/carrinho.ex                     85       26        2
+100.0% lib/loja/produto.ex                      40       12        0
+ 71.4% lib/loja/cupom.ex                        50       14        4
+[TOTAL]  88.7%
+----------------
+```
+
+Você define o mínimo aceitável num `coveralls.json` na raiz:
+
+```json
+{
+  "coverage_options": {
+    "minimum_coverage": 80
+  }
+}
+```
+
+Com isso, `mix coveralls` sai com status de erro se a cobertura total cair abaixo de 80% —
+mais uma trava para o CI.
+
+## 📖 Git hook de pré-commit: rodar tudo antes do commit
+
+Rodar todas essas ferramentas na mão antes de cada commit é fácil de esquecer. Um **git
+hook** de pré-commit automatiza isso: o Git executa um script **antes** de gravar o commit e,
+se o script falhar, o commit é abortado.
+
+Crie o arquivo `.git/hooks/pre-commit` (sem extensão) e dê permissão de execução:
+
+```bash
+#!/bin/sh
+# .git/hooks/pre-commit — barra o commit se a qualidade não passar.
+set -e   # aborta no primeiro comando que falhar
+
+echo "==> Verificando formatação..."
+mix format --check-formatted
+
+echo "==> Rodando o Credo (strict)..."
+mix credo --strict
+
+echo "==> Rodando os testes..."
+mix test
+
+echo "Tudo certo. Pode commitar."
+```
+
+```bash
+# Dar permissão de execução (uma vez só):
+chmod +x .git/hooks/pre-commit
+```
+
+O problema do hook acima é que ele vive em `.git/hooks/`, que **não é versionado** — cada
+pessoa do time teria que criá-lo manualmente.
+
+**Opção sem biblioteca: `core.hooksPath`.** O Git permite apontar a pasta de hooks para um
+diretório **versionado** do repositório. Crie, por exemplo, `.githooks/pre-commit` (commitado
+junto com o código) e diga ao Git para usar essa pasta:
+
+```bash
+# Uma vez por clone (pode entrar num script de setup do projeto):
+git config core.hooksPath .githooks
+chmod +x .githooks/pre-commit
+```
+
+Como `.githooks/` está sob controle de versão, todo mundo recebe os mesmos hooks com um
+`git pull` — sem depender de nenhuma lib. Você pode versionar também um `.githooks/pre-push`
+(roda antes do `git push`) com uma verificação mais pesada, como rodar a suíte inteira.
+
+**Opção com biblioteca: `git_hooks`.** Se preferir configurar tudo no `mix.exs`, a lib
+**`git_hooks`** instala os hooks automaticamente após `mix deps.get`:
+
+```elixir
+# mix.exs
+{:git_hooks, "~> 0.7", only: [:dev], runtime: false}
+```
+
+```elixir
+# config/dev.exs
+config :git_hooks,
+  auto_install: true,
+  hooks: [
+    pre_commit: [
+      tasks: [
+        {:cmd, "mix format --check-formatted"},
+        {:cmd, "mix credo --strict"},
+        {:cmd, "mix test"}
+      ]
+    ]
+  ]
+```
+
+Assim, qualquer pessoa que rodar `mix deps.get` ganha os mesmos hooks, versionados junto com
+o código.
+
+:::note Onde fica o `--warnings-as-errors`?
+Repare que os hooks acima rodam `mix test` **sem** `--warnings-as-errors`. Essa flag é a
+política do **CI** (próxima lição): lá, um aviso do compilador **derruba** o build. Localmente
+ela atrapalha a iteração (você quer poder rodar a suíte com um aviso temporário no meio de uma
+refatoração). A regra deste módulo é única e coerente: **`--warnings-as-errors` mora no
+`ci.yml`**; o `mix ci` local e os hooks **podem** espelhá-la se o time quiser rigor máximo na
+máquina, mas o CI é a fonte da verdade que ninguém pula.
+:::
+
+:::tip[Vindo de POO]
+No ecossistema JS você usaria **Husky** + **lint-staged**; em Java, um plugin Maven/Gradle ou
+um hook chamando o Checkstyle. A ideia é idêntica: **falhar cedo**, na máquina de quem
+escreveu o código, antes que o problema chegue ao CI ou — pior — à revisão de outra pessoa. A
+diferença é que o git hook é só a **primeira linha de defesa**: ele pode ser pulado com
+`git commit --no-verify`. Por isso o CI (próxima lição) roda **os mesmos comandos** de novo —
+o hook é conveniência, o CI é a garantia.
+:::
+
+## 🧪 Experimente no IEx
+
+A maior parte destas ferramentas roda no shell, não no IEx. Mas você pode explorar a
+configuração do formatador a partir do REPL. Em um projeto Mix qualquer, abra `iex -S mix` e:
+
+```elixir
+# 1. Ler e inspecionar a config do .formatter.exs do projeto
+iex> {opts, _} = Code.eval_file(".formatter.exs")
+iex> opts[:inputs]
+# => ["{mix,.formatter}.exs", "{config,lib,test}/**/*.{ex,exs}"]
+
+# 2. Formatar um trecho de código em memória (Code.format_string!/2)
+iex> "def soma(a,b) do a+b end" |> Code.format_string!() |> IO.iodata_to_binary()
+# => "def soma(a, b) do\n  a + b\nend"
+
+# 3. Ver o que mudaria: comparar antes e depois
+iex> original = "[1,2,   3]"
+iex> Code.format_string!(original) |> IO.iodata_to_binary()
+# => "[1, 2, 3]"
+```
+
+`Code.format_string!/2` é exatamente o motor que o `mix format` usa por baixo — útil quando
+você quer formatar código gerado programaticamente (em metaprogramação, por exemplo).
+
+No shell, experimente o ciclo completo num projeto:
+
+```bash
+mix format --check-formatted   # deve passar limpo após um mix format
+mix credo --strict             # leia cada sugestão; tente corrigir uma
+mix credo info                 # veja os checks ativos e a config carregada
+# Pegue um achado do `mix credo` (arquivo:linha:coluna) e explique-o:
+mix credo explain lib/qualidade_demo.ex:1:1
+```
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Rodar `mix format` no CI em vez de `--check-formatted`.** Se você esquecer a flag, o CI
+  **reescreve** os arquivos no runner — mas como o runner é descartável, ninguém vê a mudança
+  e o build passa **achando** que está tudo formatado. Sempre use `--check-formatted` no CI.
+
+- **Esquecer `runtime: false` nas deps de qualidade.** Credo, Sobelow e dialyxir são
+  ferramentas de _build_, não fazem parte da aplicação. Sem `runtime: false`, elas viram
+  dependências da sua app e podem até ir parar no _release_ de produção desnecessariamente.
+
+- **`mix credo` "não falha o CI".** Sem `--strict`, o Credo só retorna status de erro em
+  achados de prioridade mais alta; sugestões de legibilidade passam batido. Se o seu objetivo
+  é barrar **qualquer** issue, use `mix credo --strict` (ou `strict: true` no `.credo.exs`).
+
+- **Mensagem de erro do Credo: `** (Mix) The task "credo" could not be found`.** Você
+  esqueceu de adicionar a dep ou de rodar `mix deps.get`. Confira o `mix.exs` e rode
+  `mix deps.get`.
+
+- **Cobertura sempre "0.0%" no ExCoveralls.** Geralmente é `MIX_ENV` errado: o ExCoveralls
+  precisa rodar em ambiente `:test`. Garanta o `preferred_envs` em `def cli` no `mix.exs` ou
+  rode com `MIX_ENV=test mix coveralls`.
+
+- **Hook de pré-commit "não roda".** Causas comuns: faltou o `chmod +x .git/hooks/pre-commit`,
+  ou o arquivo tem nome errado (tem que ser exatamente `pre-commit`, sem extensão), ou alguém
+  commitou com `git commit --no-verify` e pulou o hook de propósito.
+:::
+
+## ✏️ Exercícios
+
+Tente cada um antes de abrir a solução. Use um projeto Mix de verdade (pode ser um
+`mix new qualidade_demo`).
+
+**1. 🟢** Em um projeto novo, edite um arquivo `lib/qualidade_demo.ex` deixando o código
+**desformatado** de propósito (espaços a mais, indentação torta). Rode `mix format
+--check-formatted` e observe a saída e o **código de saída** (`echo $?` no terminal). Depois
+rode `mix format` e repita o `--check-formatted`. O que mudou?
+
+**2. 🟡** Adicione o Credo às `deps` do projeto, rode `mix deps.get` e depois `mix credo
+gen.config`. Em seguida, escreva uma função propositalmente complexa (vários `if` aninhados)
+em `lib/qualidade_demo.ex` e rode `mix credo --strict`. Qual **categoria** de check aparece?
+Como você descobriria a explicação detalhada desse check?
+
+**3. 🟡** No `.credo.exs`, **desligue** o check que exige `@moduledoc` em todos os módulos
+(`Credo.Check.Readability.ModuleDoc`). Mostre a linha exata que você adicionaria/alteraria.
+Em seguida, mostre como você **manteria** o check ligado no projeto, mas o silenciaria apenas
+em **um** módulo específico.
+
+**4. 🔴** Monte um script de pré-commit (em `.git/hooks/pre-commit`) que rode, **nesta
+ordem**: verificação de formatação, Credo em modo strict e os testes — abortando o commit no
+primeiro que falhar. Explique por que esse script é apenas a "primeira linha de defesa" e o
+que ainda precisa rodar no CI mesmo com o hook funcionando.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.**
+
+```bash
+# Com o arquivo desformatado:
+mix format --check-formatted
+echo $?
+# => imprime os arquivos fora do padrão e o código de saída é 1 (falha)
+
+# Formata de fato:
+mix format
+
+# Agora a checagem passa:
+mix format --check-formatted
+echo $?
+# => não imprime nada; código de saída 0 (sucesso)
+```
+
+O `--check-formatted` **não modifica** os arquivos — só verifica. Antes de formatar, ele sai
+com status `1` (o que quebraria o CI). Depois do `mix format`, sai com status `0`. Essa é
+exatamente a trava que impede código mal formatado de entrar no repositório.
+
+**2.** Aparece a categoria **Refactoring** (`[F]`), tipicamente o check
+`Credo.Check.Refactoring.CyclomaticComplexity` ("Function is too complex"). Para ver a
+explicação detalhada, aponte o `explain` para a **localização** do achado (o
+`arquivo:linha:coluna` que o `mix credo` imprimiu):
+
+```bash
+# Use o arquivo:linha:coluna exato que apareceu na saída do `mix credo`:
+mix credo explain lib/qualidade_demo.ex:LINHA:COLUNA
+
+# Para confirmar QUE checks estão ativos (e seus parâmetros, como o limite de complexidade):
+mix credo info
+```
+
+A explicação descreve **por que** funções muito complexas são um problema (difíceis de testar
+e entender) e sugere quebrar em funções menores.
+
+**3.** Para **desligar globalmente**, no `.credo.exs`, dentro da lista `checks`, adicione (ou
+altere) a tupla com `false` no segundo elemento:
+
+```elixir
+checks: [
+  # ...outros checks...
+  {Credo.Check.Readability.ModuleDoc, false}
+]
+```
+
+Para **manter o check ligado** no projeto, mas silenciá-lo só em um módulo específico, use o
+comentário mágico no topo do arquivo daquele módulo:
+
+```elixir
+# credo:disable-for-this-file Credo.Check.Readability.ModuleDoc
+defmodule QualidadeDemo.Interno do
+  # ...este módulo não precisa de @moduledoc, mas o resto do projeto continua exigindo...
+end
+```
+
+A primeira abordagem afeta **todo** o projeto; a segunda é cirúrgica e deixa um rastro
+explícito de que aquela exceção foi intencional.
+
+**4.**
+
+```bash
+#!/bin/sh
+# .git/hooks/pre-commit
+set -e
+
+echo "==> Formatação..."
+mix format --check-formatted
+
+echo "==> Credo (strict)..."
+mix credo --strict
+
+echo "==> Testes..."
+mix test
+```
+
+```bash
+chmod +x .git/hooks/pre-commit
+```
+
+O `set -e` faz o script abortar no **primeiro** comando que retornar status diferente de zero,
+então o commit é barrado já na formatação se ela falhar, sem nem chegar ao Credo.
+
+Por que é só a "primeira linha de defesa": o hook roda **localmente** e pode ser **pulado**
+com `git commit --no-verify`. Além disso, ele depende de cada pessoa ter o ambiente
+configurado igual. O **CI** roda os mesmos comandos num ambiente limpo e controlado, em
+**toda** _push_/_pull request_, sem possibilidade de pular — é ele quem **garante** a
+qualidade antes do merge. O hook é conveniência (feedback rápido); o CI é a trava real.
+
+</details>
+
+## 📌 Resumo
+
+| Ferramenta | Comando do dia a dia | Comando de CI | Para quê |
+|---|---|---|---|
+| **format** | `mix format` | `mix format --check-formatted` | Formatação mecânica (embutido no Mix) |
+| **Credo** | `mix credo` | `mix credo --strict` | Estilo, design, legibilidade, warnings |
+| **Sobelow** | `mix sobelow` | `mix sobelow --exit low` | Segurança estática (Phoenix); `--exit` é por **confiança** |
+| **mix_audit** | `mix deps.audit` | `mix deps.audit` | CVEs nas dependências (qualquer projeto) |
+| **Dialyzer** | `mix dialyzer` | `mix dialyzer` | Tipos / código comprovadamente errado |
+| **ExCoveralls** | `mix coveralls` | `mix coveralls` | Cobertura de testes (piso `minimum_coverage`) |
+
+- `mix format` **não** tem opções de estilo: o formato é único, fim das discussões. Configure
+  só **quais** arquivos no `.formatter.exs` (`inputs`, `import_deps`, `plugins`).
+- **No CI use `--check-formatted`** (verifica sem reescrever) e **`mix credo --strict`**
+  (falha em qualquer issue).
+- Categorias do Credo: **consistency** `[C]`, **readability** `[R]`, **refactoring** `[F]`,
+  **warnings** `[W]` — trate `[W]` como prioridade, costumam ser bugs.
+- Para ignorar um check: `false` no `.credo.exs` (global), `files.excluded` (pastas), ou
+  `# credo:disable-for-next-line` (uma linha). Ignorar é o **último** recurso.
+- `mix credo explain` recebe uma **localização** (`arquivo:linha:coluna`); para ver os checks
+  ativos use `mix credo info` e para revisar achados regra a regra, `mix credo list`.
+- **Segurança:** **Sobelow** (só Phoenix; `--exit` por **confiança** low/medium/high) +
+  `mix deps.audit` (CVEs nas deps, qualquer projeto). **Dialyzer** e **ExCoveralls** completam.
+- **Git hooks** versionados (via `core.hooksPath` ou `git_hooks`) dão feedback local rápido,
+  mas podem ser pulados (`--no-verify`) — o CI roda os mesmos comandos como garantia real.
+  `--warnings-as-errors` é política do **CI**; local é opcional.
+
+## ➡️ Próximos passos
+
+Você montou o kit de qualidade e provou que ele roda com um punhado de comandos. O passo
+final é tirar esses comandos da sua máquina e colocá-los para rodar **automaticamente** a
+cada push e pull request, num ambiente limpo que ninguém consegue pular. É o que vamos fazer
+a seguir, construindo um pipeline completo no GitHub Actions.
+
+👉 [CI/CD com GitHub Actions](./ci-github-actions)

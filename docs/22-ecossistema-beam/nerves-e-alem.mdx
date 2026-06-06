@@ -1,0 +1,453 @@
+---
+sidebar_position: 4
+title: "Nerves, multimídia e para onde ir"
+description: "Elixir embarcado com Nerves, apps nativos com LiveView Native, pipelines de mídia com Membrane e um roadmap concreto de estudo para depois do curso."
+---
+
+# Nerves, multimídia e para onde ir
+
+Você chegou longe. Saiu da mentalidade de objetos e mutação, aprendeu a pensar em
+**dados imutáveis e funções**, dominou processos e OTP, escreveu web com Phoenix,
+persistiu com Ecto, e nas últimas lições viu umbrella apps, Livebook e até IA com
+Nx/Bumblebee. Esta é a última lição de conteúdo: um **panorama** de para onde a mesma
+BEAM que você já conhece pode te levar — Elixir embarcado, apps nativos, pipelines de
+áudio e vídeo — e, principalmente, um **roadmap honesto** de como continuar evoluindo
+depois que o curso acabar.
+
+## 🎯 O que você vai aprender
+
+- O que é **Nerves** e como ele coloca a BEAM rodando em hardware embarcado (IoT).
+- Onde encaixar **Phoenix LiveView Native** (apps móveis e desktop nativos) e
+  **Membrane** (pipelines de áudio e vídeo).
+- Outras bibliotecas notáveis do ecossistema que vale conhecer pelo nome.
+- Um **roadmap concreto** para estudar sozinho: ler código de libs, praticar, acompanhar
+  a comunidade e escolher bons livros e recursos.
+- Como a base que você já tem (concorrência, supervisão, imutabilidade) é exatamente o
+  que destrava todos esses domínios.
+
+## 📖 Nerves: a BEAM rodando em hardware
+
+Quando você pensa em "Elixir", provavelmente pensa em um servidor web. Mas a mesma
+máquina virtual que aguenta milhões de conexões num data center também roda numa plaquinha
+do tamanho de um cartão de crédito. **Nerves** é o projeto que torna isso prático: ele
+empacota a BEAM e a sua aplicação Elixir num **firmware** completo, com um Linux mínimo,
+pronto para gravar num Raspberry Pi, BeagleBone e dezenas de outras placas.
+
+A ideia central é que você **não administra um sistema operacional** — você entrega uma
+imagem. O dispositivo liga, inicia a BEAM e a **sua árvore de supervisão** vira o "sistema".
+Não há `apt install`, não há shell para configurar à mão: o estado desejado do aparelho é
+o seu código Elixir, versionado e reproduzível.
+
+```elixir
+# Um projeto Nerves se parece muito com qualquer app Elixir:
+# uma Application com uma árvore de supervisão.
+defmodule Sensor.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      # Lê um sensor de temperatura a cada N segundos
+      Sensor.LeituraTemperatura,
+      # Pisca um LED de status para sinalizar "estou vivo"
+      Sensor.LedDeStatus
+    ]
+
+    opts = [strategy: :one_for_one, name: Sensor.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Repare que **não há nada de novo aqui**: é a mesma `Application` e o mesmo `Supervisor`
+que você estudou em concorrência e OTP. A diferença é só o destino — em vez de um servidor,
+o supervisor está rodando dentro de um aparelho na sua mesa.
+
+Por que Nerves é tão bem casado com a BEAM em IoT:
+
+- **Resiliência por supervisão.** Um sensor travou? O supervisor reinicia só aquele
+  processo. O aparelho não precisa rebootar inteiro por causa de uma falha isolada — é o
+  famoso "deixe quebrar" aplicado a um dispositivo físico.
+- **Atualização de firmware remota.** Bibliotecas como **NervesHub** permitem empurrar
+  novas versões do firmware para uma frota de aparelhos com rollback automático se a
+  atualização falhar.
+- **Concorrência de verdade.** Ler um sensor, acender um LED, falar com a rede e servir uma
+  pequena UI — cada coisa num processo isolado, tudo ao mesmo tempo, sem _threads_ na mão.
+
+Para falar com o mundo físico (GPIO, I2C, SPI), o ecossistema oferece a família
+**Circuits** (`circuits_gpio`, `circuits_i2c`, `circuits_spi`):
+
+```elixir
+# Acender um LED ligado ao pino GPIO 17 (exemplo conceitual da API Circuits).
+{:ok, gpio} = Circuits.GPIO.open("GPIO17", :output)
+Circuits.GPIO.write(gpio, 1) # 1 = liga, 0 = desliga
+```
+
+:::note Nerves não é "Elixir mais lento"
+Um receio comum é "uma VM gerenciada num hardware fraco deve ser lenta". Na prática, para a
+maioria dos casos de IoT — ler sensores, controlar atuadores, falar com a nuvem — o gargalo
+é a I/O física, não a CPU. E você ganha em troca toda a resiliência e a produtividade da
+BEAM. Para processamento numérico pesado no próprio aparelho, dá ainda para combinar com
+**Nx** (que você viu na lição anterior) e rodar inferência de IA na borda.
+:::
+
+## 📖 LiveView Native: apps nativos com o que você já sabe
+
+Você aprendeu **LiveView**: o servidor mantém o estado, e a tela reage a eventos via uma
+conexão persistente, sem você escrever JavaScript. **Phoenix LiveView Native** leva essa
+mesma ideia para **aplicativos nativos** — iOS (SwiftUI), Android e outros — em vez de HTML
+no navegador.
+
+O modelo mental é idêntico ao LiveView que você já domina:
+
+- O **estado vive no servidor**, nos `assigns`.
+- Eventos do app (um toque, um deslize) viram mensagens para o seu LiveView.
+- A diferença é o **formato de renderização**: em vez de HEEx que vira HTML, você descreve a
+  UI em um template **`.neex`** (Native EEx, com o sigil `~LVN`) que o cliente nativo traduz
+  para componentes da plataforma (um botão de verdade do iOS, e não um `button` de navegador).
+
+Concretamente: o template de uma tela iOS fica num arquivo como `home_live.swiftui.neex` e
+usa tags **SwiftUI** em vez de HTML — por exemplo `<VStack>` e `<Text>` no lugar de `<div>` e
+`<span>`. No Android, o mesmo LiveView ganha um template com componentes do Jetpack Compose. A
+lógica (`mount`, `handle_event`) é compartilhada; só o template muda por plataforma.
+
+```elixir
+# Esboço de um LiveView que serve tanto web quanto nativo.
+# A lógica (mount, handle_event) é a MESMA; muda só o template de cada plataforma.
+defmodule MeuAppWeb.ContadorLive do
+  use MeuAppWeb, :live_view
+
+  def mount(_params, _session, socket) do
+    {:ok, assign(socket, contador: 0)}
+  end
+
+  def handle_event("incrementar", _params, socket) do
+    {:noreply, update(socket, :contador, &(&1 + 1))}
+  end
+end
+```
+
+A grande promessa é **compartilhar a lógica de negócio** entre web e mobile, escrevendo só a
+camada de apresentação por plataforma — em vez de reescrever todo o app em Swift e Kotlin do
+zero. É um projeto **jovem e em evolução**, então trate como "muito promissor, ainda
+amadurecendo", não como uma bala de prata pronta para produção em todo cenário.
+
+## 📖 Membrane: pipelines de áudio e vídeo
+
+Processar **mídia em tempo real** — uma chamada de vídeo, uma transmissão ao vivo,
+transcodificação de arquivos — é tradicionalmente território de C++ e ferramentas de baixo
+nível. **Membrane** traz isso para o mundo Elixir com um modelo que vai te soar familiar:
+você monta um **pipeline** de elementos conectados, onde cada elemento é um processo que
+recebe, transforma e repassa "buffers" de mídia.
+
+```elixir
+# Conceito de um pipeline Membrane: dados fluem de uma fonte,
+# passam por transformações, e chegam a um destino.
+#
+#   [Fonte: microfone] -> [Codec: encoder Opus] -> [Destino: rede/WebRTC]
+#
+# Cada caixa é um ELEMENTO (um processo). O pipeline supervisiona todos.
+```
+
+Por que isso combina tão bem com a BEAM:
+
+- Cada elemento é um **processo isolado e supervisionado** — se um decoder falhar, ele
+  reinicia sem derrubar a transmissão inteira.
+- O modelo de **demanda** (um elemento só pede mais dados quando consegue processar) é uma
+  forma natural de _backpressure_ — a mesma ideia preguiçosa que você viu em `Stream` e em
+  GenStage/Broadway, agora aplicada a bytes de áudio e vídeo.
+- Concorrência real entre etapas: capturar, codificar e enviar acontecem em paralelo, cada
+  um no seu processo.
+
+Membrane é a base de soluções de videoconferência em Elixir, justamente porque o casamento
+"muitos fluxos concorrentes + supervisão + tempo real" é exatamente onde a BEAM brilha.
+
+## 📖 Scenic: interfaces gráficas nativas
+
+E se o seu dispositivo Nerves precisa de uma **tela** — não uma página web, mas uma UI
+desenhada direto no display? É aí que entra o **Scenic**: um framework de **GUI nativa** em
+Elixir puro, pensado para rodar com pouca memória e sem navegador. Cada cena (_scene_) é, de
+novo, um processo supervisionado — então uma falha na interface não derruba o resto do
+aparelho. O casamento com **Nerves** é natural: um quiosque, um painel industrial ou um
+termostato com display ganham UI **e** resiliência sem sair da BEAM.
+
+## 📖 Gleam: outra linguagem na mesma BEAM
+
+Vale saber que Elixir **não** é a única linguagem da plataforma. O **Gleam** é uma linguagem
+mais nova que também compila para a BEAM, mas com uma diferença marcante: **tipagem estática**
+com inferência de tipos (no estilo de Rust/OCaml), checada em tempo de compilação. Você ganha
+os mesmos superpoderes da plataforma — processos leves, supervisão, tolerância a falhas — com
+um compilador que pega muito mais erros antes de rodar. Gleam ainda **interopera** com Elixir e
+Erlang (dá para chamar bibliotecas existentes), então é uma porta interessante para quem gosta
+de garantias de tipo sem abrir mão do ecossistema BEAM.
+
+## 📖 Outras bibliotecas que vale conhecer
+
+Você não precisa decorar tudo, mas é bom **reconhecer os nomes** para saber o que buscar
+quando a necessidade aparecer:
+
+| Biblioteca | Para que serve |
+|---|---|
+| **Oban** | Jobs em background com persistência no Postgres (você viu em mensageria). |
+| **Broadway** / **GenStage** / **Flow** | Pipelines de processamento de dados com _backpressure_. |
+| **Bumblebee** / **Nx** / **Axon** | IA e machine learning: rodar modelos do Hugging Face, tensores, redes neurais. |
+| **Explorer** | DataFrames (estilo pandas) para análise de dados, em cima de Rust/Polars. |
+| **Req** | Cliente HTTP moderno e ergonômico (o jeito atual de fazer requisições). |
+| **Tesla** / **Finch** | HTTP de baixo nível e middlewares, quando você precisa de controle fino. |
+| **Bandit** | Servidor web HTTP escrito em Elixir puro (alternativa ao Cowboy). |
+| **Ash** | Framework declarativo para modelar domínios e gerar APIs a partir de recursos. |
+| **Commanded** | CQRS e Event Sourcing para arquiteturas dirigidas a eventos. |
+| **Mox** / **StreamData** | Mocks por contrato e testes baseados em propriedades (você viu em testes). |
+
+A lição aqui não é "aprenda todas". É: **o ecossistema tem uma biblioteca de referência
+para quase cada necessidade**, e quase todas seguem os mesmos princípios — processos,
+supervisão, dados imutáveis — então aprender a próxima é sempre mais barato que a anterior.
+
+:::tip[Vindo de POO]
+Quando você vinha de POO, cada novo framework parecia um universo novo de classes, herança e
+ciclos de vida para decorar. Aqui a sensação é diferente: **a base se transfere**. Nerves,
+LiveView Native e Membrane não inventam um novo modelo de execução — todos reaproveitam
+`Supervisor`, `GenServer`, processos e imutabilidade, exatamente o que você já aprendeu. O
+que você sabia de Java/C#/Python (modelar domínios, ler documentação, pensar em arquitetura)
+**continua valendo**; o que muda é que agora você tem uma fundação concorrente e resiliente
+embaixo. É por isso que o mesmo conhecimento abre portas tão diferentes: web, dados, IoT e
+IA, todos falando o mesmo "dialeto" de processos.
+:::
+
+## 📖 Roadmap de estudo: como continuar depois do curso
+
+O curso te deu uma base larga. Daqui pra frente, o salto vem de **prática deliberada** e de
+**entrar na comunidade**. Um roteiro concreto:
+
+**1. Leia código de bibliotecas de verdade.** Esse é o acelerador mais subestimado. Escolha
+uma lib que você usa (Phoenix, Ecto, Req) e leia a fonte. Duas portas de entrada:
+
+- A documentação no **HexDocs** (gerada por **ExDoc**) tem um link "View Source" em quase
+  toda função — clique e veja como ela é implementada de verdade.
+- O **GitHub** do projeto: leia os testes primeiro (eles mostram a intenção), depois a
+  implementação. Ler bom código Elixir é como você internaliza idiomatismo.
+
+**2. Construa projetos seus, do começo ao fim.** Tutoriais ensinam o caminho feliz; projetos
+ensinam tudo que dá errado no meio. Pegue algo pessoal — um bot, um dashboard, um aparelho
+com Nerves — e leve até "rodando de verdade". O mini-projeto desta seção é o primeiro passo.
+
+**3. Acompanhe a comunidade.** Elixir tem uma comunidade pequena, acolhedora e muito ativa:
+
+- **ElixirForum** (forum oficial) — onde os mantenedores discutem e respondem dúvidas.
+- Comunidades **brasileiras**: grupos de Elixir BR no Telegram/Discord/Slack, a comunidade
+  da **ElugSP** e meetups locais, conteúdo em português que cresce a cada ano.
+- O blog oficial da **Dashbit** (empresa por trás de muito da evolução do Elixir) e a
+  newsletter **Elixir Radar** (em português) para não perder novidades.
+
+**4. Leia os changelogs a cada versão.** Quando sair Elixir 1.20, 1.21 e além, leia as notas
+de lançamento. Foi assim que recursos como `mix format`, o operador `=~`, e mais recentemente
+o trabalho de **type-checking** entraram na linguagem. Ler changelog é a forma mais barata de
+não ficar para trás — leva 15 minutos e te mantém na fronteira.
+
+**5. Escolha bons livros e recursos de referência.** Alguns clássicos que envelhecem bem:
+
+- **Programming Elixir** (Dave Thomas) — a base da linguagem.
+- **Elixir in Action** (Saša Jurić) — o melhor para entender concorrência e OTP a fundo.
+- **Designing Elixir Systems with OTP** e **Programming Phoenix LiveView** — arquitetura e web.
+- A **documentação oficial** em `hexdocs.pm/elixir` e os guias do **Phoenix** — sempre
+  atualizados, sempre o ponto de partida.
+
+E dois recursos **gratuitos** ótimos para praticar enquanto consolida a base:
+
+- **Exercism** (trilha de Elixir) — dezenas de exercícios com correção automática e
+  _mentoring_ de voluntários. Perfeito para treinar pattern matching, recursão e `Enum` com
+  feedback de gente experiente, sem custo.
+- **Elixir School** — material livre e comunitário que cobre a linguagem do básico ao OTP, em
+  vários idiomas (incluindo português). Bom para revisitar um tópico por outro ângulo.
+
+:::note Aprender em público acelera
+Escreva sobre o que você aprende — um README caprichado, um post, uma resposta no fórum.
+Explicar força você a entender de verdade, e a comunidade Elixir retribui generosamente quem
+participa. Carlos, isso vale especialmente para quem veio de POO: seu relato da virada de
+mentalidade é útil para a próxima pessoa fazendo a mesma travessia.
+:::
+
+## 🧪 Experimente no IEx
+
+Você não precisa instalar Nerves agora para já explorar o ecossistema a partir do REPL.
+Tudo abaixo roda num projeto Mix comum.
+
+```elixir
+# 1. Liste as dependências do seu projeto atual e suas versões.
+#    Ótimo para saber o que você já tem instalado.
+iex> Application.loaded_applications() |> Enum.map(&elem(&1, 0)) |> Enum.sort()
+# => [:asn1, :compiler, :crypto, :elixir, :ex_unit, :iex, :kernel, :logger, ...]
+
+# 2. Descubra a versão do Elixir e da BEAM que estão rodando agora.
+iex> System.version()
+# => "1.19.0"
+
+iex> System.otp_release()
+# => "28"
+
+# 3. Veja TODOS os módulos de uma biblioteca carregada (ex.: o próprio Logger).
+iex> :code.all_loaded() |> Enum.map(&elem(&1, 0)) |> Enum.filter(&(&1 |> Atom.to_string() |> String.starts_with?("Elixir.Logger")))
+# => [Logger, Logger.App, Logger.Formatter, ...] (a ordem pode variar)
+
+# 4. Abra a doc de qualquer função sem sair do IEx — sua porta para "ler a fonte".
+iex> h Enum.reduce/3
+# => imprime a documentação completa de Enum.reduce/3
+```
+
+A função `h` é o seu hábito mais valioso para o item 1 do roadmap: sempre que encontrar uma
+função nova, faça `h Modulo.funcao` antes de sair para o Google. A doc gerada por ExDoc está
+ali, no terminal, a um comando de distância.
+
+## ⚠️ Erros comuns
+
+:::warning
+- **Achar que precisa dominar tudo isto antes de seguir.** Não precisa. Nerves, LiveView
+  Native e Membrane são **portas**, não pré-requisitos. Abra a que o seu projeto pedir. Tentar
+  estudar todas em paralelo é a receita para não terminar nenhuma.
+- **Tratar projetos jovens como prontos para produção sem checar.** LiveView Native e várias
+  libs estão evoluindo rápido. Antes de adotar, olhe a **data do último commit**, o número de
+  _issues_ abertas e se há releases recentes. Uma lib parada há dois anos é um sinal de alerta.
+- **Confundir `mix deps.get` que falha com erro de código.** Ao experimentar libs novas, um
+  erro comum é a mensagem
+  `** (Mix) Hex dependency resolution failed`
+  seguida de versões conflitantes. Isso **não** é bug no seu código: é o resolvedor de
+  dependências dizendo que duas libs pedem versões incompatíveis de uma terceira. Leia quais
+  pacotes ele cita e relaxe a restrição (`~>`) de uma delas no `mix.exs`.
+- **Esquecer que firmware é diferente de servidor.** No Nerves, você **não** dá `mix run` numa
+  máquina remota — você grava uma **imagem**. Se você tentar pensar nele como um servidor Linux
+  comum (SSH, instalar pacotes à mão), vai brigar com a ferramenta. O estado do aparelho é o seu
+  código, e ponto.
+:::
+
+## ✏️ Exercícios
+
+Estes exercícios são mais de **exploração e reflexão** do que de sintaxe — afinal, é uma lição
+de panorama. Faça-os de verdade: eles montam o seu próprio roadmap.
+
+**1. 🟢** Abra o IEx do seu projeto e use `System.version()` e `System.otp_release()` para
+confirmar a versão de Elixir e OTP que você está rodando. Depois, use `h IO.puts/1` para ler a
+documentação de uma função qualquer direto no terminal.
+
+**2. 🟢** Escolha **um** dos três domínios desta lição (Nerves, LiveView Native ou Membrane) que
+mais te chamou atenção e escreva, em 3 a 5 linhas, **por que** ele te interessa e que projeto
+pessoal você construiria com ele.
+
+**3. 🟡** Pegue uma biblioteca que você já usou no curso (por exemplo, `Enum`, `Ecto` ou
+`Phoenix`) e encontre a documentação dela no HexDocs. Localize **uma** função, clique em "View
+Source" e leia a implementação. Anote: o que te surpreendeu? Era mais simples ou mais complexo
+do que você imaginava?
+
+**4. 🟡** Monte o **seu roadmap pessoal** dos próximos 30 dias: escolha 1 livro/recurso da
+lista, 1 comunidade para entrar e 1 projeto pequeno para começar. Escreva isso num arquivo
+`ROADMAP.md` no seu computador.
+
+**5. 🔴** Esboce (só em texto/pseudocódigo, sem instalar nada) a **árvore de supervisão** de um
+dispositivo Nerves fictício: uma "estação meteorológica" que (a) lê temperatura e umidade a
+cada 10s, (b) acende um LED vermelho se a temperatura passar de um limite e (c) envia as
+leituras para um servidor a cada minuto. Quais processos você criaria e qual `strategy` de
+supervisão usaria? Justifique.
+
+<details>
+  <summary>Ver soluções</summary>
+
+**1.** No IEx do projeto:
+
+```elixir
+iex> System.version()
+# => "1.19.0"
+
+iex> System.otp_release()
+# => "28"
+
+iex> h IO.puts/1
+# => imprime a documentação de IO.puts/1
+```
+
+O objetivo é fixar o hábito: a versão está sempre a um comando, e `h` é a forma mais rápida
+de ler documentação sem trocar de janela.
+
+**2.** Resposta aberta. Um exemplo: _"Escolhi Nerves porque sempre quis automatizar a horta de
+casa. Construiria um sensor de umidade do solo que liga uma bomba d'água sozinho e me manda o
+status pelo celular. Me atrai poder usar supervisão para o aparelho se auto-recuperar sem eu
+precisar ir lá reiniciar."_ O importante é conectar o domínio a um desejo real seu.
+
+**3.** Resposta aberta. Um achado comum ao ler a fonte do `Enum`: muitas funções que parecem
+mágicas (`Enum.map`, `Enum.filter`) são, no fundo, **um `reduce` com uma função diferente** —
+exatamente como você aprendeu a reimplementá-las na mão em "higher-order functions". Ver isso
+no código de produção fecha o ciclo: o que você estudou é o que os mantenedores realmente fazem.
+
+**4.** Resposta aberta. Um `ROADMAP.md` plausível:
+
+```markdown
+# Meu roadmap — próximos 30 dias
+
+## Recurso
+- [ ] Ler "Elixir in Action" (capítulos de concorrência/OTP)
+
+## Comunidade
+- [ ] Entrar no ElixirForum e no grupo Elixir BR no Telegram
+
+## Projeto
+- [ ] Construir um encurtador de URLs com Phoenix + Ecto, do zero ao deploy
+```
+
+**5.** Um esboço razoável — três processos sob um supervisor `:one_for_one`, porque as falhas
+são independentes (um sensor travado não deve derrubar o envio para o servidor):
+
+```elixir
+defmodule Estacao.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      # (a) lê temperatura/umidade a cada 10s e guarda a última leitura
+      Estacao.LeituraSensores,
+      # (b) observa as leituras e controla o LED de alerta
+      Estacao.AlertaLed,
+      # (c) envia as leituras acumuladas para o servidor a cada 60s
+      Estacao.EnvioServidor
+    ]
+
+    # :one_for_one -> se um cair, só ele reinicia; os outros seguem.
+    opts = [strategy: :one_for_one, name: Estacao.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+Justificativa da estratégia: leitura, alerta e envio são **responsabilidades isoladas**. Se o
+envio para a rede falhar (servidor fora do ar), não há motivo para reiniciar o sensor ou o LED.
+`:one_for_one` reinicia apenas o processo que caiu — é a escolha certa quando os filhos não
+dependem do estado um do outro. Se o LED dependesse de uma leitura válida para iniciar, aí
+`:rest_for_one` poderia fazer sentido; como não dependem, `:one_for_one` é o mais simples e
+correto.
+
+</details>
+
+## 📌 Resumo
+
+| Tema | O que é | Onde brilha |
+|---|---|---|
+| **Nerves** | A BEAM empacotada como firmware em hardware embarcado | IoT, dispositivos resilientes, atualização remota de frotas |
+| **LiveView Native** | LiveView para apps nativos (iOS/Android) | Reaproveitar a lógica do servidor em mobile/desktop |
+| **Membrane** | Pipelines de áudio e vídeo em tempo real | Videoconferência, streaming, transcodificação |
+| **Outras libs** | Oban, Broadway, Explorer, Req, Ash, Commanded... | Há uma de referência para quase cada necessidade |
+
+- A **base se transfere**: todos esses domínios reusam processos, supervisão e imutabilidade.
+- O **roadmap** é prático: ler fonte (ExDoc/GitHub), construir projetos, acompanhar
+  ElixirForum e a comunidade BR, ler changelogs e escolher bons livros.
+- `h Modulo.funcao` no IEx é o atalho diário para ler documentação e código.
+- Projetos jovens (LiveView Native) são promissores — confira atividade do repositório antes
+  de levar a produção.
+
+## ➡️ Próximos passos
+
+Esta foi a última lição de conteúdo do curso. Você atravessou a ponte de POO para funcional,
+construiu com OTP, Phoenix e Ecto, e agora viu o mapa de para onde a BEAM pode te levar a
+seguir. O que falta é o mais importante: **colocar a mão na massa** com o ecossistema. No
+mini-projeto, você vai explorar uma dessas portas de verdade — escolher uma lib, ler sua fonte,
+rodá-la e contar o que descobriu. Não pare aqui; o melhor jeito de aprender Elixir é continuar
+escrevendo Elixir.
+
+👉 [Mini-projeto: explore o ecossistema](./mini-projeto)
