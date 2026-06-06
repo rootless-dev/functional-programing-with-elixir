@@ -1,0 +1,36 @@
+name: Build Check
+
+on:
+  # Valida o build em PRs com destino à develop (não publica nada).
+  pull_request:
+    branches:
+      - develop
+
+# Somente leitura: este workflow não faz deploy.
+permissions:
+  contents: read
+
+# Cancela execuções antigas do mesmo PR quando chega um novo commit.
+concurrency:
+  group: build-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (Docusaurus)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build website
+        run: npm run build
